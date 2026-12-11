@@ -4,6 +4,13 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import {
   Mono,
   Truncated,
@@ -36,9 +43,33 @@ interface GraphqlRow {
   sensitiveFieldsSample: string | null
   vulnTypes: string[]
   vulnSeverities: string[]
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 100
+
+/** Module-level: the filter profiles are keyed off these, and a fresh array
+ *  literal per render would re-profile every row. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'endpointUrl', header: 'Endpoint' },
+  { key: 'subdomain', header: 'Subdomain' },
+  { key: 'introspection', header: 'Introspection' },
+  { key: 'graphiqlExposed', header: 'GraphiQL' },
+  { key: 'fieldSuggestions', header: 'FieldSuggestions' },
+  { key: 'getAllowed', header: 'GET allowed' },
+  { key: 'batching', header: 'Batching' },
+  { key: 'tracing', header: 'Tracing' },
+  { key: 'queriesCount', header: 'Queries' },
+  { key: 'mutationsCount', header: 'Mutations' },
+  { key: 'subscriptionsCount', header: 'Subscriptions' },
+  { key: 'vulnTypes', header: 'Vulns' },
+  { key: 'vulnSeverities', header: 'VulnSeverities' },
+  { key: 'sensitiveFieldsSample', header: 'Sensitive Fields' },
+  { key: 'schemaHash', header: 'Schema Hash' },
+  { key: 'copScannedAt', header: 'Last graphql-cop scan' },
+  UPDATED_AT_COLUMN,
+]
 
 interface Props { projectId: string | null }
 
@@ -48,36 +79,23 @@ export const GraphqlLedgerTable = memo(function GraphqlLedgerTable({ projectId }
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'graphql',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: filtered,
+          rows: sortedRows,
           sheetName: 'GraphQL',
           fileSlug: 'redzone-graphql',
-          columns: [
-            { key: 'endpointUrl', header: 'Endpoint' },
-            { key: 'subdomain', header: 'Subdomain' },
-            { key: 'introspection', header: 'Introspection' },
-            { key: 'graphiqlExposed', header: 'GraphiQL' },
-            { key: 'fieldSuggestions', header: 'FieldSuggestions' },
-            { key: 'getAllowed', header: 'GET allowed' },
-            { key: 'batching', header: 'Batching' },
-            { key: 'tracing', header: 'Tracing' },
-            { key: 'queriesCount', header: 'Queries' },
-            { key: 'mutationsCount', header: 'Mutations' },
-            { key: 'subscriptionsCount', header: 'Subscriptions' },
-            { key: 'vulnTypes', header: 'Vulns' },
-            { key: 'vulnSeverities', header: 'VulnSeverities' },
-            { key: 'sensitiveFieldsSample', header: 'Sensitive Fields' },
-            { key: 'schemaHash', header: 'Schema Hash' },
-            { key: 'copScannedAt', header: 'Last graphql-cop scan' },
-          ],
+          columns: COLUMNS,
         }
       : undefined,
-    [filtered, rows.length],
+    [sortedRows, rows.length],
   )
 
   const introCount = rows.filter(r => r.introspection).length
@@ -91,6 +109,7 @@ export const GraphqlLedgerTable = memo(function GraphqlLedgerTable({ projectId }
       onSearchChange={setSearch}
       searchPlaceholder="Search endpoint, subdomain, vuln type..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
@@ -113,6 +132,7 @@ export const GraphqlLedgerTable = memo(function GraphqlLedgerTable({ projectId }
             <th>S</th>
             <th>Vulns</th>
             <th>Sensitive fields</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -130,6 +150,7 @@ export const GraphqlLedgerTable = memo(function GraphqlLedgerTable({ projectId }
               <td><NumCell value={r.subscriptionsCount} /></td>
               <td><ListCell items={r.vulnTypes} max={3} /></td>
               <td><Truncated text={r.sensitiveFieldsSample} max={260} /></td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -137,7 +158,7 @@ export const GraphqlLedgerTable = memo(function GraphqlLedgerTable({ projectId }
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

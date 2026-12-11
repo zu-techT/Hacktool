@@ -31,6 +31,11 @@ export const NODE_COLORS: Record<string, string> = {
 
   // CONTEXT & METADATA (Neutral family) - Supporting information
   Technology: '#22c55e',     // Green - Tech stack (good to know)
+  Package: '#a855f7',        // Purple - a dependency the target ships
+  MalPackageFinding: '#dc2626', // Red - malicious/suspicious dependency verdict
+  SbomDocument: '#7c3aed',   // Violet - an uploaded SBOM/lockfile; parent of
+                             // the packages read out of it (without it those
+                             // packages float as an island in the graph)
   Certificate: '#d97706',    // Amber - TLS/security context
   Header: '#78716c',         // Stone gray - HTTP metadata
 
@@ -42,9 +47,13 @@ export const NODE_COLORS: Record<string, string> = {
   GithubSensitiveFile: '#5b8a72',  // Muted sage green - sensitive file (.env, config)
 
   // TRUFFLEHOG INTELLIGENCE (Teal-gray family - distinct from GitHub Hunt)
-  TrufflehogScan: '#334155',       // Slate-700 - scan container node
-  TrufflehogRepository: '#475569', // Slate-600 - repository node
-  TrufflehogFinding: '#8b5e3c',    // Muted bronze - secret finding (warm, distinct from GithubSecret purple)
+  MultiscannerScan: '#334155',       // Slate-700 - scan container node
+  MultiscannerRepository: '#475569', // Slate-600 - repository node
+  MultiscannerImage: '#0e7490',      // Cyan-700 - container images
+  MultiscannerModel: '#7e22ce',      // Purple-700 - AI assets (models/spaces/datasets)
+  MultiscannerBucket: '#a16207',     // Yellow-700 - object storage
+  MultiscannerEndpoint: '#3f6212',   // Lime-800 - service instances and scan roots
+  MultiscannerFinding: '#8b5e3c',    // Muted bronze - secret finding (warm, distinct from GithubSecret purple)
 
   // JS RECON SCANNER (Fuchsia - distinct from all other node families)
   JsReconFinding: '#c026d3',       // Fuchsia-600 - JS analysis finding
@@ -52,12 +61,16 @@ export const NODE_COLORS: Record<string, string> = {
   // EXTERNAL / OUT-OF-SCOPE (informational, not a target)
   ExternalDomain: '#8b8178',       // Warm stone gray
 
-  // ATTACK CHAIN (Amber family) — Agent execution history
-  AttackChain: '#f59e0b',     // Amber - Chain root
-  ChainStep: '#f59e0b',       // Amber - Execution steps
-  ChainFinding: '#f59e0b',    // Amber - Findings
-  ChainDecision: '#f59e0b',   // Amber - Decision points
-  ChainFailure: '#f59e0b',    // Amber - Failed attempts
+  // ATTACK CHAIN - Agent execution history. Colour ranks the nodes: the finding
+  // is what the operator came for, the root anchors the chain, and the steps are
+  // neutral scaffolding that must not compete with either.
+  AttackChain: '#f59e0b',     // Amber-500 - chain root, the family anchor
+  ChainStep: '#a1a1aa',       // Gray-400 - execution scaffolding, deliberately neutral;
+                              // lighter than CHAIN_SESSION_COLORS.inactive so steps of
+                              // the selected chain still separate from the rest
+  ChainDecision: '#78350f',   // Amber-900 - quieter still; decisions are bookkeeping
+  ChainFinding: '#ff7a00',    // Vivid orange - outshines the whole warm band
+  ChainFailure: '#8c5a5a',    // Grey-red - a dead end must never read as a success
 
   Default: '#6b7280',        // Gray - Fallback
 }
@@ -98,13 +111,13 @@ export const SELECTION_COLORS = {
 
 // Attack chain session colors
 export const CHAIN_SESSION_COLORS = {
-  inactive: '#6b7280',          // Grey-500 — chains not in active session
-  inactiveSelected: '#f59e0b',  // Amber — inactive chain node when clicked/selected
-  inactiveFinding: '#3d3107',   // Dark yellow — inactive non-goal ChainFinding diamonds
-  activeRing: '#facc15',        // Yellow-400 — pulsing ring on active AttackChain node
+  inactive: '#6b7280',          // Grey-500 - chains not in active session
+  inactiveSelected: '#f59e0b',  // Amber - inactive chain node when clicked/selected
+  inactiveFinding: '#5a2b00',   // Dark orange - inactive non-goal ChainFinding diamonds
+  activeRing: '#facc15',        // Yellow-400 - pulsing ring on active AttackChain node
 } as const
 
-// Goal/outcome finding types — these represent achieved attack objectives
+// Goal/outcome finding types - these represent achieved attack objectives
 export const GOAL_FINDING_TYPES = new Set([
   'exploit_success',
   'access_gained',
@@ -121,8 +134,8 @@ export const GOAL_FINDING_TYPES = new Set([
 
 // Colors for goal ChainFinding diamonds
 export const GOAL_FINDING_COLORS = {
-  active: '#4ade80',       // Green-400 — goal achieved (active chain)
-  inactive: '#276d43',     // Dark green — goal achieved (inactive chain)
+  active: '#4ade80',       // Green-400 - goal achieved (active chain)
+  inactive: '#276d43',     // Dark green - goal achieved (inactive chain)
 } as const
 
 // Background colors by theme

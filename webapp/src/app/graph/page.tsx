@@ -11,7 +11,7 @@ import { PageBottomBar } from './components/PageBottomBar'
 import { ReconConfirmModal } from './components/ReconConfirmModal'
 import { GvmConfirmModal } from './components/GvmConfirmModal'
 import { ReconLogsDrawer } from './components/ReconLogsDrawer'
-import { ViewTabs, type ViewMode, type TunnelStatus, type TableViewMode } from './components/ViewTabs'
+import { ViewTabs, parseTableViewMode, type ViewMode, type TunnelStatus, type TableViewMode } from './components/ViewTabs'
 import { DataTable } from './components/DataTable'
 import { NodeDetailsTable } from './components/NodeDetailsTable'
 import { JsReconTable, exportJsReconCsv, exportJsReconJson, exportJsReconMarkdown } from './components/JsReconTable'
@@ -28,7 +28,8 @@ import {
   SharedInfraTable,
   DnsEmailTable,
   ThreatIntelTable,
-  SupplyChainTable,
+  JsDepSignalsTable,
+  SupplyChainScaTable,
   DnsDriftTable,
   AiSurfaceTable,
   AiRiskTable,
@@ -40,26 +41,47 @@ import { KaliTerminal } from './components/KaliTerminal'
 import { GraphViews } from './components/GraphViews'
 import { GitHubStarBanner } from './components/GitHubStarBanner'
 import { useGraphData, useDimensions, useNodeSelection, useTableData, useGraphViews } from './hooks'
+import { useScanVersions } from './hooks/useScanVersions'
+import { useUnseenCounts } from './hooks/useUnseenCounts'
+import { ActiveVersionOnlyNotice } from './components/VersionSwitch'
+import { VersionManager } from './components/VersionManager'
+import { ReconDeltaTable } from './components/ReconDelta'
+import { TriageTable } from './components/Triage/TriageTable'
+import { ScanScheduleTable } from './components/ScanSchedule'
 import { useStableGraphData } from './hooks/useStableGraphData'
 import { exportToCsv, exportToJson, exportToMarkdown } from './utils/exportCsv'
 import { clusterGraphData } from './utils/clusterNodes'
-import { useTheme, useSession, useReconStatus, useReconSSE, useGvmStatus, useGvmSSE, useGithubHuntStatus, useGithubHuntSSE, useTrufflehogStatus, useTrufflehogSSE, useActiveSessions, useMultiPartialReconStatus, useMultiPartialReconSSE } from '@/hooks'
+import { isOverNodeCap } from './utils/nodeCap'
+import { isGraphRenderOff, shouldFetchGraph } from './utils/renderGate'
+import { useTheme, useSession, useReconStatus, useReconSSE, useGvmStatus, useGvmSSE, useGithubHuntStatus, useGithubHuntSSE, useTrufflehogRuns, useTrufflehogSSE, useSupplyChainStatus, useSupplyChainSSE, useActiveSessions, useMultiPartialReconStatus, useMultiPartialReconSSE } from '@/hooks'
 import { useProjectById } from '@/hooks/useProjects'
+import { useScanStartFailure } from '@/hooks/useScanStartFailure'
 import { useGraphTypeFilterPrefs, useGraphViewPrefs } from '@/hooks/useUserPreferences'
 import { useProject } from '@/providers/ProjectProvider'
 import { GVM_PHASES, GITHUB_HUNT_PHASES, TRUFFLEHOG_PHASES, PARTIAL_RECON_PHASE_MAP } from '@/lib/recon-types'
 import { WORKFLOW_TOOLS } from '@/components/projects/ProjectForm/WorkflowView/workflowDefinition'
 import type { ReconStatus } from '@/lib/recon-types'
+import type { ScanMode } from '@/hooks/useReconStatus'
 import { OtherScansModal } from './components/OtherScansModal/OtherScansModal'
+import { parseScanModal } from '@/lib/scanModalLink'
 import { useAlertModal, useToast } from '@/components/ui'
 import styles from './page.module.css'
+
+// A saved (past) version is read-only, and GVM/GitHub-Hunt/TruffleHog write to the
+// LIVE/active graph. Starting one while viewing an old version would silently add
+// findings to the active version, not the one on screen - so block it (matches
+// node-delete). Module-scoped so it is not a hook dependency.
+const PAST_VERSION_SCAN_MSG =
+  'You are viewing a saved version, which is read-only. Switch back to the active version to run this scan.'
 
 export default function GraphPage() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const { alertError } = useAlertModal()
+  const { alertError, confirm: confirmModal } = useAlertModal()
   const toast = useToast()
   const { projectId, userId, currentProject, setCurrentProject, isLoading: projectLoading } = useProject()
+  // Scan Queue (Phase 3): on a temporary start failure, offer Cancel / Add to queue.
+  const { handleStartFailure } = useScanStartFailure(projectId)
 
   const [activeView, setActiveView] = useState<ViewMode>('graph')
 
@@ -70,17 +92,21 @@ export default function GraphPage() {
   const {
     is3D,
     showLabels,
+    renderEnabled: graphRenderEnabled,
     setIs3D,
     setShowLabels,
+    setRenderEnabled: setGraphRenderEnabled,
+    isLoading: graphPrefsLoading,
   } = useGraphViewPrefs(projectId)
   const [isAIOpen, setIsAIOpen] = useState(false)
   const [isFileSystemOpen, setIsFileSystemOpen] = useState(false)
   const [isReconModalOpen, setIsReconModalOpen] = useState(false)
-  const [activeLogsDrawer, setActiveLogsDrawer] = useState<'recon' | 'gvm' | 'githubHunt' | 'trufflehog' | `partialRecon:${string}` | null>(null)
+  const [activeLogsDrawer, setActiveLogsDrawer] = useState<'recon' | 'gvm' | 'githubHunt' | 'supplyChain' | `trufflehog:${string}` | `partialRecon:${string}` | null>(null)
   const [hasReconData, setHasReconData] = useState(false)
   const [hasGvmData, setHasGvmData] = useState(false)
   const [hasGithubHuntData, setHasGithubHuntData] = useState(false)
   const [hasTrufflehogData, setHasTrufflehogData] = useState(false)
+  const [hasSupplyChainData, setHasSupplyChainData] = useState(false)
   const [gvmAvailable, setGvmAvailable] = useState(true)
   const [isOtherScansModalOpen, setIsOtherScansModalOpen] = useState(false)
   const [hasGithubToken, setHasGithubToken] = useState(false)
@@ -181,7 +207,7 @@ export default function GraphPage() {
     setActiveView('graph')
   }, [fetchViews])
 
-  // Agent status polling — lightweight fetch every 5s for toolbar indicators
+  // Agent status polling - lightweight fetch every 5s for toolbar indicators
   const [agentSummary, setAgentSummary] = useState<{
     activeCount: number
     conversations: Array<{
@@ -210,7 +236,7 @@ export default function GraphPage() {
     return () => clearInterval(interval)
   }, [projectId, userId])
 
-  // Tunnel status polling — check every 10s which tunnels are active
+  // Tunnel status polling - check every 10s which tunnels are active
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus>()
 
   useEffect(() => {
@@ -255,7 +281,7 @@ export default function GraphPage() {
   })
 
   // Check if recon is running to enable auto-refresh of graph data
-  const isReconRunning = reconState?.status === 'running' || reconState?.status === 'starting'
+  const isReconRunning = reconState?.status === 'running' || reconState?.status === 'starting' || reconState?.status === 'pausing'
 
   // Check if any agent conversation is active (writes attack chain nodes to graph)
   const isAgentRunning = agentSummary.activeCount > 0
@@ -265,7 +291,42 @@ export default function GraphPage() {
   //  - partial recon SSE log events (via useMultiPartialReconSSE onLog)
   //  - agent tool-completion websocket events (via AIAssistantDrawer onRefetchGraph)
   //  - pipeline completion (refetchAfterCompletion)
-  const { data, isLoading, error, refetch: refetchGraph, refetchFresh } = useGraphData(projectId)
+  // Scan Timeline: which version the screen RENDERS. null = the current (active)
+  // version, i.e. the live graph - the default, per the default-is-latest rule.
+  // A non-null id renders that version's stored snapshot, read-only.
+  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null)
+  const [isVersionManagerOpen, setIsVersionManagerOpen] = useState(false)
+  const {
+    versions: scanVersions,
+    currentVersion: activeVersion,
+    activating: isActivatingVersion,
+    refresh: refreshScanVersions,
+  } = useScanVersions(projectId)
+  // A selection is dropped when the project changes or that version disappears
+  // (deleted, or it just became the active one after an activation).
+  useEffect(() => { setSelectedVersionId(null) }, [projectId])
+  useEffect(() => {
+    if (!selectedVersionId) return
+    const still = scanVersions.find(v => v.id === selectedVersionId)
+    if (!still || still.isCurrent) setSelectedVersionId(null)
+  }, [scanVersions, selectedVersionId])
+  const viewedVersion = selectedVersionId
+    ? scanVersions.find(v => v.id === selectedVersionId) ?? null
+    : activeVersion
+  /** True while the screen shows a saved snapshot instead of the live graph. */
+  const isViewingPastVersion = !!selectedVersionId
+
+  // Render switch: while it is off the graph map is not fetched, queried or
+  // drawn. It only suppresses the fetch on the map itself - every other view
+  // (Node Inspector, All Nodes, the analytics panels) reads the same payload,
+  // and the whole point of the off state is that those stay usable. Prefs are
+  // loaded async, so nothing is fetched until the saved value is known:
+  // treating "not loaded yet" as on would fire the very query being avoided.
+  const graphGate = { prefsLoading: graphPrefsLoading, renderEnabled: graphRenderEnabled, activeView }
+  const graphRenderOff = isGraphRenderOff(graphGate)
+  const graphFetchEnabled = shouldFetchGraph(graphGate)
+
+  const { data, isLoading, error, refetch: refetchGraph, refetchFresh } = useGraphData(projectId, selectedVersionId, graphFetchEnabled)
 
   // Debounced refetch: SSE log events fire rapidly during a scan; we only need
   // to re-pull the graph at most once per ~1.5s to pick up newly written nodes.
@@ -309,10 +370,13 @@ export default function GraphPage() {
     logs: reconLogs,
     currentPhase,
     currentPhaseNumber,
+    currentGroup,
+    groupNumber,
+    totalGroups,
     clearLogs,
   } = useReconSSE({
     projectId,
-    enabled: reconState?.status === 'running' || reconState?.status === 'starting' || reconState?.status === 'paused' || reconState?.status === 'stopping',
+    enabled: reconState?.status === 'running' || reconState?.status === 'starting' || reconState?.status === 'paused' || reconState?.status === 'stopping' || reconState?.status === 'pausing',
     onLog: triggerGraphRefetch,
   })
 
@@ -357,12 +421,13 @@ export default function GraphPage() {
     stopGvm,
     pauseGvm,
     resumeGvm,
+    getLastStartError: getGvmStartError,
   } = useGvmStatus({
     projectId,
     enabled: !!projectId,
   })
 
-  const isGvmRunning = gvmState?.status === 'running' || gvmState?.status === 'starting'
+  const isGvmRunning = gvmState?.status === 'running' || gvmState?.status === 'starting' || gvmState?.status === 'pausing'
 
   // GVM logs SSE hook
   const {
@@ -372,7 +437,7 @@ export default function GraphPage() {
     clearLogs: clearGvmLogs,
   } = useGvmSSE({
     projectId,
-    enabled: gvmState?.status === 'running' || gvmState?.status === 'starting' || gvmState?.status === 'paused' || gvmState?.status === 'stopping',
+    enabled: gvmState?.status === 'running' || gvmState?.status === 'starting' || gvmState?.status === 'paused' || gvmState?.status === 'stopping' || gvmState?.status === 'pausing',
   })
 
   // GitHub Hunt status hook
@@ -383,12 +448,13 @@ export default function GraphPage() {
     stopGithubHunt,
     pauseGithubHunt,
     resumeGithubHunt,
+    getLastStartError: getGithubStartError,
   } = useGithubHuntStatus({
     projectId,
     enabled: !!projectId,
   })
 
-  const isGithubHuntRunning = githubHuntState?.status === 'running' || githubHuntState?.status === 'starting'
+  const isGithubHuntRunning = githubHuntState?.status === 'running' || githubHuntState?.status === 'starting' || githubHuntState?.status === 'pausing'
 
   // GitHub Hunt logs SSE hook
   const {
@@ -398,24 +464,33 @@ export default function GraphPage() {
     clearLogs: clearGithubHuntLogs,
   } = useGithubHuntSSE({
     projectId,
-    enabled: githubHuntState?.status === 'running' || githubHuntState?.status === 'starting' || githubHuntState?.status === 'paused' || githubHuntState?.status === 'stopping',
+    enabled: githubHuntState?.status === 'running' || githubHuntState?.status === 'starting' || githubHuntState?.status === 'paused' || githubHuntState?.status === 'stopping' || githubHuntState?.status === 'pausing',
   })
 
-  // TruffleHog status hook
+  // TruffleHog: run-keyed (one run per SOURCE, several in parallel), so the page
+  // tracks the whole run list plus the configured profiles rather than one state.
   const {
-    state: trufflehogState,
+    runs: trufflehogRuns,
+    profiles: trufflehogProfiles,
+    bySource: trufflehogRunsBySource,
+    isAnyRunning: isTrufflehogRunning,
     startTrufflehog,
     stopTrufflehog,
-    pauseTrufflehog,
-    resumeTrufflehog,
-  } = useTrufflehogStatus({
+    getLastStartError: getTrufflehogStartError,
+  } = useTrufflehogRuns({
     projectId,
     enabled: !!projectId,
   })
 
-  const isTrufflehogRunning = trufflehogState?.status === 'running' || trufflehogState?.status === 'starting'
+  // Which source's log drawer is open. `activeLogsDrawer` carries the source so
+  // two live containers do not share one stream.
+  const openTrufflehogLogsSource = activeLogsDrawer?.startsWith('trufflehog:')
+    ? activeLogsDrawer.slice('trufflehog:'.length)
+    : null
+  const openTrufflehogRun = openTrufflehogLogsSource
+    ? trufflehogRunsBySource[openTrufflehogLogsSource]
+    : undefined
 
-  // TruffleHog logs SSE hook
   const {
     logs: trufflehogLogs,
     currentPhase: trufflehogCurrentPhase,
@@ -423,10 +498,51 @@ export default function GraphPage() {
     clearLogs: clearTrufflehogLogs,
   } = useTrufflehogSSE({
     projectId,
-    enabled: trufflehogState?.status === 'running' || trufflehogState?.status === 'starting' || trufflehogState?.status === 'paused' || trufflehogState?.status === 'stopping',
+    source: openTrufflehogLogsSource,
+    enabled: Boolean(openTrufflehogRun && ['running', 'starting', 'stopping'].includes(openTrufflehogRun.status)),
   })
 
-  // Active sessions hook — polls kali-sandbox session list
+  // Supply-Chain scan (L1) status + logs
+  const {
+    state: supplyChainState,
+    startSupplyChain,
+    stopSupplyChain,
+    pauseSupplyChain,
+    resumeSupplyChain,
+    getLastStartError: getSupplyStartError,
+  } = useSupplyChainStatus({ projectId, enabled: !!projectId })
+  const {
+    logs: supplyChainLogs,
+    clearLogs: clearSupplyChainLogs,
+  } = useSupplyChainSSE({
+    projectId,
+    enabled: supplyChainState?.status === 'running' || supplyChainState?.status === 'starting' || supplyChainState?.status === 'paused' || supplyChainState?.status === 'stopping' || supplyChainState?.status === 'pausing',
+  })
+  const handleStartSupplyChain = useCallback(async () => {
+    try {
+      clearSupplyChainLogs()
+      const result = await startSupplyChain()
+      if (result) {
+        // The logs drawer opens BEHIND Other Scans, so the modal has to get out
+        // of the way or the scan looks like it did nothing.
+        setIsOtherScansModalOpen(false)
+        setActiveLogsDrawer('supplyChain')
+        toast.info('Supply-Chain scan started')
+      }
+    } catch {
+      // Temporary -> Cancel / Add to queue; permanent -> error (Scan Queue Phase 3).
+      await handleStartFailure('supply_chain', getSupplyStartError?.())
+    }
+  }, [startSupplyChain, clearSupplyChainLogs, toast, getSupplyStartError, handleStartFailure])
+  const handleToggleSupplyChainLogs = useCallback(() => {
+    setActiveLogsDrawer(prev => prev === 'supplyChain' ? null : 'supplyChain')
+  }, [])
+  // Supply-chain input availability is no longer tracked here: the Other Scans
+  // card configures the input itself (upload or repository) and therefore is
+  // the only place that knows which source is selected and whether it is
+  // populated. Duplicating that here could only disagree with it.
+
+  // Active sessions hook - polls kali-sandbox session list
   const activeSessions = useActiveSessions({
     enabled: true,
     fastPoll: activeView === 'sessions',
@@ -440,10 +556,26 @@ export default function GraphPage() {
   // Sheet to pre-select inside a multi-sheet table when deep-linked (?sheet=...).
   // Cleared on any manual table switch so it never overrides a later manual open.
   const [deepLinkSheet, setDeepLinkSheet] = useState<string | null>(null)
+  // Unseen-row badges. The active tab is whichever table is on screen, so a tab
+  // the user is reading stops counting as unseen while they read it.
+  const {
+    counts: unseenCounts,
+    total: unseenTotal,
+    markSeen: markTabSeen,
+  } = useUnseenCounts(projectId, activeView === 'table' ? tableViewMode : null)
+
   const [jsReconSearch, setJsReconSearch] = useState('')
   const [jsReconData, setJsReconData] = useState<JsReconData | null>(null)
   const [activeNodeTypes, setActiveNodeTypes] = useState<Set<string>>(new Set())
   const [tableInitialized, setTableInitialized] = useState(false)
+
+  // Clear a tab's badge the moment it is opened, rather than on the next poll:
+  // a number that lingers for up to a poll interval after the user has looked
+  // at the rows reads as "this is stuck", not "this is fresh".
+  useEffect(() => {
+    if (activeView !== 'table') return
+    markTabSeen(tableViewMode)
+  }, [activeView, tableViewMode, markTabSeen])
 
   // Persistent per-project filter for which node types are hidden in the graph
   // bottom-bar chips. Survives reloads and project switches.
@@ -497,7 +629,7 @@ export default function GraphPage() {
 
   useEffect(() => {
     // Defer first init until BOTH the graph data has types AND the user prefs
-    // have loaded — otherwise we'd briefly show "all visible" and either flicker
+    // have loaded - otherwise we'd briefly show "all visible" and either flicker
     // or overwrite the saved selection.
     if (nodeTypes.length > 0 && !tableInitialized && !graphFilterPrefsLoading) {
       const hidden = new Set(savedHiddenTypes)
@@ -645,13 +777,21 @@ export default function GraphPage() {
     return { ...data, nodes: filteredNodes, links: filteredLinks }
   }, [data, activeNodeTypes, nodeTypes.length, hiddenSessions, CHAIN_NODE_TYPES])
 
+  // Hard render cap: measured on the node set clustering would actually process
+  // (active saved-filter view, or the type/session-filtered set) - not the raw
+  // unfiltered graph - so a large project narrowed by a filter still renders.
+  const renderSource = filterGraphData ?? filteredGraphData
+  const overNodeCap = isOverNodeCap(renderSource?.nodes.length ?? 0)
+
   // Clustered graph data for GraphCanvas (collapses >30 same-type leaf neighbors sharing a parent).
   // Applied AFTER filtering so hiding a child type also dissolves its clusters.
+  // Skipped entirely when over the hard cap - clustering is the expensive step that would freeze the tab.
   const clusteredGraphData = useMemo(() => {
+    if (overNodeCap) return undefined
     const src = filterGraphData ?? filteredGraphData
     if (!src) return undefined
     return clusterGraphData(src)
-  }, [filterGraphData, filteredGraphData])
+  }, [overNodeCap, filterGraphData, filteredGraphData])
 
   // Stable graph data for GraphCanvas: preserves node object identity across
   // refetches and pre-resolves link source/target string ids to node refs.
@@ -660,7 +800,7 @@ export default function GraphPage() {
   // finishes resolving ids on its next tick.
   const stableGraphData = useStableGraphData(clusteredGraphData)
 
-  // Clusters count as single nodes for the 3D threshold — use clustered count.
+  // Clusters count as single nodes for the 3D threshold - use clustered count.
   const displayedNodeCount = stableGraphData?.nodes.length ?? 0
   const effectiveIs3D = is3D && displayedNodeCount <= AUTO_2D_THRESHOLD
 
@@ -841,13 +981,25 @@ export default function GraphPage() {
     }
   }, [projectId])
 
-  // Check for recon/GVM/GitHub Hunt/TruffleHog data on mount and when project changes
+  // Check if Supply-Chain (L1) data exists
+  const checkSupplyChainData = useCallback(async () => {
+    if (!projectId) return
+    try {
+      const response = await fetch(`/api/supply-chain/${projectId}/download`, { method: 'HEAD' })
+      setHasSupplyChainData(response.ok)
+    } catch {
+      setHasSupplyChainData(false)
+    }
+  }, [projectId])
+
+  // Check for recon/GVM/GitHub Hunt/TruffleHog/Supply-Chain data on mount and when project changes
   useEffect(() => {
     checkReconData()
     checkGvmData()
     checkGithubHuntData()
     checkTrufflehogData()
-  }, [checkReconData, checkGvmData, checkGithubHuntData, checkTrufflehogData])
+    checkSupplyChainData()
+  }, [checkReconData, checkGvmData, checkGithubHuntData, checkTrufflehogData, checkSupplyChainData])
 
   // Bypass all caches and refetch, with a delayed second fetch
   // to catch background graph-DB writes that may still be flushing.
@@ -884,14 +1036,26 @@ export default function GraphPage() {
     }
   }, [githubHuntState?.status, refetchAfterCompletion, checkGithubHuntData])
 
-  // Refresh when TruffleHog completes
+  // Refresh when ANY TruffleHog source completes. Keyed on the joined statuses
+  // so a second source finishing still triggers a refetch.
+  const trufflehogStatusKey = trufflehogRuns.map(r => `${r.source}:${r.status}`).join(',')
   useEffect(() => {
-    if (trufflehogState?.status === 'completed' || trufflehogState?.status === 'error') {
+    if (trufflehogRuns.some(r => r.status === 'completed' || r.status === 'error')) {
       const cleanup = refetchAfterCompletion()
       checkTrufflehogData()
       return cleanup
     }
-  }, [trufflehogState?.status, refetchAfterCompletion, checkTrufflehogData])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trufflehogStatusKey, refetchAfterCompletion, checkTrufflehogData])
+
+  // Refresh when Supply-Chain (L1) completes
+  useEffect(() => {
+    if (supplyChainState?.status === 'completed' || supplyChainState?.status === 'error') {
+      const cleanup = refetchAfterCompletion()
+      checkSupplyChainData()
+      return cleanup
+    }
+  }, [supplyChainState?.status, refetchAfterCompletion, checkSupplyChainData])
 
   // Refresh graph when any partial recon run completes (detected via status changes in polling)
   const prevPartialRunStatusesRef = useRef<Record<string, string>>({})
@@ -911,9 +1075,21 @@ export default function GraphPage() {
     }
   }, [allPartialReconRuns, refetchAfterCompletion])
 
-  const handleToggleAI = useCallback(() => {
+  const handleToggleAI = useCallback(async () => {
+    // Section 4.2: the agent ALWAYS runs against the current (active) version -
+    // it only ever queries the live graph. Say so before opening the drawer over
+    // a past-version view, so the user is never confused about what it sees.
+    if (!isAIOpen && isViewingPastVersion) {
+      const proceed = await confirmModal(
+        `The graph is showing an older version (${viewedVersion?.label ?? 'a saved snapshot'}). ` +
+        `The agent will run against the active version${activeVersion ? ` (${activeVersion.label})` : ''}. ` +
+        'To have the agent work on this older version, activate it first.',
+        'Agent runs on the active version'
+      )
+      if (!proceed) return
+    }
     setIsAIOpen((prev) => !prev)
-  }, [])
+  }, [isAIOpen, isViewingPastVersion, viewedVersion, activeVersion, confirmModal])
 
   const handleCloseAI = useCallback(() => {
     setIsAIOpen(false)
@@ -957,50 +1133,65 @@ export default function GraphPage() {
 
   // Auto-open recon modal when navigating from project settings with autostart param
   useEffect(() => {
+    // A deep link that names a project must not be applied against whichever
+    // project the provider still holds: it resolves ?project= with an async
+    // fetch, so the first commit here can be the PREVIOUS one. Acting then also
+    // rewrites the URL to that other project - a scan modal on the wrong target.
+    // Wait for the provider to catch up; this effect re-runs when it does.
+    const urlProjectId = searchParams.get('project')
+    if (urlProjectId && urlProjectId !== projectId) return
+
     if (searchParams.get('autostart') === 'true' && projectId) {
       setIsReconModalOpen(true)
       router.replace(`/graph?project=${projectId}`)
     }
     const openLogs = searchParams.get('openlogs')
     if (openLogs && projectId) {
-      setActiveLogsDrawer(openLogs as 'recon' | 'gvm' | 'githubHunt' | 'trufflehog' | `partialRecon:${string}`)
+      setActiveLogsDrawer(openLogs as 'recon' | 'gvm' | 'githubHunt' | `trufflehog:${string}` | `partialRecon:${string}`)
       router.replace(`/graph?project=${projectId}`)
     }
     // Deep-link into a specific Red Zone table (e.g. ?table=aiRisk from the AI
     // Attack Surface page's "Show findings" button).
-    const tableParam = searchParams.get('table')
+    // Validated, not cast: an unknown ?table= value used to fall through to All
+    // Nodes while looking like the link worked. Legacy names are aliased.
+    const tableParam = parseTableViewMode(searchParams.get('table'))
     if (tableParam && projectId) {
       setActiveView('table')
-      setTableViewMode(tableParam as TableViewMode)
+      setTableViewMode(tableParam)
       setDeepLinkSheet(searchParams.get('sheet'))   // optional sub-sheet to open
+      router.replace(`/graph?project=${projectId}`)
+    }
+    // "Start to Scan" in a project-settings section header: the settings page
+    // saved and sent the operator here with the scan's own modal to open.
+    const scanParam = parseScanModal(searchParams.get('scan'))
+    if (scanParam && projectId) {
+      if (scanParam === 'gvm') setIsGvmModalOpen(true)
+      else setIsOtherScansModalOpen(true)
       router.replace(`/graph?project=${projectId}`)
     }
   }, [searchParams, projectId, router])
 
-  const handleConfirmRecon = useCallback(async () => {
+  const handleConfirmRecon = useCallback(async (mode: ScanMode = 'new') => {
     clearLogs()
-    const result = await startRecon()
+    const result = await startRecon(mode)
     if (result) {
+      refreshScanVersions()
       setIsReconModalOpen(false)
       setActiveLogsDrawer('recon')
-      toast.info('Recon scan started')
+      toast.info(mode === 'new'
+        ? 'Previous graph saved as a version - recon scan started'
+        : 'Recon scan started (previous graph discarded)')
       return
     }
-    // Failed to start — surface a tailored modal (Part 5). Memory-governor
-    // rejections carry a structured limit; distinguish "configured limit" (raise
-    // a setting) from "RAM limit" (retry / free memory).
+    // Failed to start. On a temporary failure (RAM/hard limit, activation, 409)
+    // the shared handler offers Cancel / Add to queue; permanent failures fall
+    // back to a single-button error (Scan Queue Phase 3).
     const startErr = getLastStartError?.()
     if (startErr) {
       setIsReconModalOpen(false)
-      const title =
-        startErr.limit?.limitType === 'hard'
-          ? 'Scan limit reached'
-          : startErr.limit?.limitType === 'ram'
-            ? 'Not enough memory'
-            : 'Could not start scan'
-      alertError(startErr.message, title)
+      await handleStartFailure('full_recon', startErr, { mode })
     }
-  }, [startRecon, clearLogs, toast, getLastStartError, alertError])
+  }, [startRecon, clearLogs, toast, getLastStartError, handleStartFailure, refreshScanVersions])
 
   const handleDownloadJSON = useCallback(async () => {
     if (!projectId) return
@@ -1009,6 +1200,15 @@ export default function GraphPage() {
 
   const handleDeleteNode = useCallback(async (nodeId: string) => {
     if (!projectId) return
+    // A past version is an immutable saved snapshot: no mutation affordance may
+    // act on it (and node delete would otherwise silently hit the LIVE graph).
+    if (isViewingPastVersion) {
+      alertError(
+        'You are viewing a saved version, which is read-only. Switch back to the active version to delete nodes.',
+        'Read-only version'
+      )
+      return
+    }
     const res = await fetch(`/api/graph?nodeId=${nodeId}&projectId=${projectId}`, {
       method: 'DELETE',
     })
@@ -1019,25 +1219,41 @@ export default function GraphPage() {
     }
     toast.success('Node deleted')
     refetchGraph()
-  }, [projectId, refetchGraph, toast])
+  }, [projectId, refetchGraph, toast, isViewingPastVersion, alertError])
 
   const handleToggleLogs = useCallback(() => {
     setActiveLogsDrawer(prev => prev === 'recon' ? null : 'recon')
   }, [])
 
   const handleStartGvm = useCallback(() => {
+    if (isViewingPastVersion) {
+      alertError(PAST_VERSION_SCAN_MSG, 'Read-only version')
+      return
+    }
     setIsGvmModalOpen(true)
-  }, [])
+  }, [isViewingPastVersion, alertError])
 
   const handleConfirmGvm = useCallback(async () => {
+    if (isViewingPastVersion) {
+      alertError(PAST_VERSION_SCAN_MSG, 'Read-only version')
+      return
+    }
     clearGvmLogs()
     const result = await startGvm()
     if (result) {
       setIsGvmModalOpen(false)
       setActiveLogsDrawer('gvm')
       toast.info('GVM scan started')
+      return
     }
-  }, [startGvm, clearGvmLogs, toast])
+    // Failed to start: temporary -> Cancel / Add to queue; permanent -> error
+    // (Scan Queue Phase 3). startGvm keeps its return-null contract.
+    const startErr = getGvmStartError?.()
+    if (startErr) {
+      setIsGvmModalOpen(false)
+      await handleStartFailure('gvm', startErr)
+    }
+  }, [startGvm, clearGvmLogs, toast, isViewingPastVersion, alertError, getGvmStartError, handleStartFailure])
 
   const handleDownloadGvmJSON = useCallback(async () => {
     if (!projectId) return
@@ -1049,18 +1265,23 @@ export default function GraphPage() {
   }, [])
 
   const handleStartGithubHunt = useCallback(async () => {
+    if (isViewingPastVersion) {
+      alertError(PAST_VERSION_SCAN_MSG, 'Read-only version')
+      return
+    }
     try {
       clearGithubHuntLogs()
       const result = await startGithubHunt()
       if (result) {
+        setIsOtherScansModalOpen(false)
         setActiveLogsDrawer('githubHunt')
         toast.info('GitHub Hunt started')
       }
-    } catch (err) {
-      console.error('Failed to start GitHub Hunt:', err)
-      toast.error('Failed to start GitHub Hunt')
+    } catch {
+      // Temporary -> Cancel / Add to queue; permanent -> error (Scan Queue Phase 3).
+      await handleStartFailure('github_hunt', getGithubStartError?.())
     }
-  }, [startGithubHunt, clearGithubHuntLogs, toast])
+  }, [startGithubHunt, clearGithubHuntLogs, toast, isViewingPastVersion, getGithubStartError, handleStartFailure])
 
   const handleDownloadGithubHuntJSON = useCallback(async () => {
     if (!projectId) return
@@ -1071,27 +1292,35 @@ export default function GraphPage() {
     setActiveLogsDrawer(prev => prev === 'githubHunt' ? null : 'githubHunt')
   }, [])
 
-  const handleStartTrufflehog = useCallback(async () => {
+  const handleStartTrufflehog = useCallback(async (source: string) => {
+    if (isViewingPastVersion) return
     try {
       clearTrufflehogLogs()
-      const result = await startTrufflehog()
+      const result = await startTrufflehog(source)
       if (result) {
-        setActiveLogsDrawer('trufflehog')
-        toast.info('Trufflehog scan started')
+        setIsOtherScansModalOpen(false)
+        setActiveLogsDrawer(`trufflehog:${source}`)
+        toast.info(`Secret Multiscanner ${source} scan started`)
+      } else {
+        throw new Error('start failed')
       }
-    } catch (err) {
-      console.error('Failed to start Trufflehog:', err)
-      toast.error('Failed to start Trufflehog')
+    } catch {
+      await handleStartFailure('trufflehog', getTrufflehogStartError?.(), { source })
     }
-  }, [startTrufflehog, clearTrufflehogLogs, toast])
+  }, [startTrufflehog, clearTrufflehogLogs, toast, isViewingPastVersion, getTrufflehogStartError, handleStartFailure])
 
   const handleDownloadTrufflehogJSON = useCallback(async () => {
     if (!projectId) return
     window.open(`/api/trufflehog/${projectId}/download`, '_blank')
   }, [projectId])
 
-  const handleToggleTrufflehogLogs = useCallback(() => {
-    setActiveLogsDrawer(prev => prev === 'trufflehog' ? null : 'trufflehog')
+  const handleDownloadSupplyChainJSON = useCallback(async () => {
+    if (!projectId) return
+    window.open(`/api/supply-chain/${projectId}/download`, '_blank')
+  }, [projectId])
+
+  const handleToggleTrufflehogLogs = useCallback((source: string) => {
+    setActiveLogsDrawer(prev => prev === `trufflehog:${source}` ? null : `trufflehog:${source}`)
   }, [])
 
   // Auto-open partial recon logs drawer when a new run appears or transitions to running
@@ -1122,9 +1351,7 @@ export default function GraphPage() {
   const handlePauseGithubHunt = useCallback(async () => { await pauseGithubHunt() }, [pauseGithubHunt])
   const handleResumeGithubHunt = useCallback(async () => { await resumeGithubHunt() }, [resumeGithubHunt])
   const handleStopGithubHunt = useCallback(async () => { await stopGithubHunt() }, [stopGithubHunt])
-  const handlePauseTrufflehog = useCallback(async () => { await pauseTrufflehog() }, [pauseTrufflehog])
-  const handleResumeTrufflehog = useCallback(async () => { await resumeTrufflehog() }, [resumeTrufflehog])
-  const handleStopTrufflehog = useCallback(async () => { await stopTrufflehog() }, [stopTrufflehog])
+  const handleStopTrufflehog = useCallback(async (source: string) => { await stopTrufflehog(source) }, [stopTrufflehog])
 
   // Partial Recon handlers
   const handleStopPartialRecon = useCallback(async (runId: string) => { await stopPartialRecon(runId) }, [stopPartialRecon])
@@ -1132,7 +1359,7 @@ export default function GraphPage() {
     setActiveLogsDrawer(prev => prev === `partialRecon:${runId}` ? null : `partialRecon:${runId}`)
   }, [])
 
-  // Emergency Pause All — freezes every running pipeline and agent at once
+  // Emergency Pause All - freezes every running pipeline and agent at once
   const isAnyPipelineRunning = isReconRunning || isGvmRunning || isGithubHuntRunning || isTrufflehogRunning || isAgentRunning || isPartialReconRunning
   const [isEmergencyPausing, setIsEmergencyPausing] = useState(false)
 
@@ -1155,8 +1382,12 @@ export default function GraphPage() {
     if (githubHuntState?.status === 'running' || githubHuntState?.status === 'starting') {
       tasks.push(pauseGithubHunt())
     }
-    if (trufflehogState?.status === 'running' || trufflehogState?.status === 'starting') {
-      tasks.push(pauseTrufflehog())
+    // TruffleHog has no pause (dropped with the multi-source migration, matching
+    // ai_attack): emergency stop stops each live SOURCE.
+    for (const run of trufflehogRuns) {
+      if (run.status === 'running' || run.status === 'starting') {
+        tasks.push(stopTrufflehog(run.source ?? ''))
+      }
     }
     for (const run of activePartialRecons) {
       if (run.status === 'running' || run.status === 'starting') {
@@ -1166,7 +1397,7 @@ export default function GraphPage() {
     // Stop all running AI agent conversations
     tasks.push(fetch('/api/agent/emergency-stop-all', { method: 'POST' }))
     await Promise.allSettled(tasks)
-  }, [reconState?.status, gvmState?.status, githubHuntState?.status, trufflehogState?.status, activePartialRecons, pauseRecon, pauseGvm, pauseGithubHunt, pauseTrufflehog, stopPartialRecon])
+  }, [reconState?.status, gvmState?.status, githubHuntState?.status, trufflehogRuns, activePartialRecons, pauseRecon, pauseGvm, pauseGithubHunt, stopTrufflehog, stopPartialRecon])
 
   // Show message if no project is selected
   if (!projectLoading && !projectId) {
@@ -1229,16 +1460,10 @@ export default function GraphPage() {
         githubHuntStatus={githubHuntState?.status || 'idle'}
         hasGithubHuntData={hasGithubHuntData}
         isGithubHuntLogsOpen={activeLogsDrawer === 'githubHunt'}
-        // TruffleHog props
-        onStartTrufflehog={handleStartTrufflehog}
-        onPauseTrufflehog={handlePauseTrufflehog}
-        onResumeTrufflehog={handleResumeTrufflehog}
-        onStopTrufflehog={handleStopTrufflehog}
-        onDownloadTrufflehogJSON={handleDownloadTrufflehogJSON}
-        onToggleTrufflehogLogs={handleToggleTrufflehogLogs}
-        trufflehogStatus={trufflehogState?.status || 'idle'}
+        // TruffleHog props: the toolbar only shows whether a source is live;
+        // the per-source controls are in the Other Scans modal.
+        isTrufflehogRunning={isTrufflehogRunning}
         hasTrufflehogData={hasTrufflehogData}
-        isTrufflehogLogsOpen={activeLogsDrawer === 'trufflehog'}
         // Partial Recon props (multi-run)
         activePartialRecons={activePartialRecons}
         activePartialReconLogsDrawer={activePartialReconRunId}
@@ -1255,6 +1480,13 @@ export default function GraphPage() {
         isAnyPipelineRunning={isAnyPipelineRunning}
         isEmergencyPausing={isEmergencyPausing}
         tunnelStatus={tunnelStatus}
+        // Scan Timeline (version switch)
+        scanVersions={scanVersions}
+        selectedVersionId={selectedVersionId}
+        onSelectVersion={setSelectedVersionId}
+        onManageVersions={() => setIsVersionManagerOpen(true)}
+        isActivatingVersion={isActivatingVersion}
+        viewingPastVersion={isViewingPastVersion}
         // Agent status
         agentActiveCount={agentSummary.activeCount}
         agentConversations={agentSummary.conversations}
@@ -1265,6 +1497,9 @@ export default function GraphPage() {
         onClose={() => setIsOtherScansModalOpen(false)}
         hasReconData={hasReconData}
         hasGithubToken={hasGithubToken}
+        // Scan Timeline: past versions are read-only; the raw JSON is latest-only.
+        viewingPastVersion={isViewingPastVersion}
+        isActivatingVersion={isActivatingVersion}
         // GitHub Hunt
         onStartGithubHunt={handleStartGithubHunt}
         onPauseGithubHunt={handlePauseGithubHunt}
@@ -1277,14 +1512,24 @@ export default function GraphPage() {
         isGithubHuntLogsOpen={activeLogsDrawer === 'githubHunt'}
         // TruffleHog
         onStartTrufflehog={handleStartTrufflehog}
-        onPauseTrufflehog={handlePauseTrufflehog}
-        onResumeTrufflehog={handleResumeTrufflehog}
         onStopTrufflehog={handleStopTrufflehog}
         onDownloadTrufflehogJSON={handleDownloadTrufflehogJSON}
         onToggleTrufflehogLogs={handleToggleTrufflehogLogs}
-        trufflehogStatus={trufflehogState?.status || 'idle'}
+        trufflehogProfiles={trufflehogProfiles}
+        trufflehogRunsBySource={trufflehogRunsBySource}
         hasTrufflehogData={hasTrufflehogData}
-        isTrufflehogLogsOpen={activeLogsDrawer === 'trufflehog'}
+        openTrufflehogLogsSource={openTrufflehogLogsSource}
+        // Supply Chain (L1)
+        onStartSupplyChain={handleStartSupplyChain}
+        onPauseSupplyChain={() => { void pauseSupplyChain() }}
+        onResumeSupplyChain={() => { void resumeSupplyChain() }}
+        onStopSupplyChain={() => { void stopSupplyChain() }}
+        onDownloadSupplyChainJSON={handleDownloadSupplyChainJSON}
+        onToggleSupplyChainLogs={handleToggleSupplyChainLogs}
+        supplyChainStatus={supplyChainState?.status || 'idle'}
+        hasSupplyChainData={hasSupplyChainData}
+        projectId={projectId || undefined}
+        isSupplyChainLogsOpen={activeLogsDrawer === 'supplyChain'}
       />
 
       <ViewTabs
@@ -1306,6 +1551,8 @@ export default function GraphPage() {
         onDeleteFilter={handleDeleteFilter}
         tableViewMode={tableViewMode}
         onTableViewModeChange={(m) => { setDeepLinkSheet(null); setTableViewMode(m) }}
+        unseenCounts={unseenCounts}
+        unseenTotal={unseenTotal}
         jsReconSearch={jsReconSearch}
         onJsReconSearchChange={setJsReconSearch}
         onJsReconExportCsv={jsReconData ? async () => {
@@ -1329,6 +1576,8 @@ export default function GraphPage() {
         showLabels={showLabels}
         onToggle3D={setIs3D}
         onToggleLabels={setShowLabels}
+        renderEnabled={!graphRenderOff}
+        onToggleRender={setGraphRenderEnabled}
         nodeCount={displayedNodeCount}
       />
 
@@ -1338,7 +1587,7 @@ export default function GraphPage() {
             node={selectedNode}
             isOpen={drawerOpen}
             onClose={clearSelection}
-            onDeleteNode={handleDeleteNode}
+            onDeleteNode={isViewingPastVersion ? undefined : handleDeleteNode}
             expandedChild={expandedChild}
             onExpandChild={expandChild}
             onCollapseChild={collapseChild}
@@ -1347,20 +1596,46 @@ export default function GraphPage() {
 
         <div ref={contentRef} className={styles.content}>
           {activeView === 'graph' ? (
-            <GraphCanvas
-              data={stableGraphData}
-              isLoading={filterLoading || isLoading}
-              error={error}
-              projectId={projectId || ''}
-              is3D={effectiveIs3D}
-              width={dimensions.width}
-              height={dimensions.height}
-              showLabels={showLabels}
-              selectedNode={selectedNode}
-              onNodeClick={handleNodeClick}
-              isDark={isDark}
-              activeChainId={sessionId}
-            />
+            graphRenderOff ? (
+              <div className={styles.nodeCap}>
+                <h2>Graph rendering is off</h2>
+                <p>
+                  Rendering is usually switched off once a graph has grown large enough that
+                  laying it out makes the tab sluggish.
+                </p>
+                <p>
+                  Your data is untouched: open the Node inspector section to browse every
+                  node and its properties, or turn rendering back on with the Render switch
+                  at the top right.
+                </p>
+                <button className="primaryButton" onClick={() => setGraphRenderEnabled(true)}>
+                  Turn rendering on
+                </button>
+              </div>
+            ) : overNodeCap ? (
+              <div className={styles.nodeCap}>
+                <h2>Graph too large to render</h2>
+                <p>
+                  This graph has more than 100,000 nodes. Rendering is disabled to keep your
+                  browser responsive. To review the recon data, consult the Node inspector section instead.
+                </p>
+              </div>
+            ) : (
+              <GraphCanvas
+                data={stableGraphData}
+                isLoading={filterLoading || isLoading}
+                error={error}
+                projectId={projectId || ''}
+                is3D={effectiveIs3D}
+                width={dimensions.width}
+                height={dimensions.height}
+                showLabels={showLabels}
+                selectedNode={selectedNode}
+                onNodeClick={handleNodeClick}
+                isDark={isDark}
+                activeChainId={sessionId}
+              />
+            )
           ) : activeView === 'graphViews' ? (
             <GraphViews
               projectId={projectId || ''}
@@ -1373,11 +1648,36 @@ export default function GraphPage() {
               onFilterCreatedAndSelect={handleFilterCreatedAndSelect}
             />
           ) : activeView === 'table' ? (
-            tableViewMode === 'nodeDetails' ? (
+            // F0: the graph map, Node Inspector and All Nodes render the SELECTED
+            // version's payload; every analytics/RedZone panel below runs Cypher
+            // against the live graph, so it always reflects the ACTIVE version.
+            tableViewMode === 'scanSchedule' ? (
+              // Schedules + run history are project-level, not version-scoped.
+              <ScanScheduleTable projectId={projectId} />
+            ) : tableViewMode === 'reconDelta' ? (
+              // Recon Delta compares two stored versions, so it works regardless
+              // of which version is being viewed.
+              <ReconDeltaTable projectId={projectId} versions={scanVersions} isDark={isDark} />
+            ) : isViewingPastVersion && tableViewMode !== 'nodeDetails' && tableViewMode !== 'all' ? (
+              <div className={styles.pastVersionPanel}>
+                <ActiveVersionOnlyNotice
+                  activeVersionLabel={activeVersion?.label ?? 'the active version'}
+                  viewedVersionLabel={viewedVersion?.label ?? 'a saved snapshot'}
+                  onOpenManager={() => setIsVersionManagerOpen(true)}
+                />
+              </div>
+            ) : tableViewMode === 'triage' ? (
+              // Verdicts and mute state are LIVE, never version-scoped, so this
+              // sits BELOW the past-version guard: viewing an old snapshot shows
+              // the same "active version only" notice the RedZone panels show,
+              // rather than silently rendering current data under an old label.
+              <TriageTable projectId={projectId} />
+            ) : tableViewMode === 'nodeDetails' ? (
               <NodeDetailsTable
                 data={filterGraphData ?? data}
                 isLoading={filterLoading || isLoading}
                 error={error}
+                projectId={projectId}
               />
             ) : tableViewMode === 'jsRecon' ? (
               <JsReconTable projectId={projectId} search={jsReconSearch} onDataLoaded={setJsReconData} />
@@ -1407,8 +1707,10 @@ export default function GraphPage() {
               <DnsEmailTable projectId={projectId} />
             ) : tableViewMode === 'threatIntel' ? (
               <ThreatIntelTable projectId={projectId} />
-            ) : tableViewMode === 'supplyChain' ? (
-              <SupplyChainTable projectId={projectId} />
+            ) : tableViewMode === 'jsDepSignals' ? (
+              <JsDepSignalsTable projectId={projectId} />
+            ) : tableViewMode === 'supplyChainSca' ? (
+              <SupplyChainScaTable projectId={projectId} initialSheet={deepLinkSheet} />
             ) : tableViewMode === 'dnsDrift' ? (
               <DnsDriftTable projectId={projectId} />
             ) : tableViewMode === 'webCachePoison' ? (
@@ -1421,6 +1723,7 @@ export default function GraphPage() {
                 rows={effectiveTableRows}
                 globalFilter={globalFilter}
                 onGlobalFilterChange={setGlobalFilter}
+                projectId={projectId}
               />
             )
           ) : activeView === 'sessions' ? (
@@ -1453,6 +1756,9 @@ export default function GraphPage() {
         logs={reconLogs}
         currentPhase={currentPhase}
         currentPhaseNumber={currentPhaseNumber}
+        currentGroup={currentGroup}
+        groupNumber={groupNumber}
+        totalGroups={totalGroups}
         status={reconState?.status || 'idle'}
         errorMessage={reconState?.error}
         onClearLogs={clearLogs}
@@ -1496,20 +1802,34 @@ export default function GraphPage() {
       />
 
       <ReconLogsDrawer
-        isOpen={activeLogsDrawer === 'trufflehog'}
+        isOpen={Boolean(openTrufflehogLogsSource)}
         onClose={() => setActiveLogsDrawer(null)}
         logs={trufflehogLogs}
         currentPhase={trufflehogCurrentPhase}
         currentPhaseNumber={trufflehogCurrentPhaseNumber}
-        status={trufflehogState?.status || 'idle'}
-        errorMessage={trufflehogState?.error}
+        status={openTrufflehogRun?.status || 'idle'}
+        errorMessage={openTrufflehogRun?.error}
         onClearLogs={clearTrufflehogLogs}
-        onPause={handlePauseTrufflehog}
-        onResume={handleResumeTrufflehog}
-        onStop={handleStopTrufflehog}
-        title="TruffleHog Secret Scanner Logs"
+        onStop={() => { if (openTrufflehogLogsSource) void handleStopTrufflehog(openTrufflehogLogsSource) }}
+        title={`Secret Multiscanner Logs — ${openTrufflehogLogsSource ?? ''}`}
         phases={TRUFFLEHOG_PHASES}
         totalPhases={3}
+      />
+
+      <ReconLogsDrawer
+        isOpen={activeLogsDrawer === 'supplyChain'}
+        onClose={() => setActiveLogsDrawer(null)}
+        logs={supplyChainLogs}
+        currentPhase={null}
+        currentPhaseNumber={null}
+        status={supplyChainState?.status || 'idle'}
+        errorMessage={supplyChainState?.error}
+        onClearLogs={clearSupplyChainLogs}
+        onPause={() => { void pauseSupplyChain() }}
+        onResume={() => { void resumeSupplyChain() }}
+        onStop={() => { void stopSupplyChain() }}
+        title="Supply Chain Scanner Logs"
+        totalPhases={1}
       />
 
       {allPartialReconRuns.map(run => (
@@ -1567,8 +1887,22 @@ export default function GraphPage() {
         targetDomain={currentProject?.targetDomain || 'Unknown'}
         ipMode={currentProject?.ipMode}
         targetIps={currentProject?.targetIps}
+        batchDomains={currentProject?.domainBatchDomains}
         stats={graphStats}
         isLoading={isReconLoading}
+        currentVersionLabel={activeVersion?.label ?? null}
+      />
+
+      <VersionManager
+        isOpen={isVersionManagerOpen}
+        onClose={() => setIsVersionManagerOpen(false)}
+        projectId={projectId || ''}
+        versions={scanVersions}
+        onChanged={refreshScanVersions}
+        onActivated={() => { refetchFresh(); refetchGraph() }}
+        selectedVersionId={selectedVersionId}
+        onSelectVersion={setSelectedVersionId}
+        liveScanStatus={reconState?.status}
       />
 
       <GvmConfirmModal

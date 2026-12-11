@@ -70,8 +70,9 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
     const body = await request.json()
     const { name, email, role, defaultAgentModel, defaultAiPipelineModel } = body
 
-    // Check permissions
-    if (!isInternalRequest(request)) {
+    // Check permissions. S2/E2: internal-key no longer bypasses -- updating a
+    // user (esp. role escalation) requires a real session.
+    {
       const session = await getSession()
       if (!session) {
         return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -134,7 +135,7 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
 
-    if (!isInternalRequest(request)) {
+    {  // S2/E2: deleting a user requires an admin session; no internal bypass.
       const session = await getSession()
       if (!session || session.role !== 'admin') {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
@@ -149,9 +150,32 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       }
     }
 
+    // Collect this user's captured-traffic body refs BEFORE the cascade removes
+    // the rows (user -> projects -> captured rows), so we can GC the now-orphaned
+    // blobs afterward (§6.6). Prisma cascade never touches the filesystem.
+    let capturedBodyRefs: (string | null)[] = []
+    try {
+      const doomed = await prisma.capturedHttpTransaction.findMany({
+        where: { userId: id }, select: { reqBodyRef: true, respBodyRef: true },
+      })
+      capturedBodyRefs = doomed.flatMap(r => [r.reqBodyRef, r.respBodyRef])
+    } catch (e) {
+      console.warn('Could not enumerate captured body refs before user delete:', e)
+    }
+
     await prisma.user.delete({
       where: { id }
     })
+
+    if (capturedBodyRefs.length > 0) {
+      try {
+        const { gcOrphanBodies } = await import('@/lib/captureBodies')
+        const gc = await gcOrphanBodies(capturedBodyRefs)
+        if (gc.deleted > 0) console.log(`[user-delete] GC'd ${gc.deleted} captured body blobs for user ${id}`)
+      } catch (e) {
+        console.warn('Captured body-blob GC failed on user delete:', e)
+      }
+    }
 
     return NextResponse.json({ success: true })
   } catch (error: unknown) {

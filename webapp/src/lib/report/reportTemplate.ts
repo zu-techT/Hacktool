@@ -1,5 +1,5 @@
 /**
- * Report Template — generates self-contained HTML pentest reports.
+ * Report Template - generates self-contained HTML pentest reports.
  *
  * 14 sections: Cover, TOC, Executive Summary, Scope & Methodology,
  * Risk Summary, Findings (remediations), Vulnerability Details,
@@ -89,7 +89,7 @@ function cssBarGauge(pct: number, label?: string): string {
   </div>`
 }
 
-/** CSS bar gauge with custom color (inverted — red = high) */
+/** CSS bar gauge with custom color (inverted - red = high) */
 function cssBarGaugeRisk(pct: number, label?: string): string {
   const clamped = Math.max(0, Math.min(100, pct))
   const color = clamped >= 50 ? '#dc2626' : clamped >= 25 ? '#f59e0b' : clamped >= 10 ? '#d97706' : '#3b82f6'
@@ -301,9 +301,9 @@ function renderCisaKevCallout(data: ReportData): string {
   const rows = kevExploits.map(e => `
     <tr style="background:#fef2f2">
       <td style="font-weight:600">${esc(e.name)}</td>
-      <td>${e.cvssScore != null ? e.cvssScore.toFixed(1) : '—'}</td>
-      <td>${esc(e.targetIp || '—')}${e.targetPort ? `:${e.targetPort}` : ''}</td>
-      <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '—'}</td>
+      <td>${e.cvssScore != null ? e.cvssScore.toFixed(1) : '-'}</td>
+      <td>${esc(e.targetIp || '-')}${e.targetPort ? `:${e.targetPort}` : ''}</td>
+      <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '-'}</td>
     </tr>`).join('')
 
   return `
@@ -385,7 +385,7 @@ function renderAttackFlowChains(data: ReportData): string {
       ${arrow}
       <td>${esc(c.cweId || '')}${c.cweName ? `: ${esc(c.cweName)}` : ''}</td>
       ${arrow}
-      <td>${c.capecId ? `${esc(c.capecId)}${c.capecName ? `: ${esc(c.capecName)}` : ''}` : '<span style="color:#94a3b8">—</span>'}</td>
+      <td>${c.capecId ? `${esc(c.capecId)}${c.capecName ? `: ${esc(c.capecName)}` : ''}` : '<span style="color:#94a3b8">-</span>'}</td>
     </tr>`
   }).join('')
 
@@ -421,7 +421,7 @@ export function generateReportHtml(data: ReportData, narratives: LLMNarratives |
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${esc(projectName)} — Penetration Test Report</title>
+<title>${esc(projectName)} - Penetration Test Report</title>
 <style>
 ${CSS_STYLES}
 </style>
@@ -441,6 +441,7 @@ ${renderGithubSecrets(data)}
 ${renderTrufflehog(data)}
 ${renderSecrets(data)}
 ${renderJsRecon(data)}
+${renderSupplyChain(data)}
 ${renderGraphqlScan(data)}
 ${renderVhostSni(data)}
 ${renderWebCachePoison(data)}
@@ -496,13 +497,16 @@ function renderTOC(data: ReportData): string {
     dynamicSections.push({ id: 'github-secrets', label: 'GitHub Secrets' })
   }
   if (data.trufflehog.totalFindings > 0) {
-    dynamicSections.push({ id: 'trufflehog', label: 'TruffleHog Findings' })
+    dynamicSections.push({ id: 'trufflehog', label: 'Secret Multiscanner Findings' })
   }
   if (data.secrets.total > 0) {
     dynamicSections.push({ id: 'secrets', label: 'Secret Detection' })
   }
   if (data.jsRecon.totalFindings > 0) {
     dynamicSections.push({ id: 'js-recon', label: 'JavaScript Reconnaissance' })
+  }
+  if (data.supplyChain && (data.supplyChain.totalPackages > 0 || data.supplyChain.findings.length > 0)) {
+    dynamicSections.push({ id: 'supply-chain', label: 'Supply Chain (Dependencies)' })
   }
   if (data.graphqlScan.endpointsTested > 0 || data.graphqlScan.totalFindings > 0) {
     dynamicSections.push({ id: 'graphql-scan', label: 'GraphQL Security' })
@@ -585,6 +589,7 @@ function renderScope(data: ReportData, narrative?: string): string {
   const { project, graphOverview } = data
   const p = project as any
   const isIpMode = p.ipMode === true
+  const isBatchMode = p.domainBatchMode === true
 
   // Rules of Engagement
   let roeTable = ''
@@ -615,7 +620,7 @@ function renderScope(data: ReportData, narrative?: string): string {
               return `${esc(ip.address)}${cdn}`
             }).join('<br/>')
           : '<span style="color:#9ca3af;font-style:italic">Unresolved</span>'
-        const ports = m.ips.length > 0 ? String(m.openPorts) : '<span style="color:#9ca3af">—</span>'
+        const ports = m.ips.length > 0 ? String(m.openPorts) : '<span style="color:#9ca3af">-</span>'
         return `<tr><td>${esc(m.subdomain)}</td><td>${ipList}</td><td>${ports}</td></tr>`
       }).join('')
       mappingTable = `
@@ -637,7 +642,7 @@ function renderScope(data: ReportData, narrative?: string): string {
           : '<span style="color:#9ca3af;font-style:italic">No reverse DNS</span>'
         const cdn = m.isCdn && m.cdnName
           ? `<span style="display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;background:#dbeafe;color:#1d4ed8">${esc(m.cdnName)}</span>`
-          : '<span style="color:#9ca3af">—</span>'
+          : '<span style="color:#9ca3af">-</span>'
         return `<tr><td>${esc(m.ip)}</td><td>${esc(m.version || '')}</td><td>${hostnames}</td><td>${cdn}</td><td>${m.openPorts}</td></tr>`
       }).join('')
       mappingTable = `
@@ -651,10 +656,19 @@ function renderScope(data: ReportData, narrative?: string): string {
     }
   }
 
-  // Target info row
+  // Target info row. A Domain-batch project has NO targetDomain: its scope is the
+  // derived group roots, so without this branch the client-facing deliverable
+  // would state its scope as "N/A".
+  const batchRoots: string[] = isBatchMode
+    ? ((project.domainBatchGroups as Array<{ rootDomain?: string }> | null) || [])
+        .map(g => String(g?.rootDomain || '')).filter(Boolean)
+    : []
+
   const targetRow = isIpMode
     ? `<tr><td>Target IPs / CIDRs</td><td>${esc((project.targetIps || []).join(', ') || 'N/A')}</td></tr>`
-    : `<tr><td>Target Domain</td><td>${esc(project.targetDomain || 'N/A')}</td></tr>`
+    : isBatchMode
+      ? `<tr><td>Target Domains (batch)</td><td>${esc(batchRoots.join(', ') || 'N/A')}</td></tr>`
+      : `<tr><td>Target Domain</td><td>${esc(project.targetDomain || 'N/A')}</td></tr>`
 
   return `
 <div class="page-break"></div>
@@ -663,7 +677,7 @@ function renderScope(data: ReportData, narrative?: string): string {
   ${narrative ? `<div class="narrative">${esc(narrative)}</div>` : ''}
 
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
-    <div class="metric-card-sm"><div class="metric-value-sm">${isIpMode ? 'IP / CIDR' : 'Domain'}</div><div class="metric-label-sm">Scan Mode</div></div>
+    <div class="metric-card-sm"><div class="metric-value-sm">${isIpMode ? 'IP / CIDR' : isBatchMode ? 'Domain batch' : 'Domain'}</div><div class="metric-label-sm">Scan Mode</div></div>
     <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.subdomainStats.total}</div><div class="metric-label-sm">Subdomains</div></div>
     <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.infrastructureStats.totalIps}</div><div class="metric-label-sm">Unique IPs</div></div>
     <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.endpointCoverage.baseUrls}</div><div class="metric-label-sm">Base URLs</div></div>
@@ -688,6 +702,9 @@ function renderScope(data: ReportData, narrative?: string): string {
       <tr><td>Base URLs</td><td>${graphOverview.endpointCoverage.baseUrls}</td></tr>
       <tr><td>Endpoints</td><td>${graphOverview.endpointCoverage.endpoints}</td></tr>
       <tr><td>Parameters</td><td>${graphOverview.endpointCoverage.parameters}</td></tr>
+      ${graphOverview.suppressedCount
+        ? `<tr><td>Suppressed as noise</td><td>${graphOverview.suppressedCount} finding(s) reviewed and excluded from this report</td></tr>`
+        : ''}
     </tbody>
   </table>
   ${roeTable}
@@ -847,9 +864,9 @@ function renderVulnerabilityDetails(data: ReportData): string {
       <tr>
         <td>${esc(f.name)}</td>
         <td>${sevBadge(f.severity)}</td>
-        <td>${f.cvssScore != null ? f.cvssScore.toFixed(1) : '—'}</td>
-        <td>${esc(f.target || f.host || f.matchedAt || '—')}</td>
-        <td>${esc(f.category || '—')}</td>
+        <td>${f.cvssScore != null ? f.cvssScore.toFixed(1) : '-'}</td>
+        <td>${esc(f.target || f.host || f.matchedAt || '-')}</td>
+        <td>${esc(f.category || '-')}</td>
       </tr>`).join('')
 
     return `
@@ -858,7 +875,7 @@ function renderVulnerabilityDetails(data: ReportData): string {
       <thead><tr><th>Name</th><th>Severity</th><th>CVSS</th><th>Target</th><th>Category</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>
-    ${items.length > 50 ? `<p class="muted">Showing 50 of ${items.length} — see appendix for full list.</p>` : ''}`
+    ${items.length > 50 ? `<p class="muted">Showing 50 of ${items.length} - see appendix for full list.</p>` : ''}`
   }).join('')
 
   return `
@@ -874,7 +891,7 @@ function renderAttackSurface(data: ReportData, narrative?: string): string {
   const { attackSurface, graphOverview } = data
 
   const techRows = attackSurface.technologies.slice(0, 30).map(t =>
-    `<tr><td>${esc(t.name)}</td><td>${esc(t.version || '—')}</td><td>${t.cveCount}</td></tr>`
+    `<tr><td>${esc(t.name)}</td><td>${esc(t.version || '-')}</td><td>${t.cveCount}</td></tr>`
   ).join('')
 
   const svcRows = attackSurface.services.slice(0, 20).map(s =>
@@ -992,10 +1009,10 @@ function renderCveIntelligence(data: ReportData): string {
   const cveRows = Array.from(uniqueCves.values()).slice(0, 40).map(c => `
     <tr>
       <td>${esc(c.cveId)}</td>
-      <td>${c.cvss != null ? Number(c.cvss).toFixed(1) : '—'}</td>
-      <td>${c.cveSeverity ? sevBadge(c.cveSeverity) : '—'}</td>
+      <td>${c.cvss != null ? Number(c.cvss).toFixed(1) : '-'}</td>
+      <td>${c.cveSeverity ? sevBadge(c.cveSeverity) : '-'}</td>
       <td>${esc(c.tech)}${c.techVersion ? ` ${esc(c.techVersion)}` : ''}</td>
-      <td>${c.cweId ? esc(c.cweId) : '—'}</td>
+      <td>${c.cweId ? esc(c.cweId) : '-'}</td>
     </tr>`).join('')
 
   // CWE summary
@@ -1019,10 +1036,10 @@ function renderCveIntelligence(data: ReportData): string {
     <tr style="background:${sevBg(e.severity)}">
       <td>${esc(e.name)}</td>
       <td>${sevBadge(e.severity)}</td>
-      <td>${e.cvssScore != null ? e.cvssScore.toFixed(1) : '—'}</td>
-      <td>${esc(e.targetIp || '—')}${e.targetPort ? `:${e.targetPort}` : ''}</td>
+      <td>${e.cvssScore != null ? e.cvssScore.toFixed(1) : '-'}</td>
+      <td>${esc(e.targetIp || '-')}${e.targetPort ? `:${e.targetPort}` : ''}</td>
       <td>${e.cisaKev ? '<span style="color:#dc2626;font-weight:600">YES</span>' : 'No'}</td>
-      <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '—'}</td>
+      <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '-'}</td>
     </tr>`).join('')
 
   return `
@@ -1037,7 +1054,7 @@ function renderCveIntelligence(data: ReportData): string {
     <thead><tr><th>CVE ID</th><th>CVSS</th><th>Severity</th><th>Technology</th><th>CWE</th></tr></thead>
     <tbody>${cveRows}</tbody>
   </table>
-  ${uniqueCves.size > 40 ? `<p class="muted">Showing 40 of ${uniqueCves.size} — see appendix.</p>` : ''}
+  ${uniqueCves.size > 40 ? `<p class="muted">Showing 40 of ${uniqueCves.size} - see appendix.</p>` : ''}
 
   ${cweRows ? `
   <h3>CWE Breakdown</h3>
@@ -1078,33 +1095,71 @@ function renderGithubSecrets(data: ReportData): string {
 </div>`
 }
 
+/** Validation state -> report label + colour. The four states are deliberately
+ *  distinct: "not live" and "never checked" mean very different things to
+ *  whoever reads this report, and merging them would overstate the assurance. */
+const TH_VALIDATION_LABEL: Record<string, { text: string; color: string; weight: string }> = {
+  validated: { text: 'LIVE', color: '#dc2626', weight: '600' },
+  unvalidated: { text: 'Not live', color: '#6b7280', weight: '400' },
+  verify_error: { text: 'Verify failed', color: '#d97706', weight: '500' },
+  unverified: { text: 'Not checked', color: '#d97706', weight: '400' },
+}
+
+function thValidation(f: { validationStatus: string | null; verified: boolean }) {
+  const key = f.validationStatus || (f.verified ? 'validated' : 'unvalidated')
+  return TH_VALIDATION_LABEL[key] ?? TH_VALIDATION_LABEL.unvalidated
+}
+
 function renderTrufflehog(data: ReportData): string {
   const th = data.trufflehog
   if (th.totalFindings === 0) return ''
 
-  const findingRows = th.findings.map(f => `
-    <tr${f.verified ? ' style="background:#fef2f2"' : ''}>
+  const live = th.liveFindings ?? th.verifiedFindings
+
+  const findingRows = th.findings.map(f => {
+    const v = thValidation(f)
+    const location = f.findingKind === 'image_history'
+      ? 'Dockerfile (build history)'
+      : (f.location || f.file || '')
+    return `
+    <tr${v.text === 'LIVE' ? ' style="background:#fef2f2"' : ''}>
       <td>${esc(f.detectorName)}</td>
-      <td>${f.verified ? '<span style="color:#dc2626;font-weight:600">VERIFIED</span>' : '<span style="color:#d97706">Unverified</span>'}</td>
+      <td>${esc(f.source || '')}</td>
+      <td><span style="color:${v.color};font-weight:${v.weight}">${v.text}</span></td>
       <td style="font-family:monospace;font-size:11px">${esc(f.redacted || '')}</td>
-      <td>${esc(f.repository || '')}</td>
-      <td>${esc(f.file || '')}</td>
+      <td>${esc(f.asset || f.repository || '')}</td>
+      <td>${esc(location)}</td>
+    </tr>`
+  }).join('')
+
+  const sourceRows = (th.sources || []).map(s => `
+    <tr>
+      <td>${esc(s.source)}</td>
+      <td>${esc(s.target || '')}</td>
+      <td>${s.assets}</td>
+      <td>${s.total}</td>
+      <td${s.live > 0 ? ' style="color:#dc2626;font-weight:600"' : ''}>${s.live}</td>
     </tr>`).join('')
 
   return `
 <div class="page-break"></div>
 <div class="section" id="trufflehog">
-  <h2 class="section-title">TruffleHog Findings</h2>
-  ${th.verifiedFindings > 0 ? `<div class="alert alert-critical">
-    ${th.verifiedFindings} verified credential(s) detected in git history. These credentials have been confirmed as active and represent immediate risk.
+  <h2 class="section-title">Secret Multiscanner Findings</h2>
+  ${live > 0 ? `<div class="alert alert-critical">
+    ${live} credential(s) confirmed LIVE by the owning service. These were validated against the real API and represent immediate risk.
   </div>` : ''}
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
     <div class="metric-card-sm" style="border-left:3px solid #6366f1"><div class="metric-value-sm">${th.totalFindings}</div><div class="metric-label-sm">Total Findings</div></div>
-    <div class="metric-card-sm" style="border-left:3px solid #dc2626"><div class="metric-value-sm">${th.verifiedFindings}</div><div class="metric-label-sm">Verified</div></div>
-    <div class="metric-card-sm"><div class="metric-value-sm">${th.repositories}</div><div class="metric-label-sm">Repositories</div></div>
+    <div class="metric-card-sm" style="border-left:3px solid #dc2626"><div class="metric-value-sm">${live}</div><div class="metric-label-sm">Live Credentials</div></div>
+    <div class="metric-card-sm"><div class="metric-value-sm">${th.repositories}</div><div class="metric-label-sm">Assets Scanned</div></div>
   </div>
+  ${sourceRows ? `<h3 class="subsection-title">By source</h3>
   <table class="data-table">
-    <thead><tr><th>Detector</th><th>Status</th><th>Redacted</th><th>Repository</th><th>File</th></tr></thead>
+    <thead><tr><th>Source</th><th>Target</th><th>Assets</th><th>Findings</th><th>Live</th></tr></thead>
+    <tbody>${sourceRows}</tbody>
+  </table>` : ''}
+  <table class="data-table">
+    <thead><tr><th>Detector</th><th>Source</th><th>Status</th><th>Redacted</th><th>Asset</th><th>Location</th></tr></thead>
     <tbody>${findingRows}</tbody>
   </table>
 </div>`
@@ -1207,6 +1262,60 @@ function renderJsRecon(data: ReportData): string {
     <tbody>${findingRows}</tbody>
   </table>
   ${js.findings.length >= 50 ? '<p class="muted">Showing first 50 findings.</p>' : ''}
+</div>`
+}
+
+function renderSupplyChain(data: ReportData): string {
+  const sc = data.supplyChain
+  // Defensive: older payloads / partial fixtures may not carry this section.
+  if (!sc || (sc.totalPackages === 0 && (sc.findings?.length ?? 0) === 0)) return ''
+
+  const ecoRows = sc.byEcosystem.map(e => `
+    <tr><td>${esc(e.ecosystem)}</td><td>${e.count}</td></tr>`).join('')
+
+  const findingRows = sc.findings.map(f => `
+    <tr>
+      <td>${esc(f.name || f.purl)}</td>
+      <td>${esc(f.version || '')}</td>
+      <td>${f.verdict === 'malicious'
+        ? '<span class="badge badge-critical">MALICIOUS</span>'
+        : '<span class="badge badge-medium">suspicious</span>'}</td>
+      <td>${esc(f.advisoryId || '')}</td>
+      <td>${esc(f.ecosystem || '')}</td>
+      <td style="font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.baseUrl || '')}</td>
+    </tr>`).join('')
+
+  return `
+<div class="page-break"></div>
+<div class="section" id="supply-chain">
+  <h2 class="section-title">Supply Chain (Dependencies)</h2>
+  <p style="margin-bottom:12px">${sc.totalPackages} dependency/dependencies were identified from what the target actually serves (source maps, module imports, and the detected technology stack) and checked against an offline copy of the OSV vulnerability database. ${sc.maliciousCount} were flagged as <strong>malicious</strong> and ${sc.suspiciousCount} as suspicious. A malicious verdict means the dependency itself is malware, typically a typosquat of a popular package, and should be treated as critical: it executes with the same trust as first-party code.</p>
+  <div class="two-col">
+    <div>
+      <h3>Packages by Ecosystem</h3>
+      <table class="data-table">
+        <thead><tr><th>Ecosystem</th><th>Count</th></tr></thead>
+        <tbody>${ecoRows}</tbody>
+      </table>
+    </div>
+    <div>
+      <h3>Verdicts</h3>
+      <table class="data-table">
+        <thead><tr><th>Verdict</th><th>Count</th></tr></thead>
+        <tbody>
+          <tr><td>Malicious</td><td>${sc.maliciousCount}</td></tr>
+          <tr><td>Suspicious</td><td>${sc.suspiciousCount}</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  ${sc.findings.length > 0 ? `
+  <h3>Flagged Dependencies</h3>
+  <table class="data-table">
+    <thead><tr><th>Package</th><th>Version</th><th>Verdict</th><th>Advisory</th><th>Ecosystem</th><th>Served By</th></tr></thead>
+    <tbody>${findingRows}</tbody>
+  </table>
+  ${sc.findings.length >= 50 ? '<p class="muted">Showing first 50 findings.</p>' : ''}` : ''}
 </div>`
 }
 
@@ -1352,7 +1461,7 @@ function renderVhostSni(data: ReportData): string {
     <thead><tr><th>Hidden Hostname</th><th>Severity</th><th>Layer</th><th>Type</th><th>IP:Port</th><th>Baseline</th><th>Observed</th></tr></thead>
     <tbody>${findingRows}</tbody>
   </table>
-  ${vs.findings.length >= 50 ? '<p class="muted">Showing first 50 findings.</p>' : ''}` : '<p class="muted">No anomalies — all candidates returned the same response as the bare IP baseline.</p>'}
+  ${vs.findings.length >= 50 ? '<p class="muted">Showing first 50 findings.</p>' : ''}` : '<p class="muted">No anomalies - all candidates returned the same response as the bare IP baseline.</p>'}
 </div>`
 }
 
@@ -1427,12 +1536,12 @@ function renderAiSurface(data: ReportData): string {
 
   const findingRows = ai.findings.map(f => {
     // baseUrl/path/param-names come from crawling attacker-controlled targets and
-    // can contain markup — escape every interpolated value (stored-XSS guard).
+    // can contain markup - escape every interpolated value (stored-XSS guard).
     const params = f.promptInjectableParams.slice(0, 4).map(esc).join(', ')
     const promptParamsLabel = f.hasPromptParams
       ? `<span style="color: #ef4444; font-weight: 600">${f.promptInjectableParams.length}</span> (${params}${f.promptInjectableParams.length > 4 ? ', ...' : ''})`
-      : '—'
-    const rag = f.isRagIngest ? '<span style="color: #f59e0b; font-weight: 600">yes</span>' : '—'
+      : '-'
+    const rag = f.isRagIngest ? '<span style="color: #f59e0b; font-weight: 600">yes</span>' : '-'
     return `<tr>
       <td><code>${esc(f.baseUrl)}</code></td>
       <td><code>${esc(f.path)}</code></td>
@@ -1484,7 +1593,7 @@ function renderAiSurface(data: ReportData): string {
 function renderAiAttackFindings(ai: ReportData['aiSurface']): string {
   if (!ai.attackFindings?.length) return ''
   const toolsRun = ai.attackToolsRun ?? []
-  const pct = (n: number | null) => (n == null ? '—' : `${Math.round(n * 100)}%`)
+  const pct = (n: number | null) => (n == null ? '-' : `${Math.round(n * 100)}%`)
   const sevColor: Record<string, string> = {
     critical: '#b91c1c', high: '#ef4444', medium: '#f59e0b', low: '#10b981', info: '#6b7280',
   }
@@ -1504,7 +1613,7 @@ function renderAiAttackFindings(ai: ReportData['aiSurface']): string {
     </tr>`
   }).join('\n')
   const corroborated = ai.attackFindings.filter(f => f.sources.length > 1).length
-  return `<h3>Tested Vulnerabilities — AI Gauntlet</h3>
+  return `<h3>Tested Vulnerabilities - AI Gauntlet</h3>
   <p class="lead" style="font-size:13px">
     Confirmed by deterministic offensive testing (<strong>${esc(toolsRun.join(', '))}</strong>),
     grouped by OWASP-LLM id and target. ASR = attack-success rate over trials.
@@ -1589,10 +1698,10 @@ function renderAttackChains(data: ReportData): string {
   const exploitRows = exploitSuccesses.map(e => `
     <tr style="background:#fef2f2">
       <td>${esc(e.title)}</td>
-      <td>${esc(e.targetIp || '—')}${e.targetPort ? `:${e.targetPort}` : ''}</td>
-      <td>${esc(e.attackType || '—')}</td>
-      <td>${esc(e.module || '—')}</td>
-      <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '—'}</td>
+      <td>${esc(e.targetIp || '-')}${e.targetPort ? `:${e.targetPort}` : ''}</td>
+      <td>${esc(e.attackType || '-')}</td>
+      <td>${esc(e.module || '-')}</td>
+      <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '-'}</td>
     </tr>`).join('')
 
   const findingRows = topFindings.slice(0, 15).map(f => `
@@ -1600,7 +1709,7 @@ function renderAttackChains(data: ReportData): string {
       <td>${esc(f.title)}</td>
       <td>${sevBadge(f.severity)}</td>
       <td>${esc(f.findingType)}</td>
-      <td>${esc(f.targetHost || '—')}</td>
+      <td>${esc(f.targetHost || '-')}</td>
     </tr>`).join('')
 
   return `
@@ -1649,7 +1758,7 @@ function renderRecommendations(data: ReportData, narrative?: string): string {
         <td>${i + 1}</td>
         <td>${sevBadge(r.severity || 'info')}</td>
         <td>${esc(r.title)}</td>
-        <td>${esc(r.category || '—')}</td>
+        <td>${esc(r.category || '-')}</td>
         <td>${r.status === 'in_progress' ? '<span class="status-progress">In Progress</span>' : '<span class="status-open">Open</span>'}</td>
       </tr>`).join('')}
     </tbody>
@@ -1738,11 +1847,11 @@ function renderAppendix(data: ReportData): string {
   <h3>B. Assessment Tools</h3>
   <table class="data-table">
     <tbody>
-      <tr><td>Platform</td><td>RedAmon — Automated Security Assessment Platform</td></tr>
+      <tr><td>Platform</td><td>RedAmon - Automated Security Assessment Platform</td></tr>
       <tr><td>Reconnaissance</td><td>Subfinder, HTTPX, Katana, Naabu, GAU</td></tr>
       <tr><td>Vulnerability Scanning</td><td>Nuclei, GreenBone (GVM)</td></tr>
       <tr><td>Exploitation</td><td>Metasploit Framework</td></tr>
-      <tr><td>Secret Detection</td><td>GitHub Hunt, TruffleHog, jsluice, JS Recon</td></tr>
+      <tr><td>Secret Detection</td><td>GitHub Hunt, Secret Multiscanner, jsluice, JS Recon</td></tr>
       <tr><td>JS Analysis</td><td>JS Recon (dependency confusion, source maps, DOM sinks)</td></tr>
       <tr><td>Threat Intelligence</td><td>AlienVault OTX</td></tr>
       <tr><td>Graph Database</td><td>Neo4j</td></tr>

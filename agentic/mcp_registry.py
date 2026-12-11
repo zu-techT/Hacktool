@@ -122,14 +122,6 @@ class MCPServer(BaseModel):
 
         return self
 
-    def effective_phases_for(self, tool_name: str) -> List[str]:
-        """Return the phase list for a tool, falling back to the server default."""
-        for t in self.tools:
-            if t.name == tool_name:
-                return list(t.default_phases) if t.default_phases else list(self.default_phases)
-        return list(self.default_phases)
-
-
 # =============================================================================
 # VALIDATION (post-parse, cross-server)
 # =============================================================================
@@ -149,7 +141,11 @@ def _builtin_tool_names() -> Set[str]:
     if _BUILTIN_NAME_CACHE is None:
         try:
             from prompts.tool_registry import TOOL_REGISTRY, _mcp_injected_keys  # type: ignore
-            _BUILTIN_NAME_CACHE = set(TOOL_REGISTRY.keys()) - set(_mcp_injected_keys)
+            # tradecraft_lookup is a built-in that now lives in the per-session
+            # tradecraft overlay (not the global dict), so add it explicitly.
+            _BUILTIN_NAME_CACHE = (
+                (set(TOOL_REGISTRY.keys()) - set(_mcp_injected_keys)) | {"tradecraft_lookup"}
+            )
         except Exception:
             _BUILTIN_NAME_CACHE = set()
     return _BUILTIN_NAME_CACHE
@@ -433,8 +429,10 @@ def _mask_secret(value: str) -> str:
 
 def redact_for_api(servers: List[MCPServer]) -> List[Dict[str, Any]]:
     """
-    Render servers safe for API responses: literal auth tokens masked,
-    env-var names kept (they're references, not secrets).
+    Render servers safe for API responses. Every secret-bearing value is masked:
+    the literal auth token, custom header values (they routinely carry API keys),
+    and stdio env values. Header/env *keys* are kept (they are references, not
+    secrets) so the manifest still describes the server's shape.
     """
     out: List[Dict[str, Any]] = []
     for srv in servers:
@@ -442,5 +440,11 @@ def redact_for_api(servers: List[MCPServer]) -> List[Dict[str, Any]]:
         auth = d.get("auth")
         if isinstance(auth, dict) and auth.get("token"):
             auth["token"] = _mask_secret(auth["token"])
+        hdrs = d.get("headers")
+        if isinstance(hdrs, dict) and hdrs:
+            d["headers"] = {k: _mask_secret(str(v)) for k, v in hdrs.items()}
+        env = d.get("env")
+        if isinstance(env, dict) and env:
+            d["env"] = {k: _mask_secret(str(v)) for k, v in env.items()}
         out.append(d)
     return out

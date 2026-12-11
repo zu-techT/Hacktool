@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { guardProject } from '@/lib/access'
 import { createHash } from 'crypto'
 
 // Reuse the graph API's Neo4j driver
-import { getSession } from '../../../graph/neo4j'
+import { getGraphSession } from '../../../graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 const PROJECT_ID_RE = /^[a-zA-Z0-9_-]+$/
 
@@ -48,6 +50,8 @@ interface RouteParams {
 
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const { projectId } = await params
+  const __denied = await guardProject(projectId)
+  if (__denied) return __denied
   if (!PROJECT_ID_RE.test(projectId)) {
     return new NextResponse(null, { status: 400 })
   }
@@ -68,12 +72,13 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
   }
   cache.delete(projectId)
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // 1. JsReconFinding nodes (files + findings)
     const findingsResult = await session.run(
       `
       MATCH (jf:JsReconFinding {project_id: $pid})
+      WHERE ${notMuted('jf')}
       RETURN jf.finding_type AS findingType,
              jf.severity AS severity,
              jf.confidence AS confidence,
@@ -87,7 +92,8 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
              jf.cloud_asset_type AS cloudAssetType,
              jf.times_seen AS timesSeen,
              jf.sample_urls AS sampleUrls,
-             jf.potential_idor AS potentialIdor
+             jf.potential_idor AS potentialIdor,
+             jf.updated_at AS updatedAt
       `,
       { pid: projectId }
     )
@@ -96,6 +102,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     const secretsResult = await session.run(
       `
       MATCH (s:Secret {project_id: $pid, source: 'js_recon'})
+      WHERE ${notMuted('s')}
       RETURN s.id AS id,
              s.secret_type AS name,
              s.severity AS severity,
@@ -106,7 +113,8 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
              s.confidence AS confidence,
              s.detection_method AS detection_method,
              s.validation_status AS validation_status,
-             s.validation_info AS validation_info
+             s.validation_info AS validation_info,
+             s.updated_at AS updatedAt
       `,
       { pid: projectId }
     )
@@ -118,13 +126,15 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       MATCH (e:Endpoint {project_id: $pid})
       WHERE e.source = 'js_recon' OR e.js_recon_source = true
       OPTIONAL MATCH (jf:JsReconFinding {finding_type: 'js_file'})-[:HAS_ENDPOINT]->(e)
+        WHERE ${notMuted('jf')}
       RETURN e.path AS path,
              e.method AS method,
              e.full_url AS full_url,
              e.endpoint_type AS type,
              e.category AS category,
              e.baseurl AS base_url,
-             jf.source_url AS source_js
+             jf.source_url AS source_js,
+             e.updated_at AS updatedAt
       `,
       { pid: projectId }
     )
@@ -154,6 +164,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
         source_url: record.get('sourceUrl'),
         base_url: record.get('baseUrl'),
         finding_type: type,
+        updatedAt: record.get('updatedAt') ?? null,
       }
 
       switch (type) {
@@ -199,6 +210,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
             category: 'unknown',
             source_url: base.source_url,
             context: base.detail,
+            updatedAt: base.updatedAt,
           })
           break
         case 'internal_ip':
@@ -207,6 +219,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
             type: base.evidence || 'private',
             source_url: base.source_url,
             context: base.detail,
+            updatedAt: base.updatedAt,
           })
           break
         case 'object_reference':
@@ -216,6 +229,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
             source_url: base.source_url,
             context: base.detail,
             potential_idor: record.get('potentialIdor') ?? false,
+            updatedAt: base.updatedAt,
           })
           break
         case 'cloud_asset':
@@ -224,6 +238,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
             type: record.get('cloudAssetType') || 'cloud_asset',
             url: base.title,
             source_url: base.source_url,
+            updatedAt: base.updatedAt,
           })
           break
         case 'external_domain': {
@@ -233,6 +248,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
             source: 'js_recon',
             urls: record.get('sampleUrls') || [],
             times_seen: typeof ts === 'object' && ts !== null && 'low' in ts ? ts.low : (ts ?? 1),
+            updatedAt: base.updatedAt,
           })
           break
         }
@@ -257,6 +273,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
         confidence: r.get('confidence'),
         detection_method: r.get('detection_method'),
         validation,
+        updatedAt: r.get('updatedAt') ?? null,
       }
     })
 
@@ -269,6 +286,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       category: r.get('category'),
       base_url: r.get('base_url'),
       source_js: r.get('source_js') || '',
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     // Check if any data exists (any of the persisted finding types)
@@ -337,14 +355,17 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
 export async function HEAD(_request: NextRequest, { params }: RouteParams) {
   const { projectId } = await params
+  const __denied = await guardProject(projectId)
+  if (__denied) return __denied
   if (!PROJECT_ID_RE.test(projectId)) {
     return new NextResponse(null, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     const result = await session.run(
-      `MATCH (jf:JsReconFinding {project_id: $pid}) RETURN count(jf) AS cnt LIMIT 1`,
+      `MATCH (jf:JsReconFinding {project_id: $pid}) WHERE ${notMuted('jf')}
+       RETURN count(jf) AS cnt LIMIT 1`,
       { pid: projectId }
     )
     const count = result.records[0]?.get('cnt')?.low ?? 0

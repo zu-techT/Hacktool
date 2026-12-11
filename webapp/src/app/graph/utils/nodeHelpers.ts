@@ -38,7 +38,7 @@ export const getUrlForTypeName = (type: string, name: string | null | undefined)
  * Build a browser-openable URL for an Endpoint node by combining its `baseurl`
  * with its `path` (or using `full_url` directly), or null if it isn't openable.
  *
- * Only GET endpoints are linkable — clicking a link issues a GET, so POST/PUT/etc.
+ * Only GET endpoints are linkable - clicking a link issues a GET, so POST/PUT/etc.
  * endpoints aren't meaningfully reachable from a browser. The method is read from
  * the `method` property, falling back to the leading token of the name ("GET /x").
  */
@@ -96,7 +96,20 @@ export const isGoalFinding = (node: GraphNode): boolean => {
 /**
  * Get node color based on type and severity
  */
+/**
+ * Recon Delta overlay palette (Section 6.3): green = new, red = removed,
+ * amber = changed, grey = unchanged.
+ */
+export const DELTA_STATE_COLORS: Record<string, string> = {
+  added: '#059669',
+  removed: '#ef4444',
+  changed: '#f59e0b',
+  stable: '#6b7280',
+}
+
 export const getNodeColor = (node: GraphNode): string => {
+  // In compare mode the delta state is the ONLY thing the color should convey.
+  if (node.deltaState) return DELTA_STATE_COLORS[node.deltaState] ?? DELTA_STATE_COLORS.stable
   if (node.isCluster && node.clusterColor) return node.clusterColor
   if (node.type === 'Vulnerability') {
     const severity = getNodeSeverity(node)
@@ -106,12 +119,25 @@ export const getNodeColor = (node: GraphNode): string => {
     const severity = getNodeSeverity(node)
     return SEVERITY_COLORS_CVE[severity] || SEVERITY_COLORS_CVE.unknown
   }
-  // Goal ChainFindings get green (active color — canvas overrides for inactive)
+  // Goal ChainFindings get green (active color - canvas overrides for inactive)
   if (isGoalFinding(node)) {
     return GOAL_FINDING_COLORS.active
   }
+  // A Multiscanner finding's colour carries its validation state: a credential
+  // CONFIRMED live by the owning API is the single most actionable node on the
+  // graph and must be unmistakable. One label cannot express that, and sixteen
+  // labels would (the renderer draws labels[0]), so it resolves on
+  // (type, validation_status) instead.
+  if (node.type === 'MultiscannerFinding' && isValidatedFinding(node)) {
+    return NODE_COLORS.Secret ?? NODE_COLORS.Default
+  }
   return NODE_COLORS[node.type] || NODE_COLORS.Default
 }
+
+/** A finding the owning API confirmed is live. NOT the same as `verified`
+ *  being false — that conflates "checked, dead" with "never checked". */
+const isValidatedFinding = (node: GraphNode): boolean =>
+  String((node as unknown as Record<string, unknown>).validation_status ?? '') === 'validated'
 
 /**
  * Get node size multiplier based on type and severity
@@ -129,6 +155,12 @@ export const getNodeSize = (node: GraphNode): number => {
     const severity = getNodeSeverity(node)
     const severityMultiplier = SEVERITY_SIZE_MULTIPLIERS[severity] || 1.0
     return baseSize * severityMultiplier
+  }
+
+  // Same rationale as the colour override: a live credential outranks every
+  // other finding on the canvas.
+  if (node.type === 'MultiscannerFinding' && isValidatedFinding(node)) {
+    return baseSize * 1.8
   }
 
   return baseSize

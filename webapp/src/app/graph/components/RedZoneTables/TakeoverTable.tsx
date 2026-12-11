@@ -4,6 +4,13 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import {
   SeverityBadge,
   Mono,
@@ -32,9 +39,28 @@ interface TakeoverRow {
   firstSeen: string | null
   lastSeen: string | null
   detectedAt: string | null
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 100
+
+/** Module-level so the filter profiles are not rebuilt on every render. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'hostname', header: 'Hostname' },
+  { key: 'cnameTarget', header: 'CNAME Target' },
+  { key: 'provider', header: 'Provider' },
+  { key: 'method', header: 'Method' },
+  { key: 'verdict', header: 'Verdict' },
+  { key: 'confidence', header: 'Confidence' },
+  { key: 'severity', header: 'Severity' },
+  { key: 'sources', header: 'Sources' },
+  { key: 'confirmationCount', header: '# Confirm' },
+  { key: 'evidence', header: 'Evidence' },
+  { key: 'firstSeen', header: 'First Seen' },
+  { key: 'lastSeen', header: 'Last Seen' },
+  UPDATED_AT_COLUMN,
+]
 
 const VERDICT_CLASS: Record<string, string> = {
   confirmed: rowStyles.sevCritical,
@@ -55,32 +81,23 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'takeover',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: filtered,
+          rows: sortedRows,
           sheetName: 'Takeover',
           fileSlug: 'redzone-takeover',
-          columns: [
-            { key: 'hostname', header: 'Hostname' },
-            { key: 'cnameTarget', header: 'CNAME Target' },
-            { key: 'provider', header: 'Provider' },
-            { key: 'method', header: 'Method' },
-            { key: 'verdict', header: 'Verdict' },
-            { key: 'confidence', header: 'Confidence' },
-            { key: 'severity', header: 'Severity' },
-            { key: 'sources', header: 'Sources' },
-            { key: 'confirmationCount', header: '# Confirm' },
-            { key: 'evidence', header: 'Evidence' },
-            { key: 'firstSeen', header: 'First Seen' },
-            { key: 'lastSeen', header: 'Last Seen' },
-          ],
+          columns: COLUMNS,
         }
       : undefined,
-    [filtered, rows.length],
+    [sortedRows, rows.length],
   )
 
   const meta =
@@ -96,6 +113,7 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
       onSearchChange={setSearch}
       searchPlaceholder="Search hostname, provider, CNAME target..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
@@ -116,6 +134,7 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
             <th>Sources</th>
             <th>#</th>
             <th>Evidence</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -131,6 +150,7 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
               <td><ListCell items={r.sources} max={3} /></td>
               <td><NumCell value={r.confirmationCount} /></td>
               <td><Truncated text={r.evidence} max={260} /></td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -138,7 +158,7 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

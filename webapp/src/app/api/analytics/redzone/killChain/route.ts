@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -8,11 +11,13 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // Attack paths: Subdomain -> IP -> Port -> Service -> Technology -> CVE -> MitreData -> Capec
     // Aggregated per (subdomain, tech, cve) with CISA-KEV priority via ExploitGvm match.
@@ -28,6 +33,7 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (c)-[:HAS_CWE]->(m:MitreData)
        OPTIONAL MATCH (m)-[:HAS_CAPEC]->(cap:Capec)
        OPTIONAL MATCH (ex:ExploitGvm {project_id: $pid})-[:EXPLOITED_CVE]->(c)
+         WHERE ${notMuted('ex')}
        WITH s, ip, p, svc, tech, c, m, cap,
             CASE WHEN ex IS NOT NULL THEN true ELSE false END AS isKev
        RETURN s.name            AS subdomain,
@@ -47,9 +53,10 @@ export async function GET(request: NextRequest) {
               m.cwe_name        AS cweName,
               cap.capec_id      AS capecId,
               cap.name          AS capecName,
-              cap.severity      AS capecSeverity
+              cap.severity      AS capecSeverity,
+              coalesce(tech.updated_at, p.updated_at, ip.updated_at, s.updated_at) AS updatedAt
        ORDER BY cisaKev DESC, cvss DESC
-       LIMIT 500`,
+       LIMIT ${rowCap()}`,
       { pid: projectId }
     )
 
@@ -72,6 +79,7 @@ export async function GET(request: NextRequest) {
       capecId: r.get('capecId') as string | null,
       capecName: r.get('capecName') as string | null,
       capecSeverity: r.get('capecSeverity') as string | null,
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     return NextResponse.json({

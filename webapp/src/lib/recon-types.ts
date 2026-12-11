@@ -2,7 +2,7 @@
  * Types for Recon Process Management
  */
 
-export type ReconStatus = 'idle' | 'starting' | 'running' | 'paused' | 'completed' | 'error' | 'stopping'
+export type ReconStatus = 'idle' | 'starting' | 'running' | 'paused' | 'pausing' | 'completed' | 'error' | 'stopping'
 
 export interface ReconState {
   project_id: string
@@ -45,7 +45,7 @@ export type ReconPhase = typeof RECON_PHASES[number]
 // GVM Vulnerability Scan Types
 // =============================================================================
 
-export type GvmStatus = 'idle' | 'starting' | 'running' | 'paused' | 'completed' | 'error' | 'stopping'
+export type GvmStatus = 'idle' | 'starting' | 'running' | 'paused' | 'pausing' | 'completed' | 'error' | 'stopping'
 
 export interface GvmState {
   project_id: string
@@ -72,7 +72,7 @@ export type GvmPhase = typeof GVM_PHASES[number]
 // GitHub Secret Hunt Types
 // =============================================================================
 
-export type GithubHuntStatus = 'idle' | 'starting' | 'running' | 'paused' | 'completed' | 'error' | 'stopping'
+export type GithubHuntStatus = 'idle' | 'starting' | 'running' | 'paused' | 'pausing' | 'completed' | 'error' | 'stopping'
 
 export interface GithubHuntState {
   project_id: string
@@ -98,11 +98,41 @@ export type GithubHuntPhase = typeof GITHUB_HUNT_PHASES[number]
 // TruffleHog Secret Scan Types
 // =============================================================================
 
-export type TrufflehogStatus = 'idle' | 'starting' | 'running' | 'paused' | 'completed' | 'error' | 'stopping'
+export type TrufflehogStatus = 'idle' | 'starting' | 'running' | 'paused' | 'pausing' | 'completed' | 'error' | 'stopping'
 
 export interface TrufflehogState {
   project_id: string
   status: TrufflehogStatus
+  /** The source id, which is ALSO the run key: one run per source, any number
+   *  of distinct sources in parallel. */
+  source?: string
+  run_id?: string
+  /** Human descriptor of what this run scans (org, image ref, bucket, URL). */
+  target?: string
+  current_phase: string | null
+  phase_number: number | null
+  total_phases: number
+  started_at: string | null
+  completed_at: string | null
+  error: string | null
+  container_id?: string | null
+  /** Set once the clean ingest step has written the findings to the graph. */
+  ingested?: boolean
+  findings_count?: number
+}
+
+/** The /trufflehog/{projectId}/all payload. */
+export interface TrufflehogListResponse {
+  project_id: string
+  runs: TrufflehogState[]
+}
+
+// Supply-Chain scan (L1 "Other Scans") - same lifecycle shape as trufflehog.
+export type SupplyChainStatus = 'idle' | 'starting' | 'running' | 'paused' | 'pausing' | 'completed' | 'error' | 'stopping'
+
+export interface SupplyChainState {
+  project_id: string
+  status: SupplyChainStatus
   current_phase: string | null
   phase_number: number | null
   total_phases: number
@@ -112,9 +142,12 @@ export interface TrufflehogState {
   container_id?: string | null
 }
 
+// Kept in step with TRUFFLEHOG_PHASE_PATTERNS in container_manager.py. The
+// scanner reads a job file rather than fetching settings, and it scans far more
+// than repositories, so the old labels described neither.
 export const TRUFFLEHOG_PHASES = [
-  'Loading Settings',
-  'Scanning Repositories',
+  'Preparing',
+  'Scanning',
   'Complete',
 ] as const
 
@@ -157,6 +190,7 @@ export interface GraphInputs {
   existing_mcp_endpoints_count?: number
   existing_vector_db_services_count?: number
   existing_external_domains_count?: number
+  fronted_count?: number
   source: 'graph' | 'settings'
 }
 
@@ -178,7 +212,7 @@ export interface PartialReconParams {
   settings_overrides?: Record<string, unknown>
 }
 
-export const PARTIAL_RECON_SUPPORTED_TOOLS = new Set(['SubdomainDiscovery', 'Naabu', 'Masscan', 'Nmap', 'Httpx', 'Katana', 'ZapAjaxSpider', 'Hakrawler', 'Jsluice', 'Gau', 'Kiterunner', 'ParamSpider', 'Arjun', 'Ffuf', 'EndpointAiClassifier', 'AiSurfaceRecon', 'JsRecon', 'GraphqlScan', 'Nuclei', 'SubdomainTakeover', 'VhostSni', 'WebCachePoison', 'SecurityChecks', 'Shodan', 'Urlscan', 'Uncover', 'OsintEnrichment'])
+export const PARTIAL_RECON_SUPPORTED_TOOLS = new Set(['SubdomainDiscovery', 'Naabu', 'Masscan', 'Nmap', 'Httpx', 'Katana', 'ZapAjaxSpider', 'Hakrawler', 'Jsluice', 'Gau', 'Kiterunner', 'ParamSpider', 'Arjun', 'Ffuf', 'EndpointAiClassifier', 'AiSurfaceRecon', 'JsRecon', 'SupplyChainRecon', 'GraphqlScan', 'Nuclei', 'SubdomainTakeover', 'VhostSni', 'WebCachePoison', 'SecurityChecks', 'Shodan', 'Urlscan', 'Uncover', 'OsintEnrichment', 'OriginDiscovery'])
 
 export const PARTIAL_RECON_PHASE_MAP: Record<string, readonly string[]> = {
   SubdomainDiscovery: ['Subdomain Discovery'],
@@ -198,6 +232,7 @@ export const PARTIAL_RECON_PHASE_MAP: Record<string, readonly string[]> = {
   EndpointAiClassifier: ['Endpoint AI Classification'],
   AiSurfaceRecon: ['AI Surface Recon'],
   JsRecon: ['JS Recon'],
+  SupplyChainRecon: ['Package Harvest', 'Offline OSV Verdict'],
   GraphqlScan: ['Endpoint Discovery', 'Introspection Testing', 'Schema Analysis', 'Vulnerability Detection'],
   Nuclei: ['Vulnerability Scanning'],
   SubdomainTakeover: ['Subdomain Takeover Detection'],
@@ -208,6 +243,7 @@ export const PARTIAL_RECON_PHASE_MAP: Record<string, readonly string[]> = {
   Urlscan: ['URLScan Enrichment'],
   Uncover: ['Uncover Expansion'],
   OsintEnrichment: ['OSINT Enrichment'],
+  OriginDiscovery: ['Origin Discovery'],
 }
 
 // Backward-compatible default (SubdomainDiscovery phases)

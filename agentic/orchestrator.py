@@ -36,7 +36,8 @@ from orchestrator_helpers import (
     get_config_values,
 )
 from orchestrator_helpers.llm_setup import setup_llm, apply_project_settings
-from orchestrator_helpers.streaming import emit_streaming_events
+from agent_context import current_llm
+from orchestrator_helpers.streaming import clear_stale_streaming_state, emit_streaming_events
 from orchestrator_helpers.nodes import (
     initialize_node,
     think_node,
@@ -98,9 +99,6 @@ class AgentOrchestrator:
         self._streaming_callbacks: dict[str, object] = {}
         self._guidance_queues: dict[str, asyncio.Queue] = {}
         self._graph_view_cyphers: dict[str, str | None] = {}
-
-        # Metasploit prewarm: background restart tasks keyed by session_key
-        self._prewarm_tasks: dict[str, asyncio.Task] = {}
 
     async def initialize(self) -> None:
         """Initialize tools and graph (LLM setup deferred until project_id is known)."""
@@ -200,46 +198,6 @@ class AgentOrchestrator:
     # METASPLOIT PREWARM
     # =========================================================================
 
-    def start_msf_prewarm(self, session_key: str) -> None:
-        """
-        Start a background Metasploit restart so msfconsole is ready
-        by the time the agent needs it.
-
-        Called on WebSocket init (drawer open). Fire-and-forget.
-        If a prewarm is already running for this session, skip.
-        """
-        if not self._initialized or not self.tool_executor:
-            logger.debug("Orchestrator not initialized yet, skipping prewarm")
-            return
-
-        # Skip if already running for this session
-        existing = self._prewarm_tasks.get(session_key)
-        if existing and not existing.done():
-            logger.debug(f"Prewarm already running for {session_key}, skipping")
-            return
-
-        logger.info(f"[{session_key}] Starting Metasploit prewarm (background)")
-        task = asyncio.create_task(self._do_msf_prewarm(session_key))
-        self._prewarm_tasks[session_key] = task
-
-    async def _do_msf_prewarm(self, session_key: str) -> None:
-        """Background task: restart msfconsole for a clean state."""
-        try:
-            result = await self.tool_executor.execute(
-                "msf_restart", {}, "exploitation", skip_phase_check=True
-            )
-            if result and result.get("success"):
-                logger.info(f"[{session_key}] Metasploit prewarm complete")
-            else:
-                logger.warning(f"[{session_key}] Metasploit prewarm failed: {result}")
-        except asyncio.CancelledError:
-            logger.info(f"[{session_key}] Metasploit prewarm cancelled")
-        except Exception as e:
-            logger.warning(f"[{session_key}] Metasploit prewarm error: {e}")
-        finally:
-            # Clean up the task reference
-            self._prewarm_tasks.pop(session_key, None)
-
     # =========================================================================
     # LLM & PROJECT SETTINGS
     # =========================================================================
@@ -269,97 +227,37 @@ class AgentOrchestrator:
         if tavily_key and self._web_search_manager:
             self._web_search_manager.key_rotator = _build_rotator(tavily_key, 'tavily')
 
-        # Knowledge Base — apply per-project settings.
-        #
-        # Precedence: per-project value (non-None) > kb_config.yaml
-        # (loaded into the KB instance at construction time) > kb_config.py
-        # DEFAULTS. We only mutate live KB attributes when the
-        # project-level setting is non-None, so a None sentinel in
-        # DEFAULT_AGENT_SETTINGS preserves whatever the YAML loaded —
-        # the common case for operators who tune via kb_config.yaml and
-        # never touch the webapp UI.
-        if getattr(self, '_knowledge_base', None) and self._web_search_manager:
-            kb_enabled = get_setting('KB_ENABLED', None)
-            # None → inherit (default True from kb_config.yaml KB_ENABLED).
-            # False → explicit disable. True → explicit enable.
-            if kb_enabled is not False:
-                kb = self._knowledge_base
+        # Knowledge Base config (KB_ENABLED, KB_SCORE_THRESHOLD, KB_TOP_K,
+        # KB_MMR_*, KB_OVERFETCH_FACTOR, KB_SOURCE_BOOSTS, KB_ENABLED_SOURCES) is
+        # NO LONGER stamped onto the shared KB / web-search manager here (which
+        # raced across concurrent sessions). It is read per-session at use-time
+        # from the task-isolated settings inside the web_search tool closure
+        # (tools.py), which passes each knob as a per-call override to
+        # PentestKnowledgeBase.query()/is_sufficient(); unset (None) project
+        # values fall back to the KB's own kb_config.yaml baseline, preserving the
+        # prior precedence. The KB instance stays attached to the web-search
+        # manager from construction; the closure gates on KB_ENABLED per session.
 
-                score_threshold = get_setting('KB_SCORE_THRESHOLD', None)
-                if score_threshold is not None:
-                    kb.score_threshold = score_threshold
-
-                top_k = get_setting('KB_TOP_K', None)
-                if top_k is not None:
-                    kb.top_k = top_k
-
-                # Ranking knobs (source boost + MMR diversity)
-                mmr_enabled = get_setting('KB_MMR_ENABLED', None)
-                if mmr_enabled is not None:
-                    kb.mmr_enabled = mmr_enabled
-
-                mmr_lambda = get_setting('KB_MMR_LAMBDA', None)
-                if mmr_lambda is not None:
-                    kb.mmr_lambda = mmr_lambda
-
-                overfetch_factor = get_setting('KB_OVERFETCH_FACTOR', None)
-                if overfetch_factor is not None:
-                    kb.overfetch_factor = overfetch_factor
-
-                custom_boosts = get_setting('KB_SOURCE_BOOSTS', None)
-                if custom_boosts:
-                    # Merge user overrides on top of whatever the KB
-                    # already loaded from kb_config.yaml source_boosts.
-                    # This preserves per-source tunings from the YAML
-                    # for sources the webapp override doesn't mention.
-                    existing = getattr(kb, 'source_boosts', None) or {}
-                    kb.source_boosts = {**existing, **custom_boosts}
-
-                self._web_search_manager.knowledge_base = kb
-                self._web_search_manager.kb_enabled_sources = get_setting(
-                    'KB_ENABLED_SOURCES', None
-                )
-            else:
-                # Project explicitly disabled KB — detach from web search
-                self._web_search_manager.knowledge_base = None
-                self._web_search_manager.kb_enabled_sources = None
-            # Rebuild web_search tool to reflect new KB state
-            new_tool = self._web_search_manager.get_tool()
-            if new_tool and self.tool_executor:
-                self.tool_executor.update_web_search_tool(new_tool)
-
-        # Shodan
+        # Shodan. The per-project enable/disable is NO LONGER done by swapping the
+        # tool in/out of the shared _all_tools registry (which raced across
+        # concurrent sessions). Shodan stays registered; PhaseAwareToolExecutor
+        # .execute() gates it per-session on the task-isolated SHODAN_ENABLED. Here
+        # we only refresh the (user-global) API key on the shared manager.
         shodan_key = user_settings.get('shodanApiKey', '')
         if self._shodan_manager and self.tool_executor:
-            shodan_enabled = get_setting('SHODAN_ENABLED', True)
-            if shodan_key and shodan_enabled and self._shodan_manager.api_key != shodan_key:
+            if shodan_key and self._shodan_manager.api_key != shodan_key:
                 self._shodan_manager.api_key = shodan_key
                 shodan_tool = self._shodan_manager.get_tool()
                 self.tool_executor.update_shodan_tool(shodan_tool)
                 logger.info("Updated Shodan OSINT tool with user settings key")
-            elif not shodan_enabled:
-                self.tool_executor.update_shodan_tool(None)
-                logger.info("Shodan tool disabled via project settings")
         if shodan_key and self._shodan_manager:
             self._shodan_manager.key_rotator = _build_rotator(shodan_key, 'shodan')
 
-        # WPScan API token (injected silently into execute_wpscan args)
-        wpscan_token = user_settings.get('wpscanApiToken', '')
-        if wpscan_token and self.tool_executor:
-            self.tool_executor.set_wpscan_api_token(wpscan_token)
-            logger.info("WPScan API token configured for vulnerability enrichment")
-
-        # URLScan API key (injected silently into execute_gau config)
-        urlscan_key = user_settings.get('urlscanApiKey', '')
-        if urlscan_key and self.tool_executor:
-            self.tool_executor.set_gau_urlscan_api_key(urlscan_key)
-            logger.info("URLScan API key configured for GAU enrichment")
-
-        # PDCP API key (injected silently as PDCP_API_KEY env var into cve_intel calls)
-        pdcp_key = user_settings.get('pdcpApiKey', '')
-        if pdcp_key and self.tool_executor:
-            self.tool_executor.set_cve_intel_api_key(pdcp_key)
-            logger.info("PDCP API key configured for cve_intel rate-limit upgrade")
+        # WPScan / URLScan / PDCP API keys are no longer stamped onto the shared
+        # tool_executor here (which raced across concurrent sessions). They are
+        # read at tool-execution time from the task-isolated USER_SETTINGS via
+        # get_setting() inside PhaseAwareToolExecutor.execute() (tools.py), so each
+        # session injects its own key.
 
         # Google dork (SerpAPI)
         serp_api_key = user_settings.get('serpApiKey', '')
@@ -377,35 +275,27 @@ class AgentOrchestrator:
             tc_enabled = get_setting('TRADECRAFT_TOOL_ENABLED', True)
             tc_resources = get_setting('TRADECRAFT_RESOURCES', []) or []
             github_token = user_settings.get('githubAccessToken', '')
+            # The tradecraft tool stays permanently registered on the executor
+            # (get_tool no longer swapped per turn, which raced). Per session we
+            # only bind this project's resources + prompt catalog; a disabled
+            # project clears its own resources so the always-registered tool
+            # returns "resource not configured".
             if tc_enabled:
                 self._tradecraft_manager.set_resources(tc_resources)
                 self._tradecraft_manager.set_github_token(github_token)
-                # Refresh tunable knobs from settings each load
                 self._tradecraft_manager.llm = self.llm
                 self._tradecraft_manager.section_picker_llm = self._build_section_picker_llm() or self.llm
-                self._tradecraft_manager.tier2_threshold_bytes = get_setting(
-                    'TRADECRAFT_TIER2_THRESHOLD_BYTES', 800
-                )
-                self._tradecraft_manager.fetch_timeout = get_setting(
-                    'TRADECRAFT_FETCH_TIMEOUT', 30
-                )
-                self._tradecraft_manager.default_ttl = get_setting(
-                    'TRADECRAFT_DEFAULT_TTL_SEC', 86400
-                )
-                new_tool = self._tradecraft_manager.get_tool()
-                self.tool_executor.update_tradecraft_tool(new_tool)
-                # Swap the dynamic per-resource catalog into TOOL_REGISTRY
+                # tier2_threshold_bytes / fetch_timeout / default_ttl are read per
+                # session at use-time from the task-isolated TRADECRAFT_* settings.
+                # Swap this session's per-resource catalog into the prompt (overlay).
                 from prompts.tool_registry import swap_tradecraft_entry
                 swap_tradecraft_entry(self._tradecraft_manager.build_registry_entry())
-                if new_tool:
-                    logger.info(
-                        f"Tradecraft Lookup tool registered with "
-                        f"{len(self._tradecraft_manager._resources)} resources"
-                    )
-                else:
-                    logger.info("Tradecraft Lookup tool: zero enabled resources")
+                logger.info(
+                    f"Tradecraft Lookup: {len(self._tradecraft_manager._resources)} resources"
+                )
             else:
-                self.tool_executor.update_tradecraft_tool(None)
+                # Disabled for this project: no resources, no prompt catalog.
+                self._tradecraft_manager.set_resources([])
                 from prompts.tool_registry import pop_tradecraft_entry
                 pop_tradecraft_entry()
 
@@ -722,10 +612,10 @@ class AgentOrchestrator:
 
         # Add nodes — async wrappers that pass instance state to extracted functions
         async def _initialize(state, config=None):
-            return await initialize_node(state, config, llm=self.llm, neo4j_creds=neo4j_creds)
+            return await initialize_node(state, config, llm=(current_llm.get() or self.llm), neo4j_creds=neo4j_creds)
 
         async def _think(state, config=None):
-            return await think_node(state, config, llm=self.llm, guidance_queues=self._guidance_queues, neo4j_creds=neo4j_creds, streaming_callbacks=self._streaming_callbacks, graph_view_cyphers=self._graph_view_cyphers)
+            return await think_node(state, config, llm=(current_llm.get() or self.llm), guidance_queues=self._guidance_queues, neo4j_creds=neo4j_creds, streaming_callbacks=self._streaming_callbacks, graph_view_cyphers=self._graph_view_cyphers)
 
         async def _execute_tool(state, config=None):
             return await execute_tool_node(state, config, tool_executor=self.tool_executor, streaming_callbacks=self._streaming_callbacks, session_manager_base=_SESSION_MANAGER_BASE, graph_view_cyphers=self._graph_view_cyphers)
@@ -746,7 +636,7 @@ class AgentOrchestrator:
             return await process_answer_node(state, config)
 
         async def _generate_response(state, config=None):
-            return await generate_response_node(state, config, llm=self.llm, streaming_callbacks=self._streaming_callbacks, neo4j_creds=neo4j_creds)
+            return await generate_response_node(state, config, llm=(current_llm.get() or self.llm), streaming_callbacks=self._streaming_callbacks, neo4j_creds=neo4j_creds)
 
         async def _await_tool_confirmation(state, config=None):
             return await await_tool_confirmation_node(state, config)
@@ -758,7 +648,7 @@ class AgentOrchestrator:
         # Prebuild the member graph once. Reads self.llm at call time via
         # getter (self.llm is None here; populated by _setup_llm later).
         self.fireteam_member_graph = build_fireteam_member_graph(
-            llm_getter=lambda: self.llm,
+            llm_getter=lambda: (current_llm.get() or self.llm),
             tool_executor=self.tool_executor,
             streaming_callbacks=self._streaming_callbacks,
             session_manager_base=_SESSION_MANAGER_BASE,
@@ -778,7 +668,7 @@ class AgentOrchestrator:
         async def _fireteam_collect(state, config=None):
             return await fireteam_collect_node(
                 state, config,
-                llm=self.llm,
+                llm=(current_llm.get() or self.llm),
                 neo4j_creds=neo4j_creds,
                 streaming_callbacks=self._streaming_callbacks,
             )
@@ -992,8 +882,12 @@ class AgentOrchestrator:
                 logger.info(f"Transition ignored, executing tool: {tool_name}")
                 return "execute_tool"
             else:
-                logger.info("Transition ignored and no tool, generating response")
-                return "generate_response"
+                # A redundant/ignored transition (e.g. requesting the phase you are
+                # already in) must NOT end the run — loop back to think so the agent
+                # continues its workflow. Terminating here silently killed solvable
+                # runs that re-requested transition_phase after already transitioning.
+                logger.info("Transition ignored and no tool, looping back to think")
+                return "think"
         elif action == "plan_tools":
             if decision.get("tool_plan"):
                 return "execute_plan"
@@ -1008,6 +902,11 @@ class AgentOrchestrator:
             if state.get("_current_fireteam_plan"):
                 return "deploy_fireteam"
             logger.warning("deploy_fireteam but no _current_fireteam_plan in state; falling back to think")
+            return "think"
+        elif action == "switch_skill":
+            # think_node already applied (or rejected, with feedback) the skill
+            # switch and wrote any attack_path_type change into state. Loop back
+            # to think so the agent acts under the (possibly new) skill workflow.
             return "think"
         elif action == "use_tool" and tool_name:
             return "execute_tool"
@@ -1113,94 +1012,6 @@ class AgentOrchestrator:
             logger.error(f"[{user_id}/{project_id}/{session_id}] Error: {e}")
             return InvokeResponse(error=str(e))
 
-    async def resume_after_approval(
-        self,
-        session_id: str,
-        user_id: str,
-        project_id: str,
-        decision: str,
-        modification: Optional[str] = None
-    ) -> InvokeResponse:
-        """Resume execution after user provides approval response."""
-        if not self._initialized:
-            raise RuntimeError("Orchestrator not initialized. Call initialize() first.")
-
-        self._apply_project_settings(project_id)
-
-        if self.llm is None:
-            msg = "LLM not configured. Please add an API key in Global Settings."
-            logger.error(f"[{user_id}/{project_id}/{session_id}] {msg}")
-            return InvokeResponse(error=msg)
-
-        logger.info(f"[{user_id}/{project_id}/{session_id}] Resuming with approval: {decision}")
-
-        try:
-            config = create_config(user_id, project_id, session_id)
-
-            current_state = await self.graph.aget_state(config)
-
-            if not current_state or not current_state.values:
-                return InvokeResponse(error="No pending session found")
-
-            update_data = {
-                "user_approval_response": decision,
-                "user_modification": modification,
-            }
-
-            final_state = await self.graph.ainvoke(
-                update_data,
-                config,
-            )
-
-            return self._build_response(final_state)
-
-        except Exception as e:
-            logger.error(f"[{user_id}/{project_id}/{session_id}] Resume error: {e}")
-            return InvokeResponse(error=str(e))
-
-    async def resume_after_answer(
-        self,
-        session_id: str,
-        user_id: str,
-        project_id: str,
-        answer: str
-    ) -> InvokeResponse:
-        """Resume execution after user provides answer to a question."""
-        if not self._initialized:
-            raise RuntimeError("Orchestrator not initialized. Call initialize() first.")
-
-        self._apply_project_settings(project_id)
-
-        if self.llm is None:
-            msg = "LLM not configured. Please add an API key in Global Settings."
-            logger.error(f"[{user_id}/{project_id}/{session_id}] {msg}")
-            return InvokeResponse(error=msg)
-
-        logger.info(f"[{user_id}/{project_id}/{session_id}] Resuming with answer: {answer[:10000]}")
-
-        try:
-            config = create_config(user_id, project_id, session_id)
-
-            current_state = await self.graph.aget_state(config)
-
-            if not current_state or not current_state.values:
-                return InvokeResponse(error="No pending session found")
-
-            update_data = {
-                "user_question_answer": answer,
-            }
-
-            final_state = await self.graph.ainvoke(
-                update_data,
-                config,
-            )
-
-            return self._build_response(final_state)
-
-        except Exception as e:
-            logger.error(f"[{user_id}/{project_id}/{session_id}] Resume error: {e}")
-            return InvokeResponse(error=str(e))
-
     def _build_response(self, state: dict) -> InvokeResponse:
         """Build InvokeResponse from final state."""
         final_answer = ""
@@ -1284,7 +1095,10 @@ class AgentOrchestrator:
 
         # Fail fast: if no LLM could be configured, return an error immediately
         # instead of letting the guardrail's fail-closed mask it as "Target Blocked".
-        if self.llm is None:
+        # Mirror EXACTLY the resolution the graph nodes use (current_llm.get() or
+        # self.llm): the per-session LLM is authoritative when set, with the shared
+        # self.llm as fallback.
+        if (current_llm.get() or self.llm) is None:
             msg = "LLM not configured. Please add an API key in Global Settings."
             logger.error(f"[{user_id}/{project_id}/{session_id}] {msg}")
             await streaming_callback.on_error(msg, recoverable=False)
@@ -1299,9 +1113,9 @@ class AgentOrchestrator:
 
         try:
             config = create_config(user_id, project_id, session_id)
-            input_data = {
+            input_data = clear_stale_streaming_state({
                 "messages": [HumanMessage(content=question)]
-            }
+            })
 
             # Stream graph execution
             final_state = None
@@ -1330,7 +1144,7 @@ class AgentOrchestrator:
                 raise RuntimeError("No final state returned from graph execution")
 
         except Exception as e:
-            logger.error(f"[{user_id}/{project_id}/{session_id}] Streaming error: {e}")
+            logger.error(f"[{user_id}/{project_id}/{session_id}] Streaming error: {e}", exc_info=True)
             await streaming_callback.on_error(str(e), recoverable=False)
             return InvokeResponse(error=str(e))
         finally:
@@ -1489,51 +1303,6 @@ class AgentOrchestrator:
             self._streaming_callbacks.pop(session_id, None)
             self._guidance_queues.pop(session_id, None)
             self._graph_view_cyphers.pop(session_id, None)
-
-    async def resume_after_tool_confirmation(
-        self,
-        session_id: str,
-        user_id: str,
-        project_id: str,
-        decision: str,
-        modifications: Optional[dict] = None
-    ) -> InvokeResponse:
-        """Resume execution after user provides tool confirmation response."""
-        if not self._initialized:
-            raise RuntimeError("Orchestrator not initialized. Call initialize() first.")
-
-        self._apply_project_settings(project_id)
-
-        if self.llm is None:
-            msg = "LLM not configured. Please add an API key in Global Settings."
-            logger.error(f"[{user_id}/{project_id}/{session_id}] {msg}")
-            return InvokeResponse(error=msg)
-
-        logger.info(f"[{user_id}/{project_id}/{session_id}] Resuming with tool confirmation: {decision}")
-
-        try:
-            config = create_config(user_id, project_id, session_id)
-
-            current_state = await self.graph.aget_state(config)
-
-            if not current_state or not current_state.values:
-                return InvokeResponse(error="No pending session found")
-
-            update_data = {
-                "tool_confirmation_response": decision,
-                "tool_confirmation_modification": modifications,
-            }
-
-            final_state = await self.graph.ainvoke(
-                update_data,
-                config,
-            )
-
-            return self._build_response(final_state)
-
-        except Exception as e:
-            logger.error(f"[{user_id}/{project_id}/{session_id}] Resume error: {e}")
-            return InvokeResponse(error=str(e))
 
     async def resume_after_tool_confirmation_with_streaming(
         self,

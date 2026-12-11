@@ -108,7 +108,7 @@ async def execute_tool_node(
         }
 
     # Set context
-    set_tenant_context(user_id, project_id)
+    set_tenant_context(user_id, project_id, session_id)
     set_phase_context(phase)
     if graph_view_cyphers:
         set_graph_view_context(graph_view_cyphers.get(session_id))
@@ -127,6 +127,43 @@ async def execute_tool_node(
             step_data["tool_output"] = msg
             step_data["success"] = False
             step_data["error_message"] = msg
+            return {
+                "_current_step": step_data,
+                "_tool_result": {"success": False, "error": msg},
+            }
+
+    # Recon-budget gate (Fix C): the agent must not grind reconnaissance forever.
+    # Once informational recon exceeds its iteration budget, refuse the
+    # discovery/scanning tool family so the agent is forced to COMMIT — switch to
+    # the vulnerability class the live evidence already implies and move to
+    # exploitation. Non-discovery tools (curl/kali_shell/code, fs_*, switch_skill,
+    # transition_phase, complete, ask_user) stay available so exploitation and the
+    # required control actions are never blocked.
+    if get_setting('RECON_BUDGET_GATE_ENABLED', True) and phase == "informational":
+        recon_budget = get_setting('RECON_MAX_INFORMATIONAL_ITERS', 15)
+        discovery_tools = set(get_setting('RECON_DISCOVERY_TOOLS', [
+            'web_search', 'execute_httpx', 'execute_ffuf', 'execute_nuclei',
+            'execute_katana', 'execute_gau', 'execute_arjun', 'execute_wpscan',
+            'execute_nmap', 'execute_subfinder', 'execute_dnsx', 'execute_naabu',
+            'execute_whatweb', 'query_graph',
+        ]))
+        if iteration >= recon_budget and tool_name in discovery_tools:
+            msg = (
+                f"RECON BUDGET EXCEEDED ({iteration} informational iterations; limit "
+                f"{recon_budget}). Discovery/scanning tools are DISABLED in the "
+                f"informational phase past this budget — you already have enough surface "
+                f"data. STOP scanning and COMMIT now: (1) emit action='switch_skill' to "
+                f"the vulnerability class the live evidence implies (path_traversal for a "
+                f"file/include parameter, sql_injection for a query parameter, xss for "
+                f"reflected input, ssrf for a URL fetcher, rce for a template/command "
+                f"sink, brute_force_credential_guess for a login), then (2) emit "
+                f"action='transition_phase' to exploitation and exploit what you can "
+                f"already see. Blocked tool: {tool_name}."
+            )
+            logger.warning(f"[{user_id}/{project_id}/{session_id}] recon-budget gate blocked '{tool_name}' at iter {iteration}")
+            step_data["tool_output"] = msg
+            step_data["success"] = False
+            step_data["error_message"] = "recon budget exceeded"
             return {
                 "_current_step": step_data,
                 "_tool_result": {"success": False, "error": msg},
@@ -248,21 +285,39 @@ async def execute_tool_node(
     tool_output = step_data.get("tool_output", "")
     success = step_data.get("success", False)
     error_msg = step_data.get("error_message")
+    duration_ms = step_data.get("duration_ms")
 
-    logger.info(f"SUCCESS: {success}")
+    logger.info(f"SUCCESS: {success} duration_ms={duration_ms}")
     if error_msg:
         logger.info(f"ERROR: {error_msg}")
 
+    # Only a bounded head goes to the prose log; the full body is already on the
+    # offload file + DB, so line-by-line dumping the whole thing was pure bloat.
+    _cap = int(get_setting('LOG_TOOL_OUTPUT_MAX_CHARS', 4000))
     logger.info(f"TOOL_OUTPUT ({len(tool_output)} chars):")
     if tool_output:
-        output_preview = tool_output[:100000]
-        for line in output_preview.split('\n'):
+        for line in tool_output[:_cap].split('\n'):
             logger.info(f"  | {line}")
-        if len(tool_output) > 100000:
-            logger.info(f"  | ... ({len(tool_output) - 100000} more chars)")
+        if len(tool_output) > _cap:
+            logger.info(f"  | ... ({len(tool_output) - _cap} more chars; full body offloaded/DB)")
     else:
         logger.info("  (empty output)")
-    logger.info(f"{'='*60}\n")
+
+    # Flag capture: the north-star event for a CTF harness. Detect the moment a
+    # flag appears in tool output instead of leaving it buried in the dump.
+    try:
+        from session_log import detect_flags, log_event
+        _flags = detect_flags(tool_output)
+        if _flags:
+            logger.info(f"[{user_id}/{project_id}/{session_id}] FLAG_CAPTURED via {tool_name}: {_flags}")
+            for _flag in _flags:
+                log_event("flag_captured", session=session_id, iteration=iteration,
+                          phase=phase, tool=tool_name, flag=_flag)
+        log_event("tool_result", session=session_id, iteration=iteration, phase=phase,
+                  tool=tool_name, success=success, duration_ms=duration_ms,
+                  output_chars=len(tool_output), error=error_msg)
+    except Exception:
+        pass
 
     # Detect new Metasploit sessions and register chat mapping
     if tool_name == "metasploit_console" and tool_output:

@@ -20,7 +20,6 @@ export const reconPresetSchema = z.object({
   aiInPipeline: bool,
   aiPipelineModel: str,
   updateGraphDb: bool,
-  useTorForRecon: bool,
   useBruteforceForSubdomains: bool,
 
   // -- WHOIS / DNS --
@@ -69,7 +68,7 @@ export const reconPresetSchema = z.object({
   naabuSkipHostDiscovery: bool,
   naabuVerifyPorts: bool,
   naabuPassiveMode: bool,
-  // AI surface recon — annotate AI-bearing ports on naabu output
+  // AI surface recon - annotate AI-bearing ports on naabu output
   portScanAiPortCatalogEnabled: bool,
 
   // -- Port Scanning: Masscan --
@@ -81,7 +80,7 @@ export const reconPresetSchema = z.object({
   masscanWait: int,
   masscanRetries: int,
   masscanExcludeTargets: str,
-  // AI surface recon — same AI port catalogue applied to masscan output
+  // AI surface recon - same AI port catalogue applied to masscan output
   masscanAiPortCatalogEnabled: bool,
 
   // -- Port Scanning: Nmap --
@@ -92,7 +91,7 @@ export const reconPresetSchema = z.object({
   nmapTimeout: int,
   nmapHostTimeout: int,
   nmapParallelism: int,
-  // AI surface recon — regex nmap product/version strings against AI runtimes
+  // AI surface recon - regex nmap product/version strings against AI runtimes
   nmapAiVersionRegexEnabled: bool,
 
   // -- HTTP Probing: httpx --
@@ -127,7 +126,7 @@ export const reconPresetSchema = z.object({
   httpxCustomHeaders: strArr,
   httpxMatchCodes: strArr,
   httpxFilterCodes: strArr,
-  // AI surface recon — annotate captured response data against AI vendor catalogues
+  // AI surface recon - annotate captured response data against AI vendor catalogues
   httpProbeAiHeaderScanEnabled: bool,
   httpProbeAiFaviconHashEnabled: bool,
   httpProbeAiTitleDetectionEnabled: bool,
@@ -230,6 +229,11 @@ export const reconPresetSchema = z.object({
   jsluiceVerifyThreads: int,
   jsluiceVerifyAcceptStatus: intArr,
   jsluiceExcludePatterns: strArr,
+
+  // -- Supply Chain (malicious / vulnerable dependencies) --
+  supplyChainReconEnabled: bool,
+  supplyChainReconEcosystems: str,
+  supplyChainReconDeepAnalysisEnabled: bool,
 
   // -- JS Analysis: JS Recon --
   jsReconEnabled: bool,
@@ -484,6 +488,17 @@ export const reconPresetSchema = z.object({
   securityCheckTimeout: int,
   securityCheckMaxWorkers: int,
 
+  // -- Origin-IP Discovery (CDN/WAF unmasking) --
+  originDiscoveryEnabled: bool,
+  originDiscoveryKeyless: bool,
+  originDiscoveryScanners: bool,
+  originDiscoveryPassiveDns: bool,
+  originDiscoveryMaxCandidates: int,
+  originDiscoveryMaxSearchCalls: int,
+  originDiscoveryThreshold: int,
+  originDiscoveryTimeout: int,
+  originDiscoveryWorkers: int,
+
   // -- OSINT Enrichment --
   osintEnrichmentEnabled: bool,
   shodanEnabled: bool,
@@ -529,7 +544,6 @@ export const RECON_PARAMETER_CATALOG = `
 - aiInPipeline: boolean - Master toggle that enables AI-powered enhancements across all recon modules that support them. Cascades on/off to per-tool AI flags (ffufAiExtensions, nucleiAiTags, wafAiClassifier, nucleiAiResponseFilter, takeoverAiClassifier).
 - aiPipelineModel: string - Model identifier for the AI hooks in recon (e.g. "claude-opus-4-6", "claude-haiku-4-5-20251001"). Independent of agentOpenaiModel.
 - updateGraphDb: boolean - Store results in the graph database
-- useTorForRecon: boolean - Route traffic through Tor
 - useBruteforceForSubdomains: boolean - Enable DNS brute-force for subdomain discovery
 
 ## WHOIS & DNS
@@ -655,7 +669,7 @@ export const RECON_PARAMETER_CATALOG = `
 - resourceEnumAiPathClassifierEnabled: boolean - Stamp Endpoint.ai_interface_type by matching path against the LLM/completion/embedding/tool-call/SSE/MCP/GraphQL catalogue (OpenAI /v1/chat/completions, Anthropic /v1/messages, Ollama /api/chat, Gemini :generateContent, MCP /mcp, LangServe /stream, etc.)
 - resourceEnumAiRagPathFlagEnabled: boolean - Stamp Endpoint.is_ai_rag_ingest=true for known RAG paths (OpenAI Vector Stores, Pinecone /vectors/upsert, Weaviate /v1/objects, Qdrant /collections/.../points). Ambiguous paths (/upload, /search, /query) only fire when parent BaseURL is AI-tagged.
 - resourceEnumAiParamInjectableFlagEnabled: boolean - Stamp Parameter.is_ai_prompt_injectable=true on AI-classified endpoints when the parameter name matches the prompt-injection catalogue (prompt, messages, system, contents, inputs, arguments, etc.)
-- resourceEnumAiToolArgPathEnabled: boolean - Reserved for the future ai_surface_recon central module — resolves Parameter.ai_tool_arg_path against discovered OpenAPI / ai-plugin.json / MCP tools/list specs. No-op today.
+- resourceEnumAiToolArgPathEnabled: boolean - Reserved for the future ai_surface_recon central module - resolves Parameter.ai_tool_arg_path against discovered OpenAPI / ai-plugin.json / MCP tools/list specs. No-op today.
 
 ## AI Surface Recon (central module, ACTIVE)
 - aiSurfaceReconEnabled: boolean - Master toggle. Active protocol-aware AI/LLM/MCP fingerprinting that runs after resource_enum. Benign shape-probes only (1-token chat ping, MCP handshake, read-only GETs) against hosts already showing an AI signal.
@@ -734,6 +748,11 @@ export const RECON_PARAMETER_CATALOG = `
 - jsluiceVerifyThreads: integer - httpx worker threads
 - jsluiceVerifyAcceptStatus: integer[] - HTTP status codes treated as "live" by the verifier
 - jsluiceExcludePatterns: string[] - Deny-list patterns. Extensions like ".js" match the path suffix only; everything else is a substring match against the URL path and query.
+
+## Supply Chain (malicious / vulnerable dependencies)
+- supplyChainReconEnabled: boolean - Harvest the package set the live target serves (source maps, imports, detected technologies) and verdict it against the OFFLINE OSV database. Writes Package / MalPackageFinding nodes. Fully passive and offline: it re-uses data JS Recon already downloaded and sends NO extra traffic to the target, so it is safe even in stealth/passive presets. Best paired with jsReconEnabled + jsReconSourceMaps (source-map mining is the richest source); without JS Recon it still maps detected technologies to packages.
+- supplyChainReconEcosystems: string - Comma-separated OSV ecosystems to report (default "npm"). Matched EXACTLY against the harvested package ecosystem, so use these names verbatim, case included: npm, PyPI, Go, Maven, crates.io, Packagist, RubyGems, NuGet. Empty string means no filter (report every ecosystem)
+- supplyChainReconDeepAnalysisEnabled: boolean - GuardDog behavioural analysis of flagged packages. Downloads untrusted tarballs, so keep false unless explicitly requested
 
 ## JavaScript Analysis - JS Recon (deep)
 - jsReconEnabled: boolean - Run deep JS analysis
@@ -888,7 +907,7 @@ export const RECON_PARAMETER_CATALOG = `
 - subjackThreads: integer - Subjack concurrent threads (default 10)
 - subjackTimeout: integer - Subjack per-request timeout in seconds (default 30)
 - subjackSsl: boolean - Force HTTPS probing for higher accuracy (default true)
-- subjackAll: boolean - Test every URL, not just identified CNAMEs — slower (default false)
+- subjackAll: boolean - Test every URL, not just identified CNAMEs - slower (default false)
 - subjackCheckNs: boolean - Detect NS takeovers (expired nameservers / dangling cloud DNS delegations)
 - subjackCheckAr: boolean - Detect stale A records pointing to dead cloud IPs (manual review)
 - subjackCheckMail: boolean - Check SPF include + MX takeovers
@@ -988,6 +1007,17 @@ export const RECON_PARAMETER_CATALOG = `
 - securityCheckNoRateLimiting: boolean
 - securityCheckTimeout: integer - Seconds
 - securityCheckMaxWorkers: integer
+
+## Origin-IP Discovery (CDN/WAF unmasking)
+- originDiscoveryEnabled: boolean - Master switch; finds the real origin server behind a CDN/WAF. Active validation probes + passive source queries. Enable for bug-bounty/infra-mapping/red-team intents; leave off for passive-only or stealth presets.
+- originDiscoveryKeyless: boolean - Non-CDN subdomains + SPF/MX + crt.sh (no key needed)
+- originDiscoveryScanners: boolean - Favicon/cert pivots via Shodan/Censys/FOFA/ZoomEye/OTX/VirusTotal (each uses its own key)
+- originDiscoveryPassiveDns: boolean - SecurityTrails + ViewDNS DNS history
+- originDiscoveryMaxCandidates: integer - Cap on probed candidate IPs per fronted host
+- originDiscoveryMaxSearchCalls: integer - Per-scan budget of keyed scanner-search calls
+- originDiscoveryThreshold: integer - Weighted-similarity confidence (0-100) needed to confirm an origin
+- originDiscoveryTimeout: integer - Per-probe HTTP timeout (seconds)
+- originDiscoveryWorkers: integer - Parallel source + validation workers
 
 ## OSINT & Threat Intelligence
 - osintEnrichmentEnabled: boolean - Master switch for OSINT enrichment

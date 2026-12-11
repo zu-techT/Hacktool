@@ -67,7 +67,7 @@ venv/
 ENV/
 env/
 .venv/
-knowledge_base/.redamon-venv/
+services/knowledge_base/.redamon-venv/
 .env.local
 
 # Environment variables / Secrets
@@ -105,18 +105,24 @@ dmypy.json
 
 # Recon data files (downloaded at runtime)
 recon/data/resolvers.txt
+# MITRE CVE database refresh marker. Written by add_mitre.py inside the spawned
+# recon container, which volume-mounts the host's recon/ — so every scan dirtied
+# a tracked file and `./redamon.sh update` then refused to fast-forward.
+recon/main_recon_modules/data/mitre_db/.last_update
 
 # Recon output files (contain sensitive scan data)
 recon/output/*.json
-gvm_scan/output/*.json
-github_secret_hunt/output/*.json
-trufflehog_scan/output/*.json
+scanners/gvm_scan/output/*.json
+scanners/github_secret_hunt/output/*.json
+scanners/trufflehog_scan/output/*.json
+scanners/supply_chain_scan/output/*.json
 !recon/output/.gitkeep
-!gvm_scan/output/.gitkeep
-!github_secret_hunt/output/.gitkeep
-!trufflehog_scan/output/.gitkeep
+!scanners/gvm_scan/output/.gitkeep
+!scanners/github_secret_hunt/output/.gitkeep
+!scanners/trufflehog_scan/output/.gitkeep
+!scanners/supply_chain_scan/output/.gitkeep
 # AI Attack Surface scan output (garak/pyrit/giskard/promptfoo reports + transcripts)
-ai_attack_surface_scan/output/
+scanners/ai_attack_surface_scan/output/
 
 # Nmap scan results
 *.nmap
@@ -190,6 +196,11 @@ kubeconfig
 ehthumbs.db
 Thumbs.db
 
+# Node dependencies + tool caches. Anchored nowhere on purpose: running
+# vitest/npm from the repo root (instead of webapp/ or e2e/) plants a stray
+# node_modules/.vite cache here.
+node_modules/
+
 # Next.js build output
 .next/
 out/
@@ -203,34 +214,62 @@ agentic/readmes/README.EMPOWER.md
 agentic/readmes/README.CYPHERFIX.md
 agentic/readmes/README.FULLFIX.md
 agentic/readmes/README.TOOL_PLUGINS.md
-readmes/README.EMPOWER.md
-readmes/README.FULLFIX.md
-readmes/README.TOOL_PLUGINS.md
-readmes/README.ATTACK_PATHS.md
-readmes/AGENT.PROMPTS.md
-readmes/agent_prompts/
+docs/readmes/README.EMPOWER.md
+docs/readmes/README.FULLFIX.md
+docs/readmes/README.TOOL_PLUGINS.md
+docs/readmes/README.ATTACK_PATHS.md
+docs/readmes/AGENT.PROMPTS.md
+docs/readmes/agent_prompts/
 
 
-# Internal docs (top-level only — anchored so it does not also ignore nested
-# dirs named "internal", e.g. webapp/src/app/api/internal/)
+# Local-only working dirs (untracked; not part of the repo)
+# Anchored so they do not also ignore nested dirs of the same name,
+# e.g. webapp/src/app/api/internal/
+/_local/
 /internal/
+/validation-benchmarks/
+
+# DevergoLabs (separate local project kept at repo root, untracked)
+/DevergoLabs/
 
 # RedAmon local config (created by redamon.sh)
 .gvm-enabled
 .kbase-enabled
 .kbase-disabled
 .skipkbase
+.gpu-enabled
+.gpu-disabled
+.torch-variant
 
 # Claude Code config
 .claude/
 
 # Benchmark data
 bmark/
-validation-benchmarks/
 
 # Knowledge base runtime data
-knowledge_base/data/
+services/knowledge_base/data/
 **/.file_hashes.json
 
-# DevergoLabs
-DevergoLabs/
+# Deploy plan (local only)
+tooling/deploy/DEPLOY_PLAN_EC2.md
+tooling/deploy/single-host/E2E_DEPLOY_TEST_PROMPT.md
+redamon-session-*.md
+
+# supply-chain guinea pig dry-run scratch output
+testing/guinea_pigs/supply_chain_target/.dryrun/
+
+# transient dir used by tests/redamon_env_block_test.sh (docker must see it,
+# so it cannot live in /tmp); always removed by the test itself
+.envblock-test.*
+
+# XBEN benchmark slot state (local only)
+/.xben-slots/
+
+# Session-to-video tooling (local only: bundled node_modules, ElevenLabs key,
+# rendered mp4s). Not part of the shipped app or the test gate.
+/tooling/session-video/
+/tooling/session-videos/
+
+# rushes demo-video skill: browser session state is a bearer credential
+.rushes/

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 interface RouteParams {
   params: Promise<{ projectId: string }>
@@ -18,11 +20,13 @@ const AI_ATTACK_SOURCES = ['garak', 'pyrit', 'giskard', 'promptfoo']
 
 export async function GET(_request: NextRequest, { params }: RouteParams) {
   const { projectId } = await params
-  const session = getSession()
+  const __denied = await guardProject(projectId)
+  if (__denied) return __denied
+  const session = getGraphSession()
   try {
     const res = await session.run(
       `MATCH (v:Vulnerability {project_id: $pid})
-       WHERE v.source IN $sources
+       WHERE v.source IN $sources AND ${notMuted('v')}
        OPTIONAL MATCH (parent)-[:HAS_VULNERABILITY]->(v)
        // A finding can have several parents (e.g. Endpoint + IP). Collapse to ONE
        // row per finding, preferring the most specific parent (Endpoint), so it
@@ -44,7 +48,8 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
               // Prefer the linked node; fall back to the URL stored on the
               // finding so custom (off-graph) targets still show a target.
               coalesce(parent.baseurl, parent.url, parent.name, v.ai_target_url) AS target,
-              parent.path AS endpointPath
+              parent.path AS endpointPath,
+              v.updated_at AS updatedAt
        LIMIT 2000`,
       { pid: projectId, sources: AI_ATTACK_SOURCES },
     )
@@ -67,6 +72,7 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       targetType: r.get('targetType'),
       target: r.get('target'),
       endpointPath: r.get('endpointPath'),
+      updatedAt: r.get('updatedAt') ?? null,
     }))
     return NextResponse.json({ findings, count: findings.length })
   } catch (error) {

@@ -8,14 +8,12 @@ dnspython==2.8.0             # DNS resolution
 requests>=2.31.0             # HTTP requests
 urllib3>=2.0.0               # HTTP library
 
-# Tor/Anonymity support
-PySocks>=1.7.1               # SOCKS proxy support for Tor
-
 # GitHub secret hunting
 PyGithub>=2.1.1              # GitHub API client
 
 # Subdomain discovery
-knock-subdomains @ git+https://github.com/guelfoweb/knock.git
+# T17: pinned to an immutable commit (was the mutable default-branch HEAD).
+knock-subdomains @ git+https://github.com/guelfoweb/knock.git@da43fdd2399f9ca5a39229cb8ba3e51249f53e30
 
 # Environment configuration
 python-dotenv>=1.0.0         # Load .env files
@@ -29,7 +27,7 @@ neo4j>=5.0.0                 # Neo4j graph database driver
 
 # HTTP parameter discovery
 arjun>=2.2.7                 # Hidden parameter discovery
-paramspider @ git+https://github.com/devanshbatham/ParamSpider.git  # Passive URL parameter mining from Wayback Machine
+paramspider @ git+https://github.com/devanshbatham/ParamSpider.git@c44bdaae54789b237028e309b603d1aa5ad52e5e  # T17: pinned commit. Passive URL parameter mining from Wayback Machine
 
 # MITRE enrichment
 # (uses requests - already included above)
@@ -47,3 +45,10 @@ yara-python>=4.5.0          # Static MCP tool-poisoning rules (deterministic, no
 prance>=23.6.21.0           # OpenAPI/Swagger $ref-resolving parser; MIT
 openapi-spec-validator>=0.7.1,<0.8  # prance validation backend (OpenAPI 2.0/3.0/3.1); Apache-2.0. Pinned <0.8 to match prance's osv extra (~=0.7.1); newer osv breaks prance's validator import.
 jq>=1.6.0                    # jq.py — Julius models.extract expressions; BSD-2 (bundles libjq)
+
+# Test toolchain (baked so `redamon.sh test` needs no runtime install).
+# Kept in sync with the root requirements-test.txt. See docs/readmes/README.TESTING.md.
+pytest>=8
+pytest-cov>=5
+pytest-xdist>=3
+pytest-asyncio>=0.23

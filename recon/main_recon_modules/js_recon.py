@@ -36,6 +36,36 @@ from recon.helpers.js_recon.framework import (
 )
 from recon.helpers.ai_signal_catalog import match_ai_sdk
 
+try:
+    from recon.main_recon_modules.ip_filter import is_url_safe_to_probe
+except ImportError:  # spawned-container path where CWD is on sys.path
+    from ip_filter import is_url_safe_to_probe
+
+
+def _safe_redirect_get(url, *, timeout, headers, max_redirects=5):
+    """GET that validates the SSRF guard on every hop (STRIDE I14).
+
+    Follows redirects manually (allow_redirects=False) so a target-hosted JS URL
+    that 3xx-redirects into cloud metadata / an internal host is refused, while
+    legitimate CDN redirects to public hosts still resolve. Returns the final
+    ``requests.Response`` or ``None`` if a hop is unsafe / exceeds the hop cap.
+    """
+    current = url
+    for _hop in range(max_redirects + 1):
+        if not is_url_safe_to_probe(current):
+            print(f"[!][JsRecon] {current} -- blocked (SSRF guard)")
+            return None
+        resp = requests.get(current, timeout=timeout, headers=headers, allow_redirects=False)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get('Location') or resp.headers.get('location')
+            if not loc:
+                return None
+            current = urljoin(current, loc)
+            continue
+        return resp
+    print(f"[!][JsRecon] {url} -- too many redirects")
+    return None
+
 
 # File extensions to include as JS files
 _JS_EXTENSIONS = {'.js', '.mjs', '.jsx', '.ts', '.tsx'}
@@ -169,6 +199,18 @@ def _is_js_url(url: str) -> bool:
     return False
 
 
+def _keep_work_dir(settings: dict) -> bool:
+    """Whether the downloaded-JS dir must survive this module.
+
+    Supply-chain recon (GROUP 5.5) runs after JS recon and needs the raw bytes
+    for retire.js. JS_RECON_KEEP_WORK_DIR forces it independently (useful for
+    debugging a harvest).
+    """
+    settings = settings or {}
+    return bool(settings.get('JS_RECON_KEEP_WORK_DIR')
+                or settings.get('SUPPLY_CHAIN_RECON_ENABLED'))
+
+
 def _should_include_url(url: str, settings: dict) -> bool:
     """Check if a JS URL should be included based on settings."""
     url_lower = url.lower()
@@ -287,12 +329,15 @@ def _download_js_files(
     def fetch_one(idx_url):
         idx, url = idx_url
         try:
-            resp = requests.get(
+            # STRIDE I14: JS URLs are target-derived; validate every redirect hop
+            # (rather than disabling redirects, so legit CDN-hosted JS still loads).
+            resp = _safe_redirect_get(
                 url,
                 timeout=min(timeout // 10, 30),
                 headers={'User-Agent': 'Mozilla/5.0 (compatible; RedAmon/1.0)'},
-                allow_redirects=True,
             )
+            if resp is None:
+                return None
             if resp.status_code != 200:
                 print(f"[!][JsRecon] {url} -- HTTP {resp.status_code}")
                 return None
@@ -694,6 +739,15 @@ def _validate_extracted_endpoints(endpoints: list, settings: dict, request_func=
             return
 
         endpoint['resolved_url'] = resolved_url
+        # STRIDE I14: endpoints come from the target's JavaScript and are
+        # attacker-influenced. Refuse to probe URLs that resolve to cloud
+        # metadata / loopback / RFC-1918 / link-local — otherwise the recon
+        # container becomes an SSRF probe against internal services.
+        if not is_url_safe_to_probe(resolved_url):
+            endpoint['validation_status'] = 'unvalidated'
+            endpoint['validation_error'] = 'ssrf_blocked'
+            return
+
         probe_method = _endpoint_probe_method(method)
         headers = _endpoint_probe_headers(endpoint, resolved_url, custom_header_lines)
 
@@ -1013,6 +1067,12 @@ def run_js_recon(combined_result: dict, settings: dict) -> dict:
                 'js_files_total_size_bytes': total_size,
                 'duration_seconds': round(duration, 1),
             },
+            # Where the downloaded JS lives. GROUP 5.5 (supply-chain recon)
+            # hands this path to the DIRTY analyzer so retire.js can read the
+            # served bytes - the only L2 source that yields a NAME **and a
+            # VERSION**. Set only when the dir is preserved (see the finally
+            # block); the supply-chain stage deletes it when it is done.
+            'work_dir': str(work_dir) if _keep_work_dir(settings) else None,
             **results,
         }
 
@@ -1041,22 +1101,14 @@ def run_js_recon(combined_result: dict, settings: dict) -> dict:
             'secrets': [], 'endpoints': [], 'summary': {},
         })
     finally:
-        # Cleanup temp files
-        if work_dir.exists():
+        # Cleanup temp files. NOT when supply-chain recon is enabled: GROUP 5.5
+        # runs after us and needs these exact bytes for the retire.js pass (it
+        # must never re-fetch - that would add target traffic and an SSRF
+        # surface, S4). That stage owns the cleanup from there.
+        if work_dir.exists() and not _keep_work_dir(settings):
             try:
                 shutil.rmtree(work_dir)
             except Exception:
                 pass
 
     return combined_result
-
-
-def run_js_recon_isolated(combined_result: dict, settings: dict) -> dict:
-    """
-    Thread-safe isolated version -- shallow-copies combined_result.
-
-    Returns only the js_recon payload dict.
-    """
-    snapshot = dict(combined_result)
-    run_js_recon(snapshot, settings)
-    return snapshot.get('js_recon', {})

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -8,11 +10,13 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // Q1: Chain summary
     const chainsResult = await session.run(
@@ -132,7 +136,10 @@ export async function GET(request: NextRequest) {
        WITH f, COALESCE(target.address, target.name) AS targetHost
        RETURN f.title AS title, f.severity AS severity, f.finding_type AS findingType,
               f.evidence AS evidence, f.confidence AS confidence, f.phase AS phase,
-              targetHost
+              targetHost,
+              // ChainFinding gained updated_at with the universal-stamp
+              // sweep; created_at covers rows written before that.
+              coalesce(f.updated_at, f.created_at) AS updatedAt
        ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END
        LIMIT 20`,
       { pid: projectId }
@@ -145,6 +152,7 @@ export async function GET(request: NextRequest) {
       confidence: toNum(r.get('confidence')) || null,
       phase: r.get('phase') as string | null,
       targetHost: r.get('targetHost') as string | null,
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     // Q9: Failures by type
@@ -174,6 +182,7 @@ export async function GET(request: NextRequest) {
     // Q11: ExploitGvm list
     const gvmResult = await session.run(
       `MATCH (ex:ExploitGvm {project_id: $pid})
+       WHERE ${notMuted('ex')}
        OPTIONAL MATCH (ex)-[:EXPLOITED_CVE]->(c:CVE)
        WITH ex, collect(c.id) AS cveIds
        RETURN ex.name AS name, ex.target_ip AS targetIp, ex.target_port AS targetPort,
@@ -213,7 +222,7 @@ export async function GET(request: NextRequest) {
         successCount: toNum(r.get('successCount')),
       }))
 
-    // Q13: Attack execution flow — Target → Tool → FindingType → Severity
+    // Q13: Attack execution flow - Target → Tool → FindingType → Severity
     // Returns individual rows for Sankey visualization of real attack paths
     const flowResult = await session.run(
       `MATCH (s:ChainStep {project_id: $pid})-[:PRODUCED]->(f:ChainFinding)
@@ -231,6 +240,7 @@ export async function GET(request: NextRequest) {
        RETURN target, tool, findingType, severity
        UNION ALL
        MATCH (ex:ExploitGvm {project_id: $pid})
+       WHERE ${notMuted('ex')}
        RETURN COALESCE(ex.target_ip, 'unknown') AS target,
               'openvas' AS tool,
               'exploit_success' AS findingType,

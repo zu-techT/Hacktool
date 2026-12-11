@@ -124,7 +124,7 @@ class TestRunSubdomainDiscovery(unittest.TestCase):
         """Helper that sets up all mocks and runs run_subdomain_discovery."""
         # Mock get_settings
         mock_settings = MagicMock()
-        mock_settings.return_value = {"USE_TOR_FOR_RECON": False, "USE_BRUTEFORCE_FOR_SUBDOMAINS": False,
+        mock_settings.return_value = {"USE_BRUTEFORCE_FOR_SUBDOMAINS": False,
     "SUBDOMAIN_LIST": ["."],}
 
         # Mock domain_recon functions
@@ -2363,7 +2363,6 @@ class TestRunKatana(unittest.TestCase):
             "KATANA_RATE_LIMIT": 50, "KATANA_TIMEOUT": 3600,
             "KATANA_JS_CRAWL": True, "KATANA_PARAMS_ONLY": False,
             "KATANA_CUSTOM_HEADERS": [], "KATANA_EXCLUDE_PATTERNS": [],
-            "TOR_ENABLED": False,
             "SUBDOMAIN_LIST": ["."],}
 
         mock_katana_crawler = MagicMock(return_value=(
@@ -2595,7 +2594,6 @@ class TestRunHakrawler(unittest.TestCase):
             "HAKRAWLER_INCLUDE_SUBS": False,
             "HAKRAWLER_INSECURE": True,
             "HAKRAWLER_CUSTOM_HEADERS": [],
-            "TOR_ENABLED": False,
             "SUBDOMAIN_LIST": ["."],}
 
         mock_hakrawler_crawler = MagicMock(return_value=(
@@ -2847,7 +2845,7 @@ class TestRunHakrawler(unittest.TestCase):
         mocks = self._run_with_mocks({"domain": "example.com", "user_inputs": []})
         call_args = mocks["hakrawler_crawler"].call_args
         # Positional: target_urls, docker_image, depth, threads, timeout, max_urls,
-        #             include_subs, insecure, allowed_hosts, custom_headers, exclude_patterns, use_proxy
+        #             include_subs, insecure, allowed_hosts, custom_headers, exclude_patterns
         self.assertEqual(call_args[0][1], "jauderho/hakrawler:latest")  # docker_image
         self.assertEqual(call_args[0][2], 2)   # depth
         self.assertEqual(call_args[0][3], 5)   # threads
@@ -2895,7 +2893,6 @@ class TestRunZapAjaxSpider(unittest.TestCase):
             "ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS": [],
             "ZAP_AJAX_SPIDER_MAX_URLS": 1000,
             "ZAP_AJAX_SPIDER_PARALLELISM": 1,
-            "TOR_ENABLED": False,
             "SUBDOMAIN_LIST": ["."],
         }
 
@@ -3345,7 +3342,6 @@ class TestRunJsluice(unittest.TestCase):
             "JSLUICE_ENABLED": True, "JSLUICE_MAX_FILES": 100,
             "JSLUICE_TIMEOUT": 300, "JSLUICE_EXTRACT_URLS": True,
             "JSLUICE_EXTRACT_SECRETS": True, "JSLUICE_CONCURRENCY": 5,
-            "TOR_ENABLED": False,
             "SUBDOMAIN_LIST": ["."],}
 
         mock_jsluice_analysis = MagicMock(return_value={
@@ -3591,6 +3587,171 @@ class TestRunJsluice(unittest.TestCase):
                          ["https://example.com/api/v1/config", "https://example.com/api/v1/users"])
         # Second arg: empty dict (jsluice is the only source in partial recon)
         self.assertEqual(call_args[0][1], {})
+
+
+class TestRunSupplyChain(unittest.TestCase):
+    """Tests for run_supply_chain (partial SupplyChainRecon).
+
+    The partial module reuses the JS-recon fetch to obtain the served JS, then
+    runs the harvest + offline OSV verdict and writes Package /
+    MalPackageFinding nodes. Both stages are mocked here.
+    """
+
+    def _run_with_mocks(self, config, neo4j_connected=True, graph_baseurls=None):
+        mock_settings = MagicMock()
+        mock_settings.return_value = {"JS_RECON_ENABLED": False, "SUBDOMAIN_LIST": ["."]}
+
+        def mock_js_recon_fn(combined_result, settings=None):
+            combined_result['js_recon'] = {
+                'scan_metadata': {'mode': 'post_recon', 'js_files_analyzed': 1},
+                'source_maps': [{'source_files': ['node_modules/arpan-package/index.js']}],
+                'secrets': [], 'endpoints': [], 'summary': {},
+            }
+            return combined_result
+
+        def mock_supply_chain_fn(combined_result, settings=None):
+            combined_result['supply_chain_recon'] = {
+                'artifact': {
+                    'schema_version': 1, 'mode': 'js-dir',
+                    'packages': [{'purl': 'pkg:npm/arpan-package@2.0.5',
+                                  'name': 'arpan-package', 'version': '2.0.5',
+                                  'ecosystem': 'npm', 'source': 'sourcemap'}],
+                    'malicious': [{'purl': 'pkg:npm/arpan-package@2.0.5',
+                                   'name': 'arpan-package', 'advisory_id': 'MAL-2022-1122',
+                                   'ecosystem': 'npm', 'confidence': 'malicious'}],
+                    'vulnerable': [], 'suspicious': [], 'errors': [],
+                },
+                'base_urls': ['https://example.com'],
+                'summary': {'packages': 1, 'malicious': 1, 'vulnerable': 0},
+            }
+            return combined_result
+
+        mock_run_js_recon = MagicMock(side_effect=mock_js_recon_fn)
+        mock_run_supply_chain = MagicMock(side_effect=mock_supply_chain_fn)
+
+        mock_client = MagicMock()
+        mock_client.verify_connection.return_value = neo4j_connected
+        mock_client.update_graph_from_supply_chain_recon.return_value = {
+            "packages_merged": 1, "malicious_merged": 1, "suspicious_merged": 0,
+            "relationships_created": 1, "errors": [],
+        }
+
+        _graph_baseurls = graph_baseurls if graph_baseurls is not None else [
+            {"url": "https://example.com"},
+        ]
+
+        def mock_session_run(query, **kwargs):
+            result = MagicMock()
+            if "BaseURL" in query and "b.url" in query:
+                records = []
+                for bu in _graph_baseurls:
+                    rec = MagicMock()
+                    rec.__getitem__ = lambda self, key, d=bu: d.get(key)
+                    records.append(rec)
+                result.__iter__ = lambda self, r=records: iter(r)
+            else:
+                result.__iter__ = lambda self: iter([])
+                result.single.return_value = None
+            return result
+
+        mock_session = MagicMock()
+        mock_session.run = mock_session_run
+        mock_driver = MagicMock()
+        mock_driver.session.return_value.__enter__ = MagicMock(return_value=mock_session)
+        mock_driver.session.return_value.__exit__ = MagicMock(return_value=False)
+        mock_client.driver = mock_driver
+
+        mock_neo4j_cls = MagicMock()
+        mock_neo4j_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
+        mock_neo4j_cls.return_value.__exit__ = MagicMock(return_value=False)
+
+        mock_project_settings = MagicMock()
+        mock_project_settings.get_settings = mock_settings
+        mock_js_recon_module = MagicMock()
+        mock_js_recon_module.run_js_recon = mock_run_js_recon
+        mock_sc_module = MagicMock()
+        mock_sc_module.run_supply_chain_recon = mock_run_supply_chain
+        mock_graph_db = MagicMock()
+        mock_graph_db.Neo4jClient = mock_neo4j_cls
+
+        saved = {}
+        modules_to_mock = {
+            'recon.project_settings': mock_project_settings,
+            'recon.main_recon_modules.js_recon': mock_js_recon_module,
+            'recon.main_recon_modules.supply_chain_recon': mock_sc_module,
+            'graph_db': mock_graph_db,
+        }
+        for name, mod in modules_to_mock.items():
+            saved[name] = sys.modules.get(name)
+            sys.modules[name] = mod
+
+        saved_env = {"USER_ID": os.environ.get("USER_ID"), "PROJECT_ID": os.environ.get("PROJECT_ID")}
+        os.environ["USER_ID"] = "user1"
+        os.environ["PROJECT_ID"] = "proj1"
+        try:
+            import importlib
+            import partial_recon as pr
+            importlib.reload(pr)
+            pr.run_supply_chain(config)
+        finally:
+            for name, mod in saved.items():
+                if mod is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = mod
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        return {
+            "run_js_recon": mock_run_js_recon,
+            "run_supply_chain": mock_run_supply_chain,
+            "neo4j_client": mock_client,
+        }
+
+    def test_runs_js_recon_then_supply_chain(self):
+        m = self._run_with_mocks({"domain": "example.com", "include_graph_targets": True})
+        self.assertTrue(m["run_js_recon"].called, "JS Recon must run first to fetch the served JS")
+        self.assertTrue(m["run_supply_chain"].called, "Supply-chain harvest must run after it")
+
+    def test_force_enables_both_stages(self):
+        m = self._run_with_mocks({"domain": "example.com", "include_graph_targets": True})
+        settings = m["run_supply_chain"].call_args.kwargs.get("settings") or {}
+        self.assertTrue(settings.get("JS_RECON_ENABLED"))
+        self.assertTrue(settings.get("SUPPLY_CHAIN_RECON_ENABLED"))
+
+    def test_writes_supply_chain_graph(self):
+        m = self._run_with_mocks({"domain": "example.com", "include_graph_targets": True})
+        self.assertTrue(m["neo4j_client"].update_graph_from_supply_chain_recon.called)
+        args = m["neo4j_client"].update_graph_from_supply_chain_recon.call_args[0]
+        self.assertIn("supply_chain_recon", args[0])
+        self.assertEqual(args[1], "user1")
+        self.assertEqual(args[2], "proj1")
+
+    def test_skips_graph_write_when_neo4j_down(self):
+        # Neo4j unreachable: the scan still runs on user-supplied URLs, but the
+        # graph write is skipped rather than crashing. (With no user URLs either,
+        # the module correctly bails out - covered by test_bails_with_no_targets.)
+        m = self._run_with_mocks({
+            "domain": "example.com", "include_graph_targets": True,
+            "user_targets": {"urls": ["https://custom.example/app.js"]},
+        }, neo4j_connected=False)
+        self.assertFalse(m["neo4j_client"].update_graph_from_supply_chain_recon.called)
+
+    def test_bails_with_no_targets(self):
+        # No graph targets, no user URLs, no uploads -> refuse to run (exit 1),
+        # same contract as the JsRecon partial.
+        with self.assertRaises(SystemExit):
+            self._run_with_mocks({"domain": "example.com", "include_graph_targets": False})
+
+    def test_user_urls_are_used_without_graph_targets(self):
+        m = self._run_with_mocks({
+            "domain": "example.com", "include_graph_targets": False,
+            "user_targets": {"urls": ["https://custom.example/app.js"]},
+        })
+        self.assertTrue(m["run_supply_chain"].called)
 
 
 class TestRunJsRecon(unittest.TestCase):
@@ -4994,7 +5155,7 @@ class TestRunNuclei(unittest.TestCase):
             'NUCLEI_SYSTEM_RESOLVERS': True, 'NUCLEI_FOLLOW_REDIRECTS': True,
             'NUCLEI_MAX_REDIRECTS': 10, 'NUCLEI_SCAN_ALL_IPS': False,
             'NUCLEI_INTERACTSH': True, 'NUCLEI_DOCKER_IMAGE': 'projectdiscovery/nuclei:latest',
-            'USE_TOR_FOR_RECON': False, 'KATANA_DEPTH': 2,
+            'KATANA_DEPTH': 2,
             'CVE_LOOKUP_ENABLED': False, 'SECURITY_CHECK_ENABLED': False,
             'MITRE_ENABLED': False,
             "SUBDOMAIN_LIST": ["."],}
@@ -5364,3 +5525,75 @@ class TestRunAiSurfaceRecon(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestRunOriginDiscovery(unittest.TestCase):
+    """Tests for run_origin_discovery (partial-recon entry for Origin Discovery)."""
+
+    def _run(self, config, fronted=True, neo4j_connected=True, resolve=None):
+        from recon.partial_recon_modules import origin_enrichment as oe
+
+        recon_data = {"http_probe": {"by_url": {}}, "metadata": {}}
+        if fronted:
+            recon_data["http_probe"]["by_url"]["https://www.example.com"] = {
+                "host": "www.example.com", "ip": "104.16.1.1", "is_cdn": True,
+            }
+
+        captured = {}
+
+        def _fake_enrich(rd, settings):
+            captured["settings"] = settings
+            captured["recon_data"] = rd
+            rd["origin_discovery"] = {
+                "confirmed": [{"subdomain": "www.example.com", "matched_ip": "8.8.8.8",
+                               "type": "waf_bypass", "source": "origin_discovery"}],
+                "candidates_meta": {},
+            }
+            return rd
+
+        mock_client = MagicMock()
+        mock_client.verify_connection.return_value = neo4j_connected
+        mock_cls = MagicMock()
+        mock_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
+        mock_cls.return_value.__exit__ = MagicMock(return_value=False)
+
+        os.environ["USER_ID"] = "u1"
+        os.environ["PROJECT_ID"] = "p1"
+
+        with patch.object(oe, "_build_vuln_scan_data_from_graph", return_value=recon_data), \
+             patch.object(oe, "_resolve_hostname", return_value=(resolve or {"ipv4": [], "ipv6": []})), \
+             patch("recon.project_settings.get_settings", return_value={"ORIGIN_DISCOVERY_ENABLED": False}), \
+             patch("recon.main_recon_modules.origin_discovery.run_origin_discovery_enrichment", side_effect=_fake_enrich), \
+             patch("graph_db.Neo4jClient", mock_cls):
+            oe.run_origin_discovery(config)
+
+        return captured, mock_client
+
+    def test_forces_enabled_and_writes_graph(self):
+        captured, client = self._run({"domain": "example.com"})
+        # The user explicitly ran the tool, so it force-enables regardless of the stored default.
+        self.assertTrue(captured["settings"]["ORIGIN_DISCOVERY_ENABLED"])
+        client.update_graph_from_origin_discovery.assert_called_once()
+
+    def test_neo4j_unavailable_skips_update(self):
+        _, client = self._run({"domain": "example.com"}, neo4j_connected=False)
+        client.update_graph_from_origin_discovery.assert_not_called()
+
+    def test_user_subdomain_injected_as_fronted(self):
+        captured, _ = self._run(
+            {"domain": "example.com", "user_targets": {"subdomains": ["api.example.com"]}},
+            fronted=False, resolve={"ipv4": ["45.33.32.10"], "ipv6": []},
+        )
+        by_url = captured["recon_data"]["http_probe"]["by_url"]
+        self.assertIn("https://api.example.com", by_url)
+        self.assertTrue(by_url["https://api.example.com"]["is_cdn"])
+        self.assertEqual(by_url["https://api.example.com"]["ip"], "45.33.32.10")
+
+    def test_manual_ips_ignored(self):
+        # IP is a discovery OUTPUT, never a manual input — must be dropped.
+        captured, _ = self._run(
+            {"domain": "example.com", "user_targets": {"subdomains": [], "ips": ["8.8.8.8"]}},
+            fronted=True,
+        )
+        by_url = captured["recon_data"]["http_probe"]["by_url"]
+        # only the graph-sourced fronted host is present; no IP became a fronted entry
+        self.assertNotIn("https://8.8.8.8", by_url)

@@ -1,15 +1,18 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import type { Conversation } from '@/hooks/useConversations'
 import type { TodoItem } from '@/lib/websocket-types'
 import type { ChatItem, Message, FileDownloadItem, Phase } from '../types'
 import type { ThinkingItem, ToolExecutionItem, PlanWaveItem, DeepThinkItem, FireteamItem } from '../AgentTimeline'
 import type { ActiveSkill } from './useSendHandlers'
+import { foldLatsRestoreMarkers } from './latsChatState'
+import { reconcileTimeline } from './timelineReconcile'
+import { saveProjectSession, getProjectSession } from '../sessionMemory'
 
 interface ConversationRestorationDeps {
   // From useConversations
   loadConversation: (id: string) => Promise<any>
   deleteConversation: (id: string) => Promise<void>
-  fetchConversations: () => Promise<void>
+  fetchConversations: () => Promise<Conversation[] | undefined>
   // Props
   onSwitchSession?: (sessionId: string) => void
   onRefetchGraph?: () => void
@@ -64,6 +67,13 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
   const [conversationId, setConversationId] = useState<string | null>(null)
   const [showHistory, setShowHistory] = useState(false)
 
+  // The running conversation to re-sync once the socket (re)connects. Streamed
+  // events are persisted by a lagging queue on the backend, so the initial
+  // restore of a live session can be stale/empty; after CONNECTED (backend has
+  // flushed its queue by then) we re-read and reconcile. Held in a ref so the
+  // stable socket-connect handler always sees the latest target.
+  const pendingResyncConvRef = useRef<Conversation | null>(null)
+
   // Fetch + auto-refresh conversations when history panel opens
   useEffect(() => {
     if (showHistory && projectId && userId) {
@@ -73,7 +83,30 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     }
   }, [showHistory, projectId, userId, fetchConversations])
 
-  const handleSelectConversation = useCallback(async (conv: Conversation) => {
+  const handleSelectConversation = useCallback(async (conv: Conversation, opts?: { resync?: boolean }) => {
+    // Resync mode re-reads a *running* session already on screen (triggered on
+    // socket connect) and folds the fresh DB timeline back in via reconcile,
+    // instead of switching sessions / resetting interaction state.
+    const isResync = opts?.resync === true
+
+    // Clear any pending interaction modal (question / approval / tool
+    // confirmation) from the PREVIOUSLY-viewed session BEFORE restoring, so a
+    // stale prompt can never carry over into a different conversation. The
+    // per-conversation branches further down re-arm only THIS conversation's
+    // genuinely-pending prompt. Clearing here (not in the [sessionId] effect,
+    // which is skipped during restore) also covers the load-failure early-return
+    // below and resets the awaiting* refs that nothing else clears on a switch.
+    if (!isResync) {
+      setAwaitingApproval(false); setApprovalRequest(null)
+      setAwaitingQuestion(false); setQuestionRequest(null)
+      setAwaitingToolConfirmation(false); setToolConfirmationRequest(null)
+      awaitingApprovalRef.current = false
+      awaitingQuestionRef.current = false
+      awaitingToolConfirmationRef.current = false
+      pendingApprovalToolId.current = null
+      pendingApprovalWaveId.current = null
+    }
+
     const full = await loadConversation(conv.id)
     if (!full) return
 
@@ -87,64 +120,60 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     let hasWorkAfterQuestion = false
     let hasWorkAfterToolConfirmation = false
 
-    // --- Proper tool_start ↔ tool_complete pairing ---
-    const duplicateStartIds = new Set<string>()
-    const duplicateCompleteIds = new Set<string>()
-    {
-      const recentStarts = new Map<string, number>()
-      const recentCompletes = new Map<string, number>()
-      for (const msg of full.messages) {
-        const d = msg.data as any
-        const t = new Date(msg.createdAt).getTime()
-        if (msg.type === 'tool_start' && !d?.wave_id) {
-          const fp = `${d?.tool_name || ''}::${JSON.stringify(d?.tool_args || {})}`
-          const prev = recentStarts.get(fp)
-          if (prev && t - prev < 60000) {
-            duplicateStartIds.add(msg.id)
-          } else {
-            recentStarts.set(fp, t)
-          }
-        }
-        if (msg.type === 'tool_complete' && !d?.wave_id) {
-          const fp = `${d?.tool_name || ''}::${(d?.raw_output || '').slice(0, 500)}`
-          const prev = recentCompletes.get(fp)
-          if (prev && t - prev < 60000) {
-            duplicateCompleteIds.add(msg.id)
-          } else {
-            recentCompletes.set(fp, t)
-          }
-        }
-      }
-    }
-
-    const standaloneStartsByName = new Map<string, { id: string; createdAt: string }[]>()
-    const standaloneCompletesByName = new Map<string, { id: string; createdAt: string }[]>()
+    // --- tool_start <-> tool_complete pairing (by IDENTITY, not content) ---
+    //
+    // Each standalone tool_complete is paired with its tool_start so the timeline
+    // renders exactly ONE card per tool (the complete card, carrying final
+    // status/output; the paired start is dropped and only contributes its
+    // start-time for duration). An unpaired start stays a "running" card.
+    //
+    // Pairing key precedence:
+    //   1. `step_id` - the backend's stable per-step uuid, identical on a tool's
+    //      start and complete. This is exact and never collapses two legitimately
+    //      repeated identical calls (the old 60s tool_name+args/raw_output
+    //      fingerprint DID collapse them, silently dropping the second tool - the
+    //      "missing tool / two sequential thinkings after reload" bug).
+    //   2. per-name FIFO order - fallback for legacy rows persisted before
+    //      step_id was threaded through.
+    // No content-fingerprint de-duplication is applied: the backend already
+    // dedups events at emission (orchestrator_helpers/streaming.py), so every
+    // persisted row is a distinct event and must be rendered.
+    const startsByStepId = new Map<string, { id: string; createdAt: string }>()
+    const startsByNameFIFO = new Map<string, { id: string; createdAt: string }[]>()
     for (const msg of full.messages) {
       const d = msg.data as any
-      if (msg.type === 'tool_start' && !d?.wave_id && !duplicateStartIds.has(msg.id)) {
+      if (msg.type === 'tool_start' && !d?.wave_id) {
+        const rec = { id: msg.id, createdAt: msg.createdAt }
+        if (d?.step_id) startsByStepId.set(d.step_id, rec)
         const name = d?.tool_name || ''
-        if (!standaloneStartsByName.has(name)) standaloneStartsByName.set(name, [])
-        standaloneStartsByName.get(name)!.push({ id: msg.id, createdAt: msg.createdAt })
-      }
-      if (msg.type === 'tool_complete' && !d?.wave_id && !duplicateCompleteIds.has(msg.id)) {
-        const name = d?.tool_name || ''
-        if (!standaloneCompletesByName.has(name)) standaloneCompletesByName.set(name, [])
-        standaloneCompletesByName.get(name)!.push({ id: msg.id, createdAt: msg.createdAt })
+        if (!startsByNameFIFO.has(name)) startsByNameFIFO.set(name, [])
+        startsByNameFIFO.get(name)!.push(rec)
       }
     }
 
     const consumedStartIds = new Set<string>()
     const completeToStartTime = new Map<string, Date>()
-    for (const [name, completes] of standaloneCompletesByName) {
-      const starts = standaloneStartsByName.get(name) || []
-      for (let i = 0; i < completes.length && i < starts.length; i++) {
-        consumedStartIds.add(starts[i].id)
-        completeToStartTime.set(completes[i].id, new Date(starts[i].createdAt))
+    const pairStart = (completeMsgId: string, start: { id: string; createdAt: string }) => {
+      consumedStartIds.add(start.id)
+      completeToStartTime.set(completeMsgId, new Date(start.createdAt))
+    }
+    // Pass 1: exact pairing by step_id.
+    for (const msg of full.messages) {
+      const d = msg.data as any
+      if (msg.type === 'tool_complete' && !d?.wave_id && d?.step_id) {
+        const start = startsByStepId.get(d.step_id)
+        if (start && !consumedStartIds.has(start.id)) pairStart(msg.id, start)
       }
     }
-
-    const seenThinkingKeys = new Set<string>()
-    const seenRunningToolKeys = new Set<string>()
+    // Pass 2: per-name FIFO for completes still unpaired (legacy or step_id miss).
+    for (const msg of full.messages) {
+      const d = msg.data as any
+      if (msg.type === 'tool_complete' && !d?.wave_id && !completeToStartTime.has(msg.id)) {
+        const name = d?.tool_name || ''
+        const start = (startsByNameFIFO.get(name) || []).find(s => !consumedStartIds.has(s.id))
+        if (start) pairStart(msg.id, start)
+      }
+    }
 
     const restored: ChatItem[] = full.messages.map((msg: { id: string; type: string; data: unknown; createdAt: string }) => {
       const data = msg.data as any
@@ -153,12 +182,6 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
         if (lastApprovalRequest) hasWorkAfterApproval = true
         if (lastQuestionRequest) hasWorkAfterQuestion = true
         if (lastToolConfirmationRequest) hasWorkAfterToolConfirmation = true
-      }
-
-      if (msg.type === 'thinking') {
-        const key = (data.thought || '').slice(0, 200)
-        if (seenThinkingKeys.has(key)) return null
-        seenThinkingKeys.add(key)
       }
 
       if (msg.type === 'user_message' || msg.type === 'assistant_message') {
@@ -181,7 +204,7 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
         // ThinkingItem would duplicate the same text on the chat timeline
         // (once before the card, once inside). This was the source of the
         // "two identical thoughts, one at top, one at bottom" confusion on
-        // session restore — especially for waves whose fireteam row never
+        // session restore - especially for waves whose fireteam row never
         // persisted (cancelled before the deploy POST landed), which left
         // an orphaned thinking with no card to anchor to.
         if (data.action === 'deploy_fireteam') return null
@@ -195,14 +218,15 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
           updated_todo_list: [],
           input_tokens: Math.max(0, Number(data.input_tokens || 0)),
           output_tokens: Math.max(0, Number(data.output_tokens || 0)),
+          productivity_score: data.productivity_score ?? null,
+          productivity_tier: (data.productivity_tier as string) ?? null,
+          stall: data.stall ?? null,
         } as ThinkingItem
       } else if (msg.type === 'tool_start') {
         if (data.wave_id) return null
-        if (duplicateStartIds.has(msg.id)) return null
+        // A start paired to a complete is represented by the complete card.
         if (consumedStartIds.has(msg.id)) return null
-        const runKey = `${data.tool_name || ''}::${JSON.stringify(data.tool_args || {})}`
-        if (seenRunningToolKeys.has(runKey)) return null
-        seenRunningToolKeys.add(runKey)
+        // Otherwise this tool is still running - render it as its own card.
         return {
           type: 'tool_execution',
           id: msg.id,
@@ -214,7 +238,6 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
         } as ToolExecutionItem
       } else if (msg.type === 'tool_complete') {
         if (data.wave_id) return null
-        if (duplicateCompleteIds.has(msg.id)) return null
         const rawOutput = data.raw_output || ''
         const startTime = completeToStartTime.get(msg.id)
         const completeTime = new Date(msg.createdAt)
@@ -281,7 +304,7 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
             type: 'message',
             id: msg.id,
             role: 'assistant',
-            content: `**Phase:** ${phase}` + (data.iteration_count ? ` — Step ${data.iteration_count}` : ''),
+            content: `**Phase:** ${phase}` + (data.iteration_count ? ` - Step ${data.iteration_count}` : ''),
             phase,
             timestamp: new Date(msg.createdAt),
           } as Message
@@ -392,6 +415,9 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
           iteration: data.iteration || 0,
           phase: data.phase || '',
         } as DeepThinkItem
+      } else if (msg.type === 'lats_start' || msg.type === 'lats_tree_update' || msg.type === 'lats_complete') {
+        // Marker; folded into one LatsSearchItem per search_id in a post-pass.
+        return { _latsEvent: msg.type, payload: data, msg_id: msg.id, timestamp: new Date(msg.createdAt) } as any
       } else if (msg.type === 'plan_complete') {
         return null
       }
@@ -472,6 +498,21 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
         if ((restored[planStartMarkers[k]] as any)._planStartLink) {
           restored.splice(planStartMarkers[k], 1)
         }
+      }
+    }
+
+    // Post-pass: fold LATS event markers into one card per search_id (with
+    // history[]), placed at the first event's position + timestamp (§18.2, C1).
+    {
+      const folded = foldLatsRestoreMarkers(restored)
+      // foldLatsRestoreMarkers returns the SAME array reference when there are
+      // no LATS markers (the common case). Guard against it: clearing `restored`
+      // would also clear `folded` (same array) and leave the whole timeline
+      // empty - this is what blanked the chat when restoring any non-LATS
+      // conversation. Only rewrite when folding actually produced a new array.
+      if (folded !== restored) {
+        restored.length = 0
+        restored.push(...folded)
       }
     }
 
@@ -812,7 +853,7 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     // wave still showing `running` or `pending_approval` to an appropriate
     // terminal status. The replay block rebuilt cards from persisted
     // fireteam_tool_start events, but mid-flight tools at cancel time
-    // never got a matching fireteam_tool_complete row — so without this
+    // never got a matching fireteam_tool_complete row - so without this
     // pass, switching chats and returning to a cancelled wave still shows
     // tools spinning inside dead specialists.
     for (let i = 0; i < restored.length; i++) {
@@ -859,8 +900,25 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     })
 
     // Apply state
+    if (isResync) {
+      // Fold the authoritative DB timeline back in without dropping live events
+      // that arrived over the socket since we started this re-read. Metadata
+      // (phase/iteration/todos) is refreshed too, but session/interaction/skill
+      // state is left untouched so an in-flight run isn't disturbed.
+      setChatItems(prev => reconcileTimeline(restored, prev))
+      setConversationId(conv.id)
+      setCurrentPhase((conv.currentPhase || 'informational') as Phase)
+      setAttackPathType(lastAttackPathType)
+      setIterationCount(conv.iterationCount || 0)
+      setTodoList(lastTodoList)
+      return
+    }
+
     setChatItems(restored)
     setConversationId(conv.id)
+    // Remember this conversation as the project's active session so switching
+    // projects later restores it (per-project session memory).
+    saveProjectSession(projectId, conv.id)
     setCurrentPhase((conv.currentPhase || 'informational') as Phase)
     setAttackPathType(lastAttackPathType)
     setIterationCount(conv.iterationCount || 0)
@@ -869,6 +927,12 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     setTodoList(lastTodoList)
     shouldAutoScroll.current = true
     setShowHistory(false)
+
+    // Arm a one-shot resync for a running session: the initial read above may be
+    // behind the live stream (backend persist queue lag), so we re-read once the
+    // socket connects. Cleared when selecting an idle session or starting a new
+    // chat.
+    pendingResyncConvRef.current = conv.agentRunning ? conv : null
 
     // Restore active skill from conversation
     if (conv.activeSkillId) {
@@ -926,7 +990,18 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     onSwitchSession?.(conv.sessionId)
   }, [loadConversation, onSwitchSession, userId, setActiveSkill, updateConvMeta])
 
+  // Called when the agent socket (re)connects. If we just restored a running
+  // session, re-read it now that the backend has flushed its persist queue and
+  // reconcile so the timeline is complete. Guarded by session so a resync can't
+  // leak into a different session the user switched to mid-flight.
+  const resyncActiveConversation = useCallback(async (connectedSessionId: string) => {
+    const conv = pendingResyncConvRef.current
+    if (!conv || conv.sessionId !== connectedSessionId) return
+    await handleSelectConversation(conv, { resync: true })
+  }, [handleSelectConversation])
+
   const handleHistoryNewChat = useCallback(() => {
+    pendingResyncConvRef.current = null
     setShowHistory(false)
     handleNewChat()
   }, [handleNewChat])
@@ -935,9 +1010,27 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     await deleteConversation(id)
     onRefetchGraph?.()
     if (id === conversationId) {
+      pendingResyncConvRef.current = null
       handleNewChat()
     }
   }, [deleteConversation, onRefetchGraph, conversationId, handleNewChat])
+
+  // Restore the active session for the CURRENT project (called on project
+  // switch). If the project had a session open, re-open it (which also re-points
+  // the live websocket sessionId via onSwitchSession); otherwise start a fresh
+  // empty chat. Prevents the previous project's conversation from leaking in.
+  const restoreForProject = useCallback(async () => {
+    const savedId = getProjectSession(projectId)
+    if (savedId) {
+      const list = await fetchConversations()
+      const match = Array.isArray(list) ? list.find((c) => c.id === savedId) : undefined
+      if (match) {
+        await handleSelectConversation(match)
+        return
+      }
+    }
+    handleNewChat()
+  }, [projectId, fetchConversations, handleSelectConversation, handleNewChat])
 
   return {
     conversationId,
@@ -945,7 +1038,9 @@ export function useConversationRestoration(deps: ConversationRestorationDeps) {
     showHistory,
     setShowHistory,
     handleSelectConversation,
+    resyncActiveConversation,
     handleHistoryNewChat,
     handleDeleteConversation,
+    restoreForProject,
   }
 }

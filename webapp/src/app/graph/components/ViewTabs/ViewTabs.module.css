@@ -67,21 +67,6 @@
   line-height: 1;
 }
 
-/* "New!" badge on the AI Attack Surface tab */
-.newBadge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: #22c55e;
-  color: #fff;
-  font-size: 9px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  line-height: 1.4;
-}
-
 /* -- Filter Group (create + select as unified element) -- */
 
 .filterGroup {
@@ -503,4 +488,18 @@
   composes: tableDropdownItem;
   color: var(--text-primary);
   background: var(--bg-hover, rgba(255,255,255,0.06));
+}
+
+/* -- Unseen-rows badge (table tab + its dropdown items) -- */
+
+.unseenBadge {
+  composes: badge;
+  /* `.badge` paints its text in --bg-primary, which is near-white in the dark
+     theme and near-black in the light one - so the count flipped to dark text
+     on crimson whenever the user switched themes. This token is white in both. */
+  color: var(--text-on-accent);
+  /* Pushed to the trailing edge so twenty badges line up in one column down the
+     dropdown instead of jittering with each label's width. */
+  margin-left: auto;
+  flex-shrink: 0;
 }

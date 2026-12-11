@@ -40,12 +40,13 @@ Security teams running compliance audits, blue teamers validating hardening base
 5. The 27 security checks validate headers, TLS, DNS security records, cookie flags, and exposed services
 6. Nuclei runs misconfig and exposure templates to catch common server misconfigurations
 7. Results feed into the graph for a comprehensive compliance posture view`,
+  targetProfile: 'domain',
+  environment: 'external',
   parameters: {
     // Modules: domain_discovery + http_probe + vuln_scan (nuclei misconfig)
     scanModules: ['domain_discovery', 'http_probe', 'vuln_scan'],
 
     stealthMode: false,
-    useTorForRecon: false,
 
     // --- Subdomain Discovery: all tools, default limits ---
     subdomainDiscoveryEnabled: true,
@@ -130,6 +131,11 @@ Security teams running compliance audits, blue teamers validating hardening base
     // --- DISABLE JS analysis ---
     jsluiceEnabled: false,
     jsReconEnabled: false,
+    // Supply Chain: harvest the served package set and verdict it against the
+    // OFFLINE OSV database (passive, no extra target traffic).
+    supplyChainReconEnabled: true,
+    supplyChainReconEcosystems: 'npm',
+    supplyChainReconDeepAnalysisEnabled: false,   // GuardDog downloads tarballs; opt-in only
 
     aiSurfaceReconEnabled: false,
     // --- DISABLE directory/API fuzzing ---

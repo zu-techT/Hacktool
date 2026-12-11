@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import type { ReconState, ReconStatus } from '@/lib/recon-types'
+import type { ScanStartError, ScanStartLimit } from '@/lib/scanStartError'
 
 interface UseReconStatusOptions {
   projectId: string | null
@@ -13,24 +14,24 @@ interface UseReconStatusOptions {
 }
 
 // Memory governor (Part 5): structured limit info from a rejected start.
-export interface ReconStartLimit {
-  limitType?: 'hard' | 'ram'
-  settingName?: string | null
-  detail?: string
-  current?: number
-  ceiling?: number
-}
-export interface ReconStartError {
-  message: string
-  limit?: ReconStartLimit
-}
+// Kept as re-exports for backwards compatibility; the canonical shape now lives
+// in @/lib/scanStartError and carries the HTTP `status` too (Scan Queue Phase 0.2).
+export type ReconStartLimit = ScanStartLimit
+export type ReconStartError = ScanStartError
+
+/**
+ * Scan Timeline: what happens to the graph this scan is about to rebuild.
+ *   'new'       keep it as a saved previous version (frozen before the scan starts)
+ *   'overwrite' discard it, no snapshot kept
+ */
+export type ScanMode = 'new' | 'overwrite'
 
 interface UseReconStatusReturn {
   state: ReconState | null
   isLoading: boolean
   error: string | null
   refetch: () => Promise<void>
-  startRecon: () => Promise<ReconState | null>
+  startRecon: (mode?: ScanMode) => Promise<ReconState | null>
   stopRecon: () => Promise<ReconState | null>
   pauseRecon: () => Promise<ReconState | null>
   resumeRecon: () => Promise<ReconState | null>
@@ -56,6 +57,10 @@ export function useReconStatus({
 
   const previousStatusRef = useRef<ReconStatus | null>(null)
   const pollingRef = useRef<NodeJS.Timeout | null>(null)
+  // A pause/stop request is in flight. Docker's freeze can take several seconds,
+  // so hold the optimistic status ('pausing' / 'stopping') and skip polling until
+  // the request resolves -- a poll landing mid-freeze would revert the button.
+  const transitionRef = useRef(false)
   const lastStartErrorRef = useRef<ReconStartError | null>(null)
 
   // Store callbacks in refs to avoid recreating fetchStatus
@@ -71,6 +76,7 @@ export function useReconStatus({
 
   const fetchStatus = useCallback(async () => {
     if (!projectId) return
+    if (transitionRef.current) return
 
     try {
       const response = await fetch(`/api/recon/${projectId}/status`)
@@ -102,7 +108,7 @@ export function useReconStatus({
     }
   }, [projectId]) // Only depends on projectId now
 
-  const startRecon = useCallback(async (): Promise<ReconState | null> => {
+  const startRecon = useCallback(async (mode: ScanMode = 'new'): Promise<ReconState | null> => {
     if (!projectId) return null
 
     setIsLoading(true)
@@ -112,13 +118,16 @@ export function useReconStatus({
     try {
       const response = await fetch(`/api/recon/${projectId}/start`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
       })
 
       if (!response.ok) {
         const data = await response.json().catch(() => ({}))
-        // Capture structured limit info (Part 5) before throwing, so the caller
-        // can show a tailored modal.
-        lastStartErrorRef.current = { message: data.error || 'Failed to start recon', limit: data.limit }
+        // Capture structured limit info (Part 5) and the HTTP status before
+        // throwing, so the caller can show a tailored modal and classify the
+        // failure as temporary (queueable) or permanent.
+        lastStartErrorRef.current = { message: data.error || 'Failed to start recon', limit: data.limit, status: response.status }
         throw new Error(data.error || 'Failed to start recon')
       }
 
@@ -145,6 +154,7 @@ export function useReconStatus({
     if (!projectId) return null
 
     setIsLoading(true)
+    transitionRef.current = true
     setState(prev => prev ? { ...prev, status: 'stopping' as ReconState['status'] } : prev)
 
     try {
@@ -167,6 +177,7 @@ export function useReconStatus({
       return null
 
     } finally {
+      transitionRef.current = false
       setIsLoading(false)
     }
   }, [projectId])
@@ -175,6 +186,8 @@ export function useReconStatus({
     if (!projectId) return null
 
     setIsLoading(true)
+    transitionRef.current = true
+    setState(prev => prev ? { ...prev, status: 'pausing' as ReconState['status'] } : prev)
 
     try {
       const response = await fetch(`/api/recon/${projectId}/pause`, {
@@ -196,6 +209,7 @@ export function useReconStatus({
       return null
 
     } finally {
+      transitionRef.current = false
       setIsLoading(false)
     }
   }, [projectId])

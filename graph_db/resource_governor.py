@@ -110,10 +110,6 @@ def budget_fraction() -> float:
     return _env_float("MEM_BUDGET_FRACTION", 0.10)
 
 
-def safety_tolerance() -> float:
-    return _env_float("MEM_SAFETY_TOLERANCE", 0.25)
-
-
 # ---------------------------------------------------------------------------
 # Test/override hook: let callers inject a synthetic (total, available) so unit
 # tests never depend on the real host. Set to None to use /proc.
@@ -318,18 +314,68 @@ def pressure() -> str:
 # Conservative built-in fallbacks (bytes). Calibration TIGHTENS these from real
 # measurements; they are intentionally generous so pre-calibration behavior is
 # safe, not aggressive.
+#
+# scan_job_envelope_bytes is PER SCAN TYPE, not one number for all of them: a
+# partial recon runs a single step (observed peak ~150 MB) while a full pipeline
+# runs a dozen tools, and charging both the worst case made small hosts unable to
+# admit ANY scan (8 GB host: 4 GB envelope + 2 GB OS headroom > free RAM, forever).
+# Keep these in sync with recon_orchestrator/resource_profile.default.json and with
+# recon_orchestrator/resource_governor.py (this file is its copy for the agent /
+# recon / mcp side) — tests/test_resource_governor.py asserts all three match.
 _FALLBACK_PROFILE = {
     "bytes_per_unit": {
         "url": 600,
         "js_file": 65536,
         "osint_result": 1024,
         "vhost_candidate": 256,
+        # Identity family for knobs that are ALREADY expressed in bytes (e.g.
+        # SUPPLY_CHAIN_IMPORT_MAX_BYTES). Without it those keys would fall to
+        # the 1024 default and be budgeted as if each byte cost a kilobyte.
+        "byte": 1,
     },
     "tool_container_envelope_bytes": {
+        # The DIRTY supply-chain analyzer is a real, heavy SIBLING container (it
+        # unpacks registry tarballs and runs semgrep/YARA), not an in-process
+        # step. It is spawned from THREE places (orchestrator SDK, recon via the
+        # broker socket, L1 scan via the broker socket), so its size lives here
+        # rather than being hardcoded per call site — that is how the two dispatch
+        # paths silently drifted (one governed, one a fixed "1500m" literal).
+        #
+        # 1 GB is the EXPECTED PEAK, not the ceiling: container_cap() multiplies
+        # it by CONTAINER_CAP_HEADROOM (1.5) to 1.5 GB, reproducing the literal
+        # this replaced. Envelopes are peaks; caps are peaks x headroom.
+        "supply_chain_analyzer": 1_073_741_824,
         "_default": 1_500_000_000,
     },
     "scan_job_envelope_bytes": {
-        "_default": 4_000_000_000,
+        "full_recon": 2_147_483_648,      # 2 GB   container + a dozen sibling tools
+        "partial_recon": 805_306_368,     # 768 MB one step, few or no siblings
+        # A supply-chain PARTIAL is not a cheap single step: it re-runs the JS
+        # fetch AND spawns the dirty analyzer (retire.js always, GuardDog when
+        # deep analysis is on). Charging it the generic 768 MB under-reserved it
+        # by ~3x. Keyed "<kind>:<tool_id>" so only this tool pays; every other
+        # partial keeps the cheap envelope and small hosts stay admittable.
+        "partial_recon:SupplyChainRecon": 1_879_048_192,  # 1.75 GB step + analyzer
+        "ai_attack": 1_073_741_824,       # 1 GB   probe workers (the local LLM is separate)
+        "gvm": 2_684_354_560,             # 2.5 GB openvas is the heaviest scanner
+        "github_hunt": 805_306_368,       # 768 MB clone + regex sweep
+        "trufflehog": 805_306_368,        # 768 MB clone + verifier sweep
+        # Source-qualified: docker and huggingface pull and decompress remote
+        # blobs, so they peak far above the git-based sources. scan_job_envelope
+        # falls back to (and floors at) the plain "trufflehog" entry, so every
+        # source without a line here keeps the 768 MB family envelope.
+        "trufflehog:docker": 1_610_612_736,        # 1.5 GB layer decompression
+        "trufflehog:huggingface": 1_610_612_736,   # 1.5 GB model/LFS blobs
+        "trufflehog:s3": 1_207_959_552,            # 1.125 GB object streaming
+        "trufflehog:gcs": 1_207_959_552,           # 1.125 GB object streaming
+        # 1.75 GB = clean writer + the dirty analyzer sibling it dispatches for
+        # GuardDog deep analysis. The former 900 MB predated L1 deep analysis and
+        # was smaller than the analyzer alone, so a deep L1 scan under-reserved.
+        "supply_chain": 1_879_048_192,
+        # CodeFix build sandbox (agent-driven). 2 GB matches CODEFIX_SANDBOX_MEM.
+        # Not a scan, but it holds real RAM the ledger must ACCOUNT for (Phase 7).
+        "codefix": 2_147_483_648,
+        "_default": 2_147_483_648,        # 2 GB   unknown type: assume full-pipeline size
     },
     "agent_session_envelope_bytes": 512_000_000,
     "fireteam_member_envelope_bytes": 512_000_000,
@@ -350,25 +396,59 @@ def _profile_path() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "resource_profile.json")
 
 
+def _default_profile_path() -> str:
+    """The SHIPPED profile (tracked in git), one layer under the host-specific one.
+    Absent next to this copy of the module is fine: _FALLBACK_PROFILE already
+    carries the same numbers."""
+    p = os.environ.get("RESOURCE_PROFILE_DEFAULT_PATH")
+    if p and p.strip():
+        return p.strip()
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "resource_profile.default.json")
+
+
+def _read_profile_file(path: str) -> Optional[dict]:
+    """Parse one profile layer; None if absent or unreadable (fail soft)."""
+    try:
+        with open(path, "r") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _merge_profile(base: dict, layer: dict) -> None:
+    """Apply `layer` over `base` in place. Nested dicts update key-by-key, so a
+    layer that measured only `full_recon` does not wipe the other scan types."""
+    for k, v in layer.items():
+        if isinstance(base.get(k), dict):
+            # A section that is a MAP stays a map: a hand-edited scalar must not
+            # replace (and so erase) the whole known-good section.
+            if isinstance(v, dict):
+                base[k].update(v)
+        else:
+            base[k] = v
+
+
 def load_profile() -> dict:
-    """Measured profile merged over the built-in fallback. Cached."""
+    """Effective profile, lowest precedence first (cached):
+
+      1. _FALLBACK_PROFILE           built-in, safe on any host, no file needed
+      2. resource_profile.default.json  shipped in git; sane defaults for a fresh clone
+      3. resource_profile.json       host-specific (gitignored, written by
+                                     mem_calibrate.py); wins because it is MEASURED
+                                     on this host
+
+    Layers 2 and 3 are optional and fail soft, so a missing or corrupt file
+    degrades to the layer below instead of breaking the governor.
+    """
     global _profile_cache
     if _profile_cache is not None:
         return _profile_cache
     merged = json.loads(json.dumps(_FALLBACK_PROFILE))  # deep copy
-    try:
-        with open(_profile_path(), "r") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            # shallow-merge top-level keys; measured values (already inflated by
-            # tolerance during calibration) win over fallbacks.
-            for k, v in data.items():
-                if isinstance(v, dict) and isinstance(merged.get(k), dict):
-                    merged[k].update(v)
-                else:
-                    merged[k] = v
-    except (OSError, ValueError):
-        pass
+    for path in (_default_profile_path(), _profile_path()):
+        layer = _read_profile_file(path)
+        if layer is not None:
+            _merge_profile(merged, layer)
     _profile_cache = merged
     return merged
 
@@ -378,31 +458,120 @@ def reset_profile_cache() -> None:
     _profile_cache = None
 
 
+def _profile_map(key: str) -> dict:
+    """A map-valued profile section, always a dict. A layer that put a scalar here
+    is ignored rather than crashing every caller with AttributeError."""
+    d = load_profile().get(key)
+    return d if isinstance(d, dict) else {}
+
+
+def _profile_bytes(value) -> Optional[int]:
+    """Coerce one profile figure to a POSITIVE byte count, else None.
+
+    Accepts plain numbers and Docker-style strings ('768m'), so a hand-edited
+    profile behaves like the env knobs it mirrors. None/garbage/zero/negative all
+    return None so the caller falls through to the next candidate: a negative or
+    zero envelope would sail through admission and admit every scan, which is the
+    one failure mode this module exists to prevent.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        n = int(value)
+        return n if n > 0 else None
+    if isinstance(value, str):
+        n = parse_size(value)
+        return n if n and n > 0 else None
+    return None
+
+
+def _first_bytes(*candidates) -> int:
+    """First candidate that coerces to a positive byte count, else 0."""
+    for c in candidates:
+        val = _profile_bytes(c)
+        if val is not None:
+            return val
+    return 0
+
+
 def bytes_per_unit(family: str) -> int:
-    d = load_profile().get("bytes_per_unit", {})
-    return int(d.get(family) or _FALLBACK_PROFILE["bytes_per_unit"].get(family, 1024))
+    return _first_bytes(_profile_map("bytes_per_unit").get(family),
+                        _FALLBACK_PROFILE["bytes_per_unit"].get(family),
+                        1024)
 
 
 def tool_container_envelope(tool: str) -> int:
-    d = load_profile().get("tool_container_envelope_bytes", {})
-    return int(d.get(tool) or d.get("_default") or _FALLBACK_PROFILE["tool_container_envelope_bytes"]["_default"])
+    d = _profile_map("tool_container_envelope_bytes")
+    return _first_bytes(d.get(tool), d.get("_default"),
+                        _FALLBACK_PROFILE["tool_container_envelope_bytes"]["_default"])
 
 
 def scan_job_envelope(scan_type: str) -> int:
-    d = load_profile().get("scan_job_envelope_bytes", {})
-    return int(d.get(scan_type) or d.get("_default") or _FALLBACK_PROFILE["scan_job_envelope_bytes"]["_default"])
+    """Expected peak RAM of one scan job of this type.
+
+    `scan_type` may be a plain kind ("full_recon") or a tool-qualified key
+    ("partial_recon:SupplyChainRecon"). A qualified key falls back to its BASE
+    kind before _default, so a tool with no entry of its own keeps its family's
+    cheap envelope instead of jumping to the 2 GB unknown-type figure.
+
+    A qualified envelope is also FLOORED at its base kind, because a qualified
+    job is definitionally its base kind PLUS extra work: a supply-chain partial
+    is a partial recon that additionally spawns the analyzer. Without the floor,
+    a calibration run that measured `partial_recon` higher than the shipped
+    `partial_recon:SupplyChainRecon` would make the heavier job reserve LESS than
+    the lighter one - an under-reservation that only appears on calibrated hosts.
+    """
+    d = _profile_map("scan_job_envelope_bytes")
+    fallback_default = _FALLBACK_PROFILE["scan_job_envelope_bytes"]["_default"]
+    if ":" not in scan_type:
+        return _first_bytes(d.get(scan_type), d.get("_default"), fallback_default)
+
+    base_kind = scan_type.split(":", 1)[0]
+    base = _first_bytes(d.get(base_kind), d.get("_default"), fallback_default)
+    qualified = _profile_bytes(d.get(scan_type))
+    return max(qualified, base) if qualified else base
+
+
+def container_cap(envelope_bytes: int) -> Optional[int]:
+    """Hard per-container memory ceiling (bytes) derived from an envelope.
+
+    `envelope x CONTAINER_CAP_HEADROOM`, clamped to PER_CONTAINER_MAX (so one
+    container can never take the whole host and starve the DB) and floored at
+    the envelope itself (so a NORMAL peak is never OOM-killed; the cap exists to
+    contain a runaway, not to enforce the estimate).
+
+    Lives here, not in the orchestrator, because THREE processes spawn capped
+    containers: the orchestrator (Docker SDK), the recon container and the L1
+    scan container (both shell out through the broker socket). When the clamp
+    lived only in container_manager the other two hardcoded a literal instead,
+    and the "identical hardening either way" contract quietly broke.
+
+    Returns None (no limit) when the governor is disabled or the envelope is
+    unusable — same fail-open contract as the rest of the module.
+    """
+    if not governor_enabled():
+        return None
+    if not envelope_bytes or envelope_bytes <= 0:
+        return None
+    headroom = _env_float("CONTAINER_CAP_HEADROOM", 1.5)
+    if headroom < 1.0:
+        headroom = 1.0
+    cap = int(envelope_bytes * headroom)
+    per_max = env_bytes("PER_CONTAINER_MAX", None)
+    if per_max is None:
+        mem = read_mem()
+        per_max = int(mem[0] * 0.55) if mem else cap
+    cap = min(cap, per_max)
+    return max(512 * 1024 ** 2, envelope_bytes, cap)
 
 
 def envelope(key: str) -> int:
     """Top-level scalar envelope (e.g. 'agent_session_envelope_bytes').
 
-    A profile value of 0 (or any falsy) is treated as missing so a bad/zero
-    measurement can't silently reserve 0 bytes — fall back to the built-in.
+    A profile value of 0 (or any falsy/unparseable) is treated as missing so a
+    bad measurement can't silently reserve 0 bytes: fall back to the built-in.
     """
-    val = load_profile().get(key)
-    if not val:  # None or 0 -> use fallback
-        val = _FALLBACK_PROFILE.get(key)
-    return int(val) if val else 0
+    return _first_bytes(load_profile().get(key), _FALLBACK_PROFILE.get(key))
 
 
 # ---------------------------------------------------------------------------

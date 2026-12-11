@@ -113,6 +113,11 @@ class MessageType(str, Enum):
     FIRETEAM_MEMBER_COMPLETED = "fireteam_member_completed"
     FIRETEAM_COMPLETED = "fireteam_completed"
     FIRETEAM_MEMBER_AWAITING_CONFIRMATION = "fireteam_member_awaiting_confirmation"
+    # LATS (exploit-path tree search) lifecycle events. String values MUST stay
+    # byte-identical to the TS MessageType enum in webapp/src/lib/websocket-types.ts.
+    LATS_START = "lats_start"
+    LATS_TREE_UPDATE = "lats_tree_update"
+    LATS_COMPLETE = "lats_complete"
     # Background-job lifecycle events emitted by JobRegistry
     JOB_UPDATE = "job_update"
 
@@ -127,6 +132,12 @@ class InitMessage(BaseModel):
     project_id: str
     session_id: str
     graph_view_cypher: Optional[str] = None
+    # STRIDE S6/S2: short-lived HS256 ticket minted by the webapp, binding the
+    # operator's authenticated identity to (user_id, project_id, session_id).
+    # Verified by the agent before the session is registered. The field stays
+    # Optional on the wire, but handle_init now FAILS CLOSED: a missing/invalid
+    # ticket (or an unset AGENT_WS_TICKET_SECRET) is rejected, not trusted.
+    ticket: Optional[str] = None
 
 
 class QueryMessage(BaseModel):
@@ -244,6 +255,12 @@ class WebSocketManager:
         self.active_connections: Dict[str, WebSocketConnection] = {}
         # Separate task registry keyed by session_key — survives connection replacement
         self._active_tasks: Dict[str, asyncio.Task] = {}
+        # Callback registry keyed by session_key. Mirrors _active_tasks so a
+        # NEW connection joining a still-running session (reconnect / switch back
+        # from history) can reach the live StreamingCallback and flush its
+        # persist queue — the DB otherwise lags the live stream, so the restore
+        # read returns a stale/empty timeline. See handle_init flush-on-connect.
+        self._active_callbacks: Dict[str, 'StreamingCallback'] = {}
         # Per-tool task registry for individual tool cancellation.
         # Keyed by f"{session_key}|{wave_id or '__standalone__'}|{step_index if step_index is not None else -1}|{tool_name}".
         # Populated by execute_tool_node / execute_plan_node before awaiting the
@@ -301,9 +318,16 @@ class WebSocketManager:
         connection: WebSocketConnection,
         user_id: str,
         project_id: str,
-        session_id: str
+        session_id: str,
+        verified: bool = False
     ):
-        """Authenticate and register connection"""
+        """Authenticate and register connection.
+
+        `verified` is True only when the caller presented a cryptographically
+        valid WS ticket (S6). An UNVERIFIED peer may open a brand-new session
+        (subject to the memory cap) but must NEVER seize or evict an existing
+        one — that is exactly the S6 task-hijack + operator-eviction vector.
+        """
         async with self.lock:
             connection.user_id = user_id
             connection.project_id = project_id
@@ -313,12 +337,13 @@ class WebSocketManager:
             # authenticated=True is set below) so the cap check + registration use
             # the real key, not None.
             session_key = f"{user_id}:{project_id}:{session_id}"
+            collision = session_key in self.active_connections
 
             # Memory governor (Part 3): cap concurrent NEW sessions to available
             # RAM (none existed before). Reconnects to an existing key are always
             # allowed. On rejection we close the socket and leave authenticated
             # False, so the caller's existing `if not authenticated` guard applies.
-            if session_key not in self.active_connections:
+            if not collision:
                 cap = _governed_max_sessions()
                 if cap is not None and len(self.active_connections) >= cap:
                     logger.warning(f"session cap reached ({len(self.active_connections)}/{cap}); "
@@ -330,10 +355,25 @@ class WebSocketManager:
                         pass
                     return
 
+            # STRIDE S6: refuse to take over a live session from an unverified
+            # peer. The existing operator keeps the socket and the running task;
+            # the impersonating connection is closed. This holds even in the
+            # dev fail-open mode (no ticket secret), so the worst S6 outcome
+            # (hijack + eviction) is prevented regardless of secret config.
+            if collision and not verified:
+                logger.warning(
+                    f"rejecting unverified takeover of active session {session_key}")
+                try:
+                    await connection.websocket.close(
+                        code=1008, reason="Session in use; authentication required")
+                except Exception:
+                    pass
+                return
+
             connection.authenticated = True
 
-            # Transfer running task from old connection if reconnecting
-            if session_key in self.active_connections:
+            # Verified reconnect: transfer running task from the old connection.
+            if collision:
                 old_conn = self.active_connections[session_key]
                 # Transfer active task and state to the new connection
                 if old_conn._active_task and not old_conn._active_task.done():
@@ -347,7 +387,7 @@ class WebSocketManager:
                     logger.warning(f"Error closing old connection: {e}")
 
             self.active_connections[session_key] = connection
-            logger.info(f"Authenticated session: {session_key}")
+            logger.info(f"Authenticated session: {session_key} (verified={verified})")
 
     async def disconnect(self, connection: WebSocketConnection):
         """Remove connection from active connections (only if it's the SAME object)"""
@@ -376,6 +416,18 @@ class WebSocketManager:
     def clear_task(self, session_key: str):
         """Remove task from registry"""
         self._active_tasks.pop(session_key, None)
+
+    def register_callback(self, session_key: str, callback: 'StreamingCallback'):
+        """Register the live StreamingCallback for a session (survives reconnect)."""
+        self._active_callbacks[session_key] = callback
+
+    def get_callback(self, session_key: str) -> Optional['StreamingCallback']:
+        """Return the live callback for a session, or None if no run is active."""
+        return self._active_callbacks.get(session_key)
+
+    def clear_callback(self, session_key: str):
+        """Remove callback from registry."""
+        self._active_callbacks.pop(session_key, None)
 
     def get_connection(self, user_id: str, project_id: str, session_id: str) -> Optional[WebSocketConnection]:
         """Get active connection by session identifiers"""
@@ -411,14 +463,50 @@ class WebSocketManager:
                     except Exception:
                         pass
 
-                # Mark conversation as not running in DB
-                if conn and conn.session_id:
-                    try:
-                        await update_conversation(conn.session_id, {"agentRunning": False})
-                    except Exception:
-                        pass
+                    # Mark conversation as not running in DB
+                    if conn and conn.session_id:
+                        try:
+                            await update_conversation(conn.session_id, {"agentRunning": False})
+                        except Exception:
+                            pass
 
         return stopped
+
+    async def stop_session(self, session_key: str) -> bool:
+        """Cancel the running agent task for a SINGLE session key.
+
+        Used when its conversation is deleted so the backing agent loop halts
+        instead of continuing headlessly (and re-seeding the attack-chain graph
+        after the UI clears it). Also cancels any in-flight tool tasks for the
+        session and marks a connected socket stopped. Returns True if a live
+        task was cancelled.
+        """
+        cancelled = False
+        task = self._active_tasks.get(session_key)
+        if task and not task.done():
+            task.cancel()
+            cancelled = True
+        self._active_tasks.pop(session_key, None)
+
+        # Cancel any in-flight tool/wave tasks for this session (keys are
+        # "<session_key>|...", see _tool_task_key).
+        for k, t in list(self._tool_tasks.items()):
+            if k.startswith(f"{session_key}|") and t and not t.done():
+                t.cancel()
+                self._tool_tasks.pop(k, None)
+
+        conn = self.active_connections.get(session_key)
+        if conn:
+            conn._is_stopped = True
+            try:
+                await conn.send_message(MessageType.STOPPED, {
+                    "message": "Session stopped (conversation deleted)",
+                    "iteration": 0,
+                    "phase": "informational",
+                })
+            except Exception:
+                pass
+        return cancelled
 
 
 # =============================================================================
@@ -500,6 +588,29 @@ class StreamingCallback:
         if self._persist_worker_task and not self._persist_worker_task.done():
             self._persist_worker_task.cancel()
 
+    async def flush_persist_queue(self, timeout: float = 3.0) -> bool:
+        """Block until the currently-queued persist messages are written to the DB,
+        WITHOUT stopping the worker (unlike drain_persist_queue). Called on a new
+        connection so the client's restore read sees an up-to-date timeline instead
+        of a snapshot lagging behind the live stream.
+
+        Bounded by `timeout` so a fast-emitting agent (queue never reaches zero)
+        can't block CONNECTED indefinitely; returns True if fully flushed, False
+        on timeout (partial flush — the client's post-connect resync still closes
+        any remaining gap).
+        """
+        if self._persist_queue.qsize() == 0:
+            return True
+        self._ensure_persist_worker()
+        try:
+            await asyncio.wait_for(self._persist_queue.join(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"flush_persist_queue timed out after {timeout}s for session "
+                f"{self._session_id} ({self._persist_queue.qsize()} still queued)")
+            return False
+
     @property
     def connection(self) -> WebSocketConnection:
         """Always resolve to the current connection (may have been replaced by reconnect)."""
@@ -526,7 +637,10 @@ class StreamingCallback:
     async def on_thinking(self, iteration: int, phase: str, thought: str, reasoning: str,
                           action: Optional[str] = None,
                           input_tokens: int = 0,
-                          output_tokens: int = 0):
+                          output_tokens: int = 0,
+                          productivity_score: Optional[float] = None,
+                          productivity_tier: Optional[str] = None,
+                          stall: Optional[int] = None):
         """Called when agent starts thinking.
 
         `action` is the decision's action (e.g. "use_tool", "deploy_fireteam").
@@ -546,6 +660,11 @@ class StreamingCallback:
             "action": action,
             "input_tokens": int(input_tokens or 0),
             "output_tokens": int(output_tokens or 0),
+            # Live agent-status KPIs (rendered on the Todos bar). Optional so
+            # older callers / restores without them still work.
+            "productivity_score": productivity_score,
+            "productivity_tier": productivity_tier,
+            "stall": stall,
         }
         await self.connection.send_message(MessageType.THINKING, payload)
         self._persist("thinking", payload)
@@ -557,8 +676,15 @@ class StreamingCallback:
         })
         # Don't persist chunks — they are partial data; the full thinking is persisted via on_thinking
 
-    async def on_tool_start(self, tool_name: str, tool_args: dict, wave_id: str = None, step_index: int = None):
-        """Called when tool execution starts"""
+    async def on_tool_start(self, tool_name: str, tool_args: dict, wave_id: str = None, step_index: int = None,
+                            step_id: Optional[str] = None):
+        """Called when tool execution starts.
+
+        `step_id` is the ExecutionStep's stable uuid4 (state.py). It is the SAME
+        value on this tool's later tool_complete, so the frontend restore layer
+        can pair start<->complete by identity instead of by content fingerprint
+        (tool_name+args), which used to drop legitimately-repeated tool calls.
+        """
         payload = {
             "tool_name": tool_name,
             "tool_args": tool_args
@@ -567,6 +693,8 @@ class StreamingCallback:
             payload["wave_id"] = wave_id
         if step_index is not None:
             payload["step_index"] = step_index
+        if step_id:
+            payload["step_id"] = step_id
         await self.connection.send_message(MessageType.TOOL_START, payload)
         self._persist("tool_start", payload)
         # Initialize accumulator for this tool's output chunks
@@ -601,8 +729,13 @@ class StreamingCallback:
         wave_id: str = None,
         step_index: int = None,
         duration_ms: Optional[int] = None,
+        step_id: Optional[str] = None,
     ):
-        """Called when tool execution completes"""
+        """Called when tool execution completes.
+
+        `step_id` matches the value emitted on this tool's tool_start, letting
+        session restore pair the two by identity (see on_tool_start).
+        """
         payload = {
             "tool_name": tool_name,
             "success": success,
@@ -616,6 +749,8 @@ class StreamingCallback:
             payload["step_index"] = step_index
         if duration_ms is not None:
             payload["duration_ms"] = duration_ms
+        if step_id:
+            payload["step_id"] = step_id
         await self.connection.send_message(MessageType.TOOL_COMPLETE, payload)
         # Include accumulated raw output and tool_args in persisted payload
         ctx_key = f"{wave_id}:{step_index}:{tool_name}" if wave_id and step_index is not None else (f"{wave_id}:{tool_name}" if wave_id else tool_name)
@@ -859,6 +994,41 @@ class StreamingCallback:
         self._persist("deep_think", payload)
         logger.info(f"Deep Think analysis sent to session {self.connection.session_id}")
 
+    async def on_lats_start(self, search_id: str, objective: str, phase: str,
+                            budget: dict, shadow_mode: bool):
+        """Called when a LATS exploit-path search activates (a new tree seeded)."""
+        payload = {
+            "search_id": search_id,
+            "objective": objective,
+            "phase": phase,
+            "budget": budget,
+            "shadow_mode": shadow_mode,
+        }
+        await self.connection.send_message(MessageType.LATS_START, payload)
+        self._persist("lats_start", payload)
+        logger.info(f"LATS search {search_id} started for session {self.connection.session_id}")
+
+    async def on_lats_tree_update(self, search_id: str, snapshot: dict):
+        """Called once per hook invocation (= once per wave) with the full tree
+        snapshot. The tree is <= LATS_MAX_TREE_NODES nodes, so no diffing."""
+        payload = {"search_id": search_id, "snapshot": snapshot}
+        await self.connection.send_message(MessageType.LATS_TREE_UPDATE, payload)
+        self._persist("lats_tree_update", payload)
+
+    async def on_lats_complete(self, search_id: str, best_trajectory: list,
+                               outcome: str, metrics: Optional[dict] = None):
+        """Called when a LATS search ends (terminal_success | budget_exhausted |
+        branch_collapsed). metrics carries the A/B telemetry (§20.13)."""
+        payload = {
+            "search_id": search_id,
+            "best_trajectory": best_trajectory,
+            "outcome": outcome,
+            "metrics": metrics or {},
+        }
+        await self.connection.send_message(MessageType.LATS_COMPLETE, payload)
+        self._persist("lats_complete", payload)
+        logger.info(f"LATS search {search_id} complete ({outcome}) for session {self.connection.session_id}")
+
     async def on_phase_update(self, current_phase: str, iteration_count: int, attack_path_type: str = ""):
         """Called when phase changes"""
         payload = {
@@ -987,22 +1157,79 @@ class WebSocketHandler:
         try:
             init_msg = InitMessage(**payload)
 
+            # STRIDE S6/S2: verify the webapp-minted ticket and bind the session
+            # to the cryptographically attested identity. A missing/invalid/
+            # expired ticket is rejected outright. When the ticket secret is UNSET
+            # we now FAIL CLOSED (STRIDE S2): reject the connection instead of
+            # trusting the self-asserted identity. redamon.sh ensure_auth_secrets
+            # always generates AGENT_WS_TICKET_SECRET, so real installs are
+            # unaffected; only a token-less dev stack is refused (by design).
+            from ws_ticket import ticket_secret, verify_ws_ticket
+
+            secret = ticket_secret()
+            user_id = init_msg.user_id
+            project_id = init_msg.project_id
+            session_id = init_msg.session_id
+            verified = False
+
+            async def _reject_ticket(reason: str):
+                logger.warning("Rejected /ws/agent init: %s", reason)
+                await connection.send_message(MessageType.ERROR, {
+                    "message": "WebSocket authentication failed",
+                    "recoverable": False,
+                })
+                try:
+                    await connection.websocket.close(code=1008, reason=reason)
+                except Exception:
+                    pass
+
+            if not secret:
+                # Fail closed: no secret configured means we cannot attest identity.
+                await _reject_ticket("ticket auth not configured")
+                return
+
+            claims = verify_ws_ticket(init_msg.ticket, secret)
+            if claims is None:
+                await _reject_ticket("Invalid or missing ticket")
+                return
+            # Identity comes from the verified ticket, not the client body.
+            user_id = str(claims["sub"])
+            project_id = str(claims["pid"])
+            session_id = str(claims["sid"])
+            verified = True
+
             # Authenticate connection
             await self.ws_manager.authenticate(
                 connection,
-                init_msg.user_id,
-                init_msg.project_id,
-                init_msg.session_id
+                user_id,
+                project_id,
+                session_id,
+                verified=verified,
             )
 
             # authenticate() rejects (and closes the socket) when the memory
-            # governor's session cap is hit, leaving authenticated False. Don't
-            # proceed to send CONNECTED on a closed/unauthenticated socket.
+            # governor's session cap is hit, or when an unverified peer tries to
+            # take over an active session (S6), leaving authenticated False.
+            # Don't proceed to send CONNECTED on a closed/unauthenticated socket.
             if not connection.authenticated:
                 return
 
             # Store graph view scope (if provided)
             connection.graph_view_cypher = init_msg.graph_view_cypher
+
+            # Flush-on-connect: if this session has a live run, force its persist
+            # queue to the DB before we confirm the connection. The client's
+            # restore reads the conversation over HTTP right around now; without
+            # this the read races ahead of the async persist queue and returns a
+            # stale/empty timeline (the "empty chat that fills in over seconds"
+            # bug when reopening a running session from history). Bounded so a
+            # busy agent can't stall the handshake.
+            try:
+                live_cb = self.ws_manager.get_callback(connection.get_key())
+                if live_cb is not None:
+                    await live_cb.flush_persist_queue()
+            except Exception as e:
+                logger.warning(f"flush-on-connect failed for {session_id}: {e}")
 
             # Send connected confirmation with protocol version + feature
             # advertising. Protocol v2 adds the FIRETEAM_* event family;
@@ -1015,14 +1242,14 @@ class WebSocketHandler:
             except Exception:
                 pass
             await connection.send_message(MessageType.CONNECTED, {
-                "session_id": init_msg.session_id,
+                "session_id": session_id,
                 "message": "WebSocket connection established",
                 "timestamp": datetime.utcnow().isoformat(),
                 "protocol_version": 2,
                 "features": _features,
             })
 
-            logger.info(f"Session initialized: {init_msg.session_id}")
+            logger.info(f"Session initialized: {session_id}")
 
         except ValidationError as e:
             logger.error(f"Invalid init message: {e}")
@@ -1064,6 +1291,7 @@ class WebSocketHandler:
             )
             connection._active_task = task
             self.ws_manager.register_task(connection.get_key(), task)
+            self.ws_manager.register_callback(connection.get_key(), callback)
 
         except ValidationError as e:
             logger.error(f"Invalid query message: {e}")
@@ -1101,6 +1329,7 @@ class WebSocketHandler:
             await callback.drain_persist_queue()
             connection._active_task = None
             self.ws_manager.clear_task(connection.get_key())
+            self.ws_manager.clear_callback(connection.get_key())
             asyncio.create_task(update_conversation(connection.session_id, {"agentRunning": False}))
 
     async def handle_approval(self, connection: WebSocketConnection, payload: dict):
@@ -1133,6 +1362,7 @@ class WebSocketHandler:
             )
             connection._active_task = task
             self.ws_manager.register_task(connection.get_key(), task)
+            self.ws_manager.register_callback(connection.get_key(), callback)
 
         except ValidationError as e:
             logger.error(f"Invalid approval message: {e}")
@@ -1169,6 +1399,7 @@ class WebSocketHandler:
             await callback.drain_persist_queue()
             connection._active_task = None
             self.ws_manager.clear_task(connection.get_key())
+            self.ws_manager.clear_callback(connection.get_key())
             asyncio.create_task(update_conversation(connection.session_id, {"agentRunning": False}))
 
     async def handle_answer(self, connection: WebSocketConnection, payload: dict):
@@ -1200,6 +1431,7 @@ class WebSocketHandler:
             )
             connection._active_task = task
             self.ws_manager.register_task(connection.get_key(), task)
+            self.ws_manager.register_callback(connection.get_key(), callback)
 
         except ValidationError as e:
             logger.error(f"Invalid answer message: {e}")
@@ -1235,6 +1467,7 @@ class WebSocketHandler:
             await callback.drain_persist_queue()
             connection._active_task = None
             self.ws_manager.clear_task(connection.get_key())
+            self.ws_manager.clear_callback(connection.get_key())
             asyncio.create_task(update_conversation(connection.session_id, {"agentRunning": False}))
 
     async def handle_fireteam_member_confirmation(self, connection: WebSocketConnection, payload: dict):
@@ -1319,6 +1552,7 @@ class WebSocketHandler:
             )
             connection._active_task = task
             self.ws_manager.register_task(connection.get_key(), task)
+            self.ws_manager.register_callback(connection.get_key(), callback)
 
         except ValidationError as e:
             logger.error(f"Invalid tool confirmation message: {e}")
@@ -1355,6 +1589,7 @@ class WebSocketHandler:
             await callback.drain_persist_queue()
             connection._active_task = None
             self.ws_manager.clear_task(connection.get_key())
+            self.ws_manager.clear_callback(connection.get_key())
             asyncio.create_task(update_conversation(connection.session_id, {"agentRunning": False}))
 
     async def handle_guidance(self, connection: WebSocketConnection, payload: dict):
@@ -1547,6 +1782,7 @@ class WebSocketHandler:
         )
         connection._active_task = task
         self.ws_manager.register_task(connection.get_key(), task)
+        self.ws_manager.register_callback(connection.get_key(), callback)
         logger.info(f"Resuming execution for session {connection.session_id}")
 
     async def _run_orchestrator_resume(self, connection: WebSocketConnection, callback):
@@ -1575,6 +1811,7 @@ class WebSocketHandler:
             await callback.drain_persist_queue()
             connection._active_task = None
             self.ws_manager.clear_task(connection.get_key())
+            self.ws_manager.clear_callback(connection.get_key())
             asyncio.create_task(update_conversation(connection.session_id, {"agentRunning": False}))
 
     async def handle_ping(self, connection: WebSocketConnection, payload: dict):

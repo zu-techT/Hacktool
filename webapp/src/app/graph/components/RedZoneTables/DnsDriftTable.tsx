@@ -4,6 +4,13 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import {
   Truncated,
   ListCell,
@@ -45,9 +52,32 @@ interface DnsDriftRow {
   danglingSubs: string[]
   danglingSubCount: number
   lastResolutionDate: string | null
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 50
+
+/** Module-level: the filter profiles are keyed off these, and a fresh array
+ *  literal per render would re-profile every row. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'domain', header: 'Domain' },
+  { key: 'historicIpCount', header: 'Historic IP Count' },
+  { key: 'historicIps', header: 'Historic IPs' },
+  { key: 'historicAsns', header: 'Historic ASNs' },
+  { key: 'historicCountries', header: 'Historic Countries' },
+  { key: 'lastResolutionDate', header: 'Last Resolution' },
+  { key: 'currentIps', header: 'Current IPs' },
+  { key: 'currentAsns', header: 'Current ASNs' },
+  { key: 'currentCountries', header: 'Current Countries' },
+  { key: 'asnDrift', header: 'ASN Drift' },
+  { key: 'countryDrift', header: 'Country Drift' },
+  { key: 'externalDomainCount', header: 'External Domain Count' },
+  { key: 'externalDomains', header: 'External Domains' },
+  { key: 'danglingSubCount', header: 'Dangling Subdomain Count' },
+  { key: 'danglingSubs', header: 'Dangling Subdomains' },
+  UPDATED_AT_COLUMN,
+]
 
 interface Props { projectId: string | null }
 
@@ -57,12 +87,16 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'dnsDrift',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() => {
     if (rows.length === 0) return undefined
-    const flat = filtered.map(r => ({
+    const flat = sortedRows.map(r => ({
       domain: r.domain,
       historicIpCount: r.historicIpCount,
       historicIps: r.historicResolutions.map(h => h.address).filter(Boolean).join(', '),
@@ -78,30 +112,15 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
       externalDomains: r.externalDomains.map(e => e.domain).join(', '),
       danglingSubCount: r.danglingSubCount,
       danglingSubs: r.danglingSubs.join(', '),
+      updatedAt: r.updatedAt,
     }))
     return {
       rows: flat,
       sheetName: 'DNS-Drift',
       fileSlug: 'redzone-dns-drift',
-      columns: [
-        { key: 'domain', header: 'Domain' },
-        { key: 'historicIpCount', header: 'Historic IP Count' },
-        { key: 'historicIps', header: 'Historic IPs' },
-        { key: 'historicAsns', header: 'Historic ASNs' },
-        { key: 'historicCountries', header: 'Historic Countries' },
-        { key: 'lastResolutionDate', header: 'Last Resolution' },
-        { key: 'currentIps', header: 'Current IPs' },
-        { key: 'currentAsns', header: 'Current ASNs' },
-        { key: 'currentCountries', header: 'Current Countries' },
-        { key: 'asnDrift', header: 'ASN Drift' },
-        { key: 'countryDrift', header: 'Country Drift' },
-        { key: 'externalDomainCount', header: 'External Domain Count' },
-        { key: 'externalDomains', header: 'External Domains' },
-        { key: 'danglingSubCount', header: 'Dangling Subdomain Count' },
-        { key: 'danglingSubs', header: 'Dangling Subdomains' },
-      ],
+      columns: COLUMNS,
     }
-  }, [filtered, rows.length])
+  }, [sortedRows, rows.length])
 
   return (
     <RedZoneTableShell
@@ -111,6 +130,7 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
       onSearchChange={setSearch}
       searchPlaceholder="Search domain, ASN, country, external, dangling sub..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
@@ -129,6 +149,7 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
             <th>Last hist. seen</th>
             <th>External sightings</th>
             <th>Dangling subs</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -163,6 +184,7 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
                 ) : <span className={rowStyles.nullCell}>0</span>}
               </td>
               <td><NumCell value={r.danglingSubCount} /></td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -170,7 +192,7 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

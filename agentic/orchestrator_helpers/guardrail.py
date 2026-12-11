@@ -16,7 +16,10 @@ from typing import Any
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from orchestrator_helpers.json_utils import normalize_content, extract_json
-from orchestrator_helpers.llm_retry import is_transient_llm_error
+from orchestrator_helpers.llm_retry import (
+    heal_llm_param_error,
+    is_transient_llm_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,14 @@ GUARDRAIL_DOMAIN_PROMPT = """Evaluate this target domain for a penetration testi
 Target domain: {target}
 
 Should this target be allowed or blocked? Remember: block well-known/public/government/major-company domains. Allow obscure/custom/small-org domains."""
+
+GUARDRAIL_DOMAINS_PROMPT = """Evaluate these target domains for a penetration testing scan:
+
+Target domains: {targets}
+
+These are ALL in scope for the same engagement. Block the WHOLE set if ANY ONE of
+them is a well-known/public/government/major-company domain, and say which one.
+Allow only if every domain is obscure/custom/small-org."""
 
 GUARDRAIL_IP_RESOLVED_PROMPT = """Evaluate these target IPs and their resolved hostnames for a penetration testing scan:
 
@@ -98,19 +109,33 @@ async def check_target_allowed(
     llm: Any,
     target_domain: str = "",
     target_ips: list[str] | None = None,
+    target_domains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Check if a target domain or IP list is allowed for scanning.
 
     Args:
         llm: LangChain LLM instance.
-        target_domain: Domain string (for domain mode).
+        target_domain: Domain string (for single-domain mode).
         target_ips: List of IPs/CIDRs (for IP mode).
+        target_domains: Several domains in scope at once (Domain batch). Takes
+            precedence over target_domain. Passing a joined string as
+            `target_domain` instead would put a comma-separated list into a
+            SINGULAR prompt ("Target domain: {target}", "Should this target be
+            allowed") and invite one aggregate verdict, so one blocked domain
+            among twenty could be waved through.
 
     Returns:
         {"allowed": bool, "reason": str}
     """
     if target_ips is None:
         target_ips = []
+
+    # --- Multi-domain mode (Domain batch) ---
+    domains = [d.strip() for d in (target_domains or []) if isinstance(d, str) and d.strip()]
+    if domains:
+        if len(domains) == 1:
+            return await _check_domain(llm, domains[0])
+        return await _check_domains(llm, domains)
 
     # --- Domain mode ---
     if target_domain:
@@ -144,6 +169,13 @@ async def _check_domain(llm: Any, domain: str) -> dict[str, Any]:
     return await _invoke_guardrail(llm, prompt)
 
 
+async def _check_domains(llm: Any, domains: list[str]) -> dict[str, Any]:
+    """Ask the LLM about several in-scope domains in one call, with an explicit
+    block-if-any instruction (mirrors the IP prompt's semantics)."""
+    prompt = GUARDRAIL_DOMAINS_PROMPT.format(targets=", ".join(domains))
+    return await _invoke_guardrail(llm, prompt)
+
+
 async def _check_ips_with_hostnames(
     llm: Any, ips: list[str], hostnames: list[str]
 ) -> dict[str, Any]:
@@ -168,10 +200,26 @@ async def _invoke_guardrail(llm: Any, user_prompt: str) -> dict[str, Any]:
     # both burns budget and produces a misleading "Guardrail LLM check
     # failed after 3 attempts" error message in place of the real cause.
     last_transient: BaseException | None = None
+    healed: set[str] = set()
     for attempt in range(3):
         try:
             response = await llm.ainvoke(messages)
         except Exception as e:
+            # Self-heal (once per param): the model may reject our default
+            # `temperature`/`reasoning_effort` with a permanent 400 (OpenAI
+            # o-series, Bedrock Claude 4.x, Moonshot k3, GLM/Qwen thinking,
+            # ...). This call site runs its own loop instead of retry_llm_call,
+            # so heal here too — otherwise the fail-closed policy turns a fixable
+            # param error into a bogus "Scope Guardrail: Check Failed".
+            heal = heal_llm_param_error(llm, e, already_healed=frozenset(healed))
+            if heal is not None:
+                llm, heal_key = heal
+                healed.add(heal_key)
+                logger.warning(
+                    f"Guardrail attempt {attempt + 1}: model rejected "
+                    f"`{heal_key}`; retrying without it."
+                )
+                continue
             if not is_transient_llm_error(e):
                 logger.warning(
                     f"Guardrail attempt {attempt + 1} non-transient error "

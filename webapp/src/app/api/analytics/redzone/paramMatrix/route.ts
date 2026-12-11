@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -8,11 +11,13 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // Row = one (Parameter) that is either flagged injectable, OR reached by a DAST Vulnerability
     // via AFFECTS_PARAMETER. Join back to Endpoint + BaseURL + Subdomain for context.
@@ -22,6 +27,7 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (bu:BaseURL)-[:HAS_ENDPOINT]->(ep)
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
        OPTIONAL MATCH (v:Vulnerability)-[:AFFECTS_PARAMETER]->(p)
+         WHERE ${notMuted('v')}
        WITH p, ep, bu, sd, collect(DISTINCT v) AS vulns
        WHERE p.is_injectable = true OR size(vulns) > 0
        UNWIND (CASE WHEN size(vulns) = 0 THEN [null] ELSE vulns END) AS v
@@ -48,12 +54,13 @@ export async function GET(request: NextRequest) {
               v.fuzzing_method                        AS fuzzingMethod,
               v.fuzzing_position                      AS fuzzingPosition,
               coalesce(v.matched_at, v.url)           AS matchedAt,
-              v.cvss_score                            AS cvssScore
+              v.cvss_score                            AS cvssScore,
+              coalesce(v.updated_at, p.updated_at)    AS updatedAt
        ORDER BY
          CASE v.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1
            WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
          p.is_injectable DESC
-       LIMIT 1000`,
+       LIMIT ${rowCap()}`,
       { pid: projectId }
     )
 
@@ -82,6 +89,7 @@ export async function GET(request: NextRequest) {
       fuzzingPosition: r.get('fuzzingPosition') as string | null,
       matchedAt: r.get('matchedAt') as string | null,
       cvssScore: r.get('cvssScore') as number | null,
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     const injectableCount = rows.filter(r => r.isInjectable).length

@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
-import { getSession } from '@/app/api/graph/neo4j'
-import { existsSync, createReadStream } from 'fs'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { existsSync, createReadStream, readdirSync } from 'fs'
 import path from 'path'
 import archiver from 'archiver'
 import { Readable } from 'stream'
 import { randomUUID } from 'crypto'
+import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
+import { serializeGraphProperties } from '@/lib/graphSerialize'
 
 const RECON_OUTPUT_PATH = process.env.RECON_OUTPUT_PATH || '/data/recon-output'
 const GVM_OUTPUT_PATH = process.env.GVM_OUTPUT_PATH || '/data/gvm-output'
@@ -15,50 +17,21 @@ interface RouteParams {
   params: Promise<{ id: string }>
 }
 
-function serializeValue(value: unknown): unknown {
-  if (value === null || value === undefined) return value
-
-  // Neo4j DateTime: has year/month/day fields (check before integer check)
-  if (typeof value === 'object' && 'year' in value && 'month' in value && 'day' in value) {
-    const v = value as Record<string, unknown>
-    const get = (k: string): number => {
-      const f = v[k]
-      if (f && typeof f === 'object' && 'low' in f) return (f as { low: number }).low
-      return typeof f === 'number' ? f : 0
-    }
-    const year = get('year')
-    const month = String(get('month')).padStart(2, '0')
-    const day = String(get('day')).padStart(2, '0')
-    const hour = String(get('hour')).padStart(2, '0')
-    const minute = String(get('minute')).padStart(2, '0')
-    const second = String(get('second')).padStart(2, '0')
-    return `${year}-${month}-${day}T${hour}:${minute}:${second}Z`
-  }
-
-  // Neo4j Integer: has low/high fields (driver Integer objects)
-  if (typeof value === 'object' && 'low' in value && 'high' in value) {
-    return (value as { low: number }).low
-  }
-
-  // Arrays: recurse into elements
-  if (Array.isArray(value)) {
-    return value.map(v => serializeValue(v))
-  }
-
-  return value
-}
-
-function serializeProperties(props: Record<string, unknown>): Record<string, unknown> {
-  const serialized: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(props)) {
-    serialized[key] = serializeValue(value)
-  }
-  return serialized
-}
+// Shared with lib/scanSnapshot.ts so exports and Scan Timeline snapshots are the
+// same restore-fidelity format (a snapshot must be re-importable into Neo4j).
+const serializeProperties = serializeGraphProperties
 
 export async function GET(_request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
+
+    // Ownership: export bundles the ENTIRE project (row + RoE binary, all
+    // conversations/messages, reports, the Neo4j subgraph, presets), so it is the
+    // most sensitive project route. Only the effective owner may export it.
+    const eff = await requireEffectiveUser()
+    if (eff instanceof NextResponse) return eff
+    const access = await requireProjectAccess(eff, id)
+    if (access instanceof NextResponse) return access
 
     // 1. Fetch project from PostgreSQL
     const project = await prisma.project.findUnique({ where: { id } })
@@ -90,6 +63,22 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       orderBy: { createdAt: 'asc' },
     })
 
+    // 2c-bis. Scan Timeline (plan Section 9): versions + run history + schedules
+    // travel with the project so its history survives a round-trip. Snapshot
+    // bytes are base64'd because Bytes cannot survive JSON.stringify.
+    const scanVersions = await prisma.scanVersion.findMany({
+      where: { projectId: id },
+      orderBy: { seq: 'asc' },
+    })
+    const scanJobs = await prisma.scanJob.findMany({
+      where: { projectId: id },
+      orderBy: { createdAt: 'asc' },
+    })
+    const scanSchedules = await prisma.scanSchedule.findMany({
+      where: { projectId: id },
+      orderBy: { createdAt: 'asc' },
+    })
+
     // 2d. Fetch user project presets
     const userPresets = await prisma.userProjectPreset.findMany({
       where: { userId: project.userId },
@@ -100,7 +89,7 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     let neo4jNodes: Array<{ labels: string[]; properties: Record<string, unknown>; _exportId: string }> = []
     let neo4jRelationships: Array<{ startExportId: string; endExportId: string; type: string; properties: Record<string, unknown> }> = []
 
-    const session = getSession()
+    const session = getGraphSession()
     try {
       // Export all nodes for this project
       const nodesResult = await session.run(
@@ -161,14 +150,30 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
         neo4jNodes: neo4jNodes.length,
         neo4jRelationships: neo4jRelationships.length,
         userPresets: userPresets.length,
+        scanVersions: scanVersions.length,
+        scanJobs: scanJobs.length,
+        scanSchedules: scanSchedules.length,
         artifacts: 0,
       },
     }
 
     // 5. Check for artifact files
     const artifacts: Array<{ type: string; filePath: string; archiveName: string }> = []
+    // Domain batch writes one file per group beside the canonical one; without
+    // them an export silently loses the per-group raw output.
+    const batchArtifacts = (() => {
+      try {
+        return readdirSync(RECON_OUTPUT_PATH)
+          .filter(n => n.startsWith(`recon_${id}__`) && n.endsWith('.json'))
+          .map(n => ({ type: 'recon', filePath: path.join(RECON_OUTPUT_PATH, n), archiveName: `artifacts/${n}` }))
+      } catch {
+        return []
+      }
+    })()
+
     const artifactFiles = [
       { type: 'recon', filePath: path.join(RECON_OUTPUT_PATH, `recon_${id}.json`), archiveName: `artifacts/recon_${id}.json` },
+      ...batchArtifacts,
       { type: 'gvm', filePath: path.join(GVM_OUTPUT_PATH, `gvm_${id}.json`), archiveName: `artifacts/gvm_${id}.json` },
       { type: 'github_hunt', filePath: path.join(GITHUB_HUNT_OUTPUT_PATH, `github_hunt_${id}.json`), archiveName: `artifacts/github_hunt_${id}.json` },
     ]
@@ -182,7 +187,7 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     // 6. Create ZIP archive
     const archive = archiver('zip', { zlib: { level: 6 } })
 
-    // Separate binary RoE document from project JSON — Bytes can't survive JSON.stringify
+    // Separate binary RoE document from project JSON - Bytes can't survive JSON.stringify
     let roeDocumentBase64: string | null = null
     if (project.roeDocumentData) {
       roeDocumentBase64 = Buffer.from(project.roeDocumentData).toString('base64')
@@ -218,6 +223,33 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
         archive.append(createReadStream(r.filePath), { name: `reports/${r.filename}` })
       }
     }
+
+    // Scan Timeline history (Section 9).
+    archive.append(
+      Buffer.from(JSON.stringify(
+        scanVersions.map(v => {
+          const { snapshot, ...rest } = v
+          return {
+            ...rest,
+            snapshotBase64: snapshot ? Buffer.from(snapshot).toString('base64') : null,
+          }
+        }),
+        null, 2
+      )),
+      { name: 'timeline/versions.json' }
+    )
+    archive.append(Buffer.from(JSON.stringify(scanJobs, null, 2)), { name: 'timeline/jobs.json' })
+    archive.append(
+      Buffer.from(JSON.stringify(
+        scanSchedules.map(s => ({
+          ...s,
+          // BigInt is not JSON-serializable.
+          estimatedEnvelopeBytes: s.estimatedEnvelopeBytes === null ? null : String(s.estimatedEnvelopeBytes),
+        })),
+        null, 2
+      )),
+      { name: 'timeline/schedules.json' }
+    )
 
     archive.append(Buffer.from(JSON.stringify(neo4jNodes, null, 2)), { name: 'neo4j/nodes.json' })
     archive.append(Buffer.from(JSON.stringify(neo4jRelationships, null, 2)), { name: 'neo4j/relationships.json' })

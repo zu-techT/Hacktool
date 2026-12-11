@@ -36,9 +36,9 @@ export interface FormattedGraphData {
  * Format raw Neo4j records into nodes + links for GraphCanvas.
  *
  * Supports two result shapes:
- *   1. Graph patterns — records contain Neo4j Node / Relationship objects
+ *   1. Graph patterns - records contain Neo4j Node / Relationship objects
  *      (e.g. MATCH (n)-[r]->(m) RETURN n, r, m)
- *   2. Tabular / aggregation — records contain scalar values
+ *   2. Tabular / aggregation - records contain scalar values
  *      (e.g. RETURN s.name, count(i) AS ip_count)
  *
  * For shape 1 we extract nodes and links from every Node and Relationship
@@ -71,7 +71,7 @@ export function formatGraphRecords(records: any[]): FormattedGraphData {
     }
 
     if (hasGraphObjects) {
-      // Shape 1: graph pattern — register all nodes and relationships
+      // Shape 1: graph pattern - register all nodes and relationships
       for (const node of nodes) {
         const id = `${node.identity.low}`
         if (!nodesMap.has(id)) {
@@ -92,7 +92,7 @@ export function formatGraphRecords(records: any[]): FormattedGraphData {
         })
       }
     } else {
-      // Shape 2: tabular / aggregation — build a virtual node from the row
+      // Shape 2: tabular / aggregation - build a virtual node from the row
       const props: Record<string, unknown> = {}
       const nameParts: string[] = []
       for (const key of keys) {
@@ -351,7 +351,7 @@ export function getNodeName(node: Neo4jNode): string {
     }
   }
 
-  return (
+  const resolved = (
     (props.name as string) ||
     (props.address as string) ||
     (props.domain as string) ||
@@ -364,6 +364,22 @@ export function getNodeName(node: Neo4jNode): string {
     label ||
     'Unknown'
   )
+
+  // A node NAME is a label, never a payload. Some writers put free text in
+  // `title` (a GuardDog metadata_mismatch finding carries a multi-line manifest
+  // diff over a thousand characters long), and without this guard the whole
+  // dump became the node's displayed name and its graph label. The full text is
+  // still available in the node's properties.
+  return truncateNodeName(resolved)
+}
+
+const MAX_NODE_NAME = 80
+
+export function truncateNodeName(value: string): string {
+  if (typeof value !== 'string') return value
+  const firstLine = value.split('\n')[0].trim()
+  if (firstLine.length <= MAX_NODE_NAME) return firstLine || value.trim().slice(0, MAX_NODE_NAME)
+  return firstLine.slice(0, MAX_NODE_NAME - 1) + '…'
 }
 
 export function serializeProperties(props: Record<string, unknown>): Record<string, unknown> {

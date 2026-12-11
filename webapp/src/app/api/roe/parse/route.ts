@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { internalKeyHeaders } from '@/lib/agentAuth'
 
 const AGENT_API_URL = process.env.AGENT_API_URL || process.env.NEXT_PUBLIC_AGENT_API_URL || 'http://localhost:8080'
 const MAX_FILE_SIZE = 20 * 1024 * 1024 // 20 MB
@@ -31,7 +32,7 @@ export async function POST(request: NextRequest) {
     if (mimeType === 'text/plain' || fileName.endsWith('.txt') || fileName.endsWith('.md')) {
       text = await file.text()
     } else if (mimeType === 'application/pdf' || fileName.endsWith('.pdf')) {
-      // Use pdfjs-dist directly — pdf-parse v2 triggers DOMMatrix errors in Node.js
+      // Use pdfjs-dist directly - pdf-parse v2 triggers DOMMatrix errors in Node.js
       // pdfjs-dist is in serverExternalPackages so it's loaded from node_modules at runtime
       const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
       const path = await import('path')
@@ -87,7 +88,7 @@ export async function POST(request: NextRequest) {
     try {
       agentResponse = await fetch(`${AGENT_API_URL}/roe/parse`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: internalKeyHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ text, ...(model && { model }) }),
         signal: controller.signal,
       })

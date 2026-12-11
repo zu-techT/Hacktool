@@ -7,22 +7,61 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
 
 from project_settings import load_project_settings
+from agent_context import set_llm_context
 from orchestrator_helpers.llm_url_guard import validate_llm_base_url
 
 logger = logging.getLogger(__name__)
 
+OLLAMA_REASONING_EFFORTS = frozenset({"low", "medium", "high", "max"})
+
 # Anthropic models that reject the `temperature` parameter (HTTP 400
-# "temperature is deprecated for this model"). Add new model IDs here as
-# Anthropic deprecates the param on subsequent generations.
+# "temperature is deprecated for this model"). Anthropic deprecated the param
+# from the 4.7 / 4.6 generation onward and rejects it on every newer model.
 ANTHROPIC_NO_TEMPERATURE_MODELS = {
     "claude-opus-4-7",
     "claude-sonnet-4-7",
     "claude-haiku-4-6",
+    "claude-opus-4-8",
 }
+
+# Prefix families that reject `temperature` regardless of any date- or
+# context-window suffix (e.g. "claude-opus-4-8-20260115", "claude-opus-4-8[1m]",
+# "claude-sonnet-5-...")). Anthropic's deprecation is one-directional — newer
+# generations keep dropping the param — so match whole families by prefix. This
+# is the fast path; retry_llm_call self-heals anything not covered here.
+ANTHROPIC_NO_TEMPERATURE_PREFIXES = (
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+    "claude-fable-5",
+)
 
 
 def _anthropic_supports_temperature(model_id: str) -> bool:
-    return model_id not in ANTHROPIC_NO_TEMPERATURE_MODELS
+    if model_id in ANTHROPIC_NO_TEMPERATURE_MODELS:
+        return False
+    return not any(model_id.startswith(p) for p in ANTHROPIC_NO_TEMPERATURE_PREFIXES)
+
+
+def _resolve_reasoning_effort(custom_llm_config: dict) -> str | None:
+    """Return the OpenAI-compatible ``reasoning_effort`` value to send, if any.
+
+    Enabling the control is an explicit opt-in and works through reverse
+    proxies. When disabled we send nothing at all, so the model's own default
+    thinking behavior is preserved and unrelated OpenAI-compatible providers
+    are untouched. Enabling reasoning on a model that lacks the thinking
+    capability makes the endpoint reject the request; ``retry_llm_call``
+    self-heals that by dropping ``reasoning_effort`` and retrying once.
+    """
+    if custom_llm_config.get("reasoningEnabled") is not True:
+        return None
+
+    effort = str(custom_llm_config.get("reasoningEffort", "high")).lower()
+    if effort not in OLLAMA_REASONING_EFFORTS:
+        allowed = ", ".join(sorted(OLLAMA_REASONING_EFFORTS))
+        raise ValueError(f"Invalid reasoning effort '{effort}'. Expected one of: {allowed}")
+    return effort
 
 
 def parse_model_provider(model_name: str) -> tuple[str, str]:
@@ -160,6 +199,19 @@ def setup_llm(
                 temperature=custom_llm_config.get("temperature", 0),
                 max_tokens=custom_llm_config.get("maxTokens", 16384),
             )
+            if ptype == "openai_compatible":
+                # Consume OpenAI-compatible responses as SSE while preserving
+                # the existing ainvoke() contract. Long-running cloud-backed
+                # runtimes such as Ollama can otherwise leave a non-streaming
+                # request silent until the full completion is ready, causing
+                # an intermediary/read timeout even though generation is
+                # healthy. stream_usage keeps token accounting intact when
+                # ChatOpenAI aggregates the chunks into one AIMessage.
+                kwargs["streaming"] = True
+                kwargs["stream_usage"] = True
+                reasoning_effort = _resolve_reasoning_effort(custom_llm_config)
+                if reasoning_effort is not None:
+                    kwargs["reasoning_effort"] = reasoning_effort
             base_url = custom_llm_config.get("baseUrl")
             ssl_verify = custom_llm_config.get("sslVerify", True)
             # SSRF guard (I15) + TLS-off-on-public guard (I16). Localhost/LAN
@@ -193,6 +245,8 @@ def setup_llm(
             api_key=openai_compat_api_key or "ollama",
             base_url=openai_compat_base_url,
             temperature=0,
+            streaming=True,
+            stream_usage=True,
         )
 
     elif provider == "openrouter":
@@ -252,11 +306,17 @@ def setup_llm(
             raise ValueError(
                 f"Kimi (Moonshot) API key is required for model '{model_name}'"
             )
+        # Moonshot's reasoning models (kimi-k3, kimi-k2.6, ...) reject any
+        # temperature except 1 with a permanent HTTP 400 ("invalid temperature:
+        # only 1 is allowed for this model"). Classic moonshot-v1 models accept
+        # 0, but there is no reliable per-model signal, so we omit temperature
+        # entirely and let each model use its own default rather than crash the
+        # newer ones. The llm_retry self-heal is the backstop if a future model
+        # ever forces a different fixed value.
         llm = ChatOpenAI(
             model=api_model,
             api_key=kimi_api_key,
             base_url="https://api.moonshot.ai/v1",
-            temperature=0,
         )
 
     elif provider == "qwen":
@@ -368,6 +428,12 @@ def _resolve_provider_key(
 def apply_project_settings(orchestrator, project_id: str) -> None:
     """Load project settings from webapp API and reconfigure LLM if model changed."""
     settings = load_project_settings(project_id)
+
+    # HTTP traffic capture (Phase 1): the per-project routing gate is now read
+    # from the (task-isolated) CAPTURE_PROXY_ENABLED setting at tool-execution
+    # time (tools.py), so concurrent sessions can't clobber a shared flag. No
+    # per-turn mutation of the shared tool_executor is needed here anymore.
+
     new_model = settings.get('OPENAI_MODEL', 'claude-opus-4-6')
 
     # Re-run LLM setup if model changed OR if LLM is None (previous setup failed)
@@ -419,6 +485,7 @@ def apply_project_settings(orchestrator, project_id: str) -> None:
         except (ValueError, Exception) as e:
             logger.error(f"LLM setup failed for {new_model}: {type(e).__name__}: {e}")
             orchestrator.llm = None
+            set_llm_context(None)
             return
 
         # Update Neo4j tool's LLM for text-to-Cypher queries
@@ -430,3 +497,9 @@ def apply_project_settings(orchestrator, project_id: str) -> None:
     user_settings = settings.get('USER_SETTINGS', {})
     if user_settings:
         orchestrator._user_settings = user_settings
+
+    # Bind THIS session's resolved LLM to the current asyncio task so concurrent
+    # sessions for different projects each read their own model at run time
+    # instead of a shared, race-prone orchestrator.llm. apply_project_settings is
+    # fully synchronous, so this capture is atomic for this task.
+    set_llm_context(orchestrator.llm)

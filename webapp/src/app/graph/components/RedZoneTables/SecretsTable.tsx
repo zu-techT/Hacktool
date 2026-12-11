@@ -4,6 +4,13 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import {
   SeverityBadge,
   Mono,
@@ -17,7 +24,8 @@ import { redactSecret } from './redact'
 import rowStyles from './RedZoneTableRow.module.css'
 
 interface SecretRow {
-  origin: 'Secret' | 'JsReconFinding' | string
+  origin: 'Secret' | 'JsReconFinding' | 'MultiscannerFinding'
+    | 'GithubSecret' | 'GithubSensitiveFile' | 'ChainFinding' | string
   id: string
   secretType: string
   valueSample: string | null
@@ -34,6 +42,12 @@ interface SecretRow {
   baseUrl: string | null
   subdomain: string | null
   jsFileUrl: string | null
+  /** TruffleHog rows only: which of the 14 sources found it, and where. */
+  trufflehogSource: string | null
+  asset: string | null
+  location: string | null
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 100
@@ -41,17 +55,56 @@ const PAGE_SIZE = 100
 const VALIDATION_CLASS: Record<string, string> = {
   validated:        rowStyles.sevCritical,
   format_validated: rowStyles.sevMedium,
+  // The verify call itself failed. NOT proof the credential is dead, so it must
+  // not share the muted styling of a checked-and-dead one.
+  verify_error:     rowStyles.sevMedium,
   unvalidated:      rowStyles.sevInfo,
+  // Verification was switched off: nobody looked. Kept distinct from
+  // `unvalidated` because collapsing them would overstate the assurance.
+  unverified:       rowStyles.sevInfo,
   skipped:          rowStyles.sevInfo,
   invalid:          rowStyles.sevLow,
+}
+
+const VALIDATION_LABEL: Record<string, string> = {
+  validated: 'LIVE',
+  unvalidated: 'not live',
+  verify_error: 'verify error',
+  unverified: 'not checked',
 }
 
 function ValidationChip({ status }: { status: string | null }) {
   if (!status) return <span className={rowStyles.nullCell}>-</span>
   const cls = VALIDATION_CLASS[status] || rowStyles.sevInfo
-  const label = status === 'validated' ? 'LIVE' : status.replace('_', ' ')
+  const label = VALIDATION_LABEL[status] ?? status.replace('_', ' ')
   return <span className={`${rowStyles.sevBadge} ${cls}`}>{label}</span>
 }
+
+/** Module-level: the filter profiles are keyed off these, and a fresh array
+ *  literal per render would re-profile every row. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'origin', header: 'Origin' },
+  // TruffleHog scans 14 sources in parallel; without a per-source filter the
+  // rows from a namespace-wide Docker scan bury everything else.
+  { key: 'trufflehogSource', header: 'Source' },
+  { key: 'asset', header: 'Asset' },
+  { key: 'location', header: 'Location' },
+  { key: 'secretType', header: 'Type' },
+  { key: 'keyType', header: 'Category' },
+  { key: 'valueSample', header: 'Redacted Sample' },
+  { key: 'matchedText', header: 'Redacted Match' },
+  { key: 'entropy', header: 'Entropy' },
+  { key: 'confidence', header: 'Confidence' },
+  { key: 'severity', header: 'Severity' },
+  { key: 'validationStatus', header: 'Validation' },
+  { key: 'detectionMethod', header: 'Detection' },
+  { key: 'sourceModule', header: 'Source Module' },
+  { key: 'sourceUrl', header: 'Source URL' },
+  { key: 'jsFileUrl', header: 'Parent JS File' },
+  { key: 'baseUrl', header: 'BaseURL' },
+  { key: 'subdomain', header: 'Subdomain' },
+  UPDATED_AT_COLUMN,
+]
 
 interface Props { projectId: string | null }
 
@@ -61,35 +114,23 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'secrets',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: filtered.map(r => ({ ...r, valueSample: redactSecret(r.valueSample), matchedText: redactSecret(r.matchedText) })),
+          rows: sortedRows.map(r => ({ ...r, valueSample: redactSecret(r.valueSample), matchedText: redactSecret(r.matchedText) })),
           sheetName: 'Secrets',
           fileSlug: 'redzone-secrets',
-          columns: [
-            { key: 'origin', header: 'Origin' },
-            { key: 'secretType', header: 'Type' },
-            { key: 'keyType', header: 'Category' },
-            { key: 'valueSample', header: 'Redacted Sample' },
-            { key: 'matchedText', header: 'Redacted Match' },
-            { key: 'entropy', header: 'Entropy' },
-            { key: 'confidence', header: 'Confidence' },
-            { key: 'severity', header: 'Severity' },
-            { key: 'validationStatus', header: 'Validation' },
-            { key: 'detectionMethod', header: 'Detection' },
-            { key: 'sourceModule', header: 'Source Module' },
-            { key: 'sourceUrl', header: 'Source URL' },
-            { key: 'jsFileUrl', header: 'Parent JS File' },
-            { key: 'baseUrl', header: 'BaseURL' },
-            { key: 'subdomain', header: 'Subdomain' },
-          ],
+          columns: COLUMNS,
         }
       : undefined,
-    [filtered, rows.length],
+    [sortedRows, rows.length],
   )
 
   return (
@@ -100,12 +141,13 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
       onSearchChange={setSearch}
       searchPlaceholder="Search secret type, category, URL, subdomain..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
       rowCount={rows.length}
       filteredRowCount={filtered.length}
-      emptyLabel="No leaked secrets found. Run js_recon or resource_enum to discover credentials."
+      emptyLabel="No leaked secrets found. Run js_recon, resource_enum, the Secret Multiscanner or a GitHub Secret Hunt to discover credentials."
     >
       <table className={rowStyles.table}>
         <thead>
@@ -118,8 +160,12 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
             <th>Sev</th>
             <th>Validation</th>
             <th>Origin</th>
+            <th>Source</th>
+            <th>Asset</th>
+            <th>Location</th>
             <th>Source URL</th>
             <th>Subdomain</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -133,8 +179,14 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
               <td><SeverityBadge severity={normalizeSeverity(r.severity)} /></td>
               <td><ValidationChip status={r.validationStatus} /></td>
               <td><span className={rowStyles.listChip}>{r.origin}</span></td>
+              <td>{r.trufflehogSource || r.sourceModule
+                ? <span className={rowStyles.listChip}>{r.trufflehogSource || r.sourceModule}</span>
+                : <span className={rowStyles.nullCell}>-</span>}</td>
+              <td><Truncated text={r.asset} max={180} /></td>
+              <td><Truncated text={r.location} max={180} /></td>
               <td><UrlCell url={r.sourceUrl} max={260} /></td>
               <td>{r.subdomain ? <HostCell host={r.subdomain} /> : <Truncated text={r.subdomain} max={180} />}</td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -142,7 +194,7 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

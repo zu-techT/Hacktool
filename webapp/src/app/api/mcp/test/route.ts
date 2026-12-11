@@ -1,16 +1,16 @@
-/** POST /api/mcp/test — proxy to agent's /mcp/test for live MCP draft validation.
+/** POST /api/mcp/test - proxy to agent's /mcp/test for live MCP draft validation.
  *
  * Body shape: { server: MCPServer, userId: string }.
  * userId is required (and explicit, not relying on middleware headers) so
  * we can restore a masked auth.token from the user's saved DB record. The
  * UI sends it from the same `userId` prop already used by the form's CRUD
- * endpoints — no JWT header juggling.
+ * endpoints - no JWT header juggling.
  */
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
+import { requireUserAccess } from '@/lib/session'
+import { agentFetch, AgentUnreachableError } from '@/lib/agentFetch'
 import { MASK_PREFIX, type MCPServer } from '@/lib/mcp/schema'
-
-const AGENT_API_URL = process.env.AGENT_API_URL || 'http://agent:8080'
 
 export async function POST(request: NextRequest) {
   try {
@@ -25,13 +25,21 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // The caller may only act on their OWN saved MCP secrets. Without this the
+    // body-supplied userId could restore another user's token from the DB and
+    // echo it to the agent test-spawn path (cross-tenant secret exposure).
+    if (userId) {
+      const denied = await requireUserAccess(request, userId)
+      if (denied) return denied
+    }
+
     // If the user clicked Test on a saved server, the token field is the
     // mask. Substitute the real token from the DB before forwarding.
     if (body.auth?.token?.startsWith(MASK_PREFIX)) {
       if (!userId) {
         return NextResponse.json({
           ok: false,
-          error: 'token is masked but request did not include userId — cannot restore from DB',
+          error: 'token is masked but request did not include userId - cannot restore from DB',
           discovered_tools: [], warnings: [], elapsed_ms: 0,
         }, { status: 400 })
       }
@@ -46,21 +54,34 @@ export async function POST(request: NextRequest) {
       } else {
         return NextResponse.json({
           ok: false,
-          error: `token is masked and no saved literal for server '${body.id}' — paste the token again`,
+          error: `token is masked and no saved literal for server '${body.id}' - paste the token again`,
           discovered_tools: [], warnings: [], elapsed_ms: 0,
         }, { status: 400 })
       }
     }
 
-    const upstream = await fetch(`${AGENT_API_URL}/mcp/test`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(35_000),
-    })
+    const upstream = await agentFetch(
+      '/mcp/test',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: 35_000 },
+    )
     const data = await upstream.json().catch(() => ({}))
     return NextResponse.json(data, { status: upstream.status })
   } catch (error) {
+    // Same reasoning as the LLM-provider test route (issue #184): an agent
+    // outage must not be reported as a fault in the server the user just
+    // configured. 503, because the dependency is unavailable.
+    if (error instanceof AgentUnreachableError) {
+      console.error('MCP test: agent unreachable:', error.message, error.cause_)
+      return NextResponse.json(
+        { ok: false, error: error.message, discovered_tools: [], warnings: [], elapsed_ms: 0 },
+        { status: 503 },
+      )
+    }
     console.error('Failed to proxy /mcp/test:', error)
     const message = error instanceof Error ? error.message : 'unknown error'
     return NextResponse.json(

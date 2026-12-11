@@ -5,6 +5,610 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.14.1] - 2026-09-09
+
+### Fixed
+
+- **`./redamon.sh update` no longer refuses to pull after a scan, and its error no longer makes the problem permanent** ([#185](https://github.com/samugit83/redamon/issues/185)). RedAmon was dirtying its own checkout: `recon/` is bind-mounted read-write into the spawned recon container, and two **git-tracked** data directories are re-downloaded there on a 24h cache miss -- `recon/main_recon_modules/data/mitre_db/` (the MITRE CVE/CAPEC/CWE database, written by `add_mitre.py`) and `recon/main_recon_modules/data/wappalyzer_cache/` (the Wappalyzer fingerprints, written by `http_probe.py`). So a scan or two left tracked files modified and `git pull --ff-only` refused. `update` was supposed to restore those before pulling, but `RUNTIME_TRACKED_PATHS` listed only the `.last_update` marker, which had since been gitignored and was therefore untracked -- the restore was dead code while the 16 files beside it drifted. It now covers both directories. Worse than the refusal was the advice: the error told users to run `git commit -am 'local changes'`, which is precisely what converts a self-healing dirty tree into a permanent dead end, because the checkout then holds a commit the project does not and no fast-forward can ever pass it again. At that point the message was also simply false, still claiming "the working tree has local changes" while `git status` was provably empty. That suggestion is gone, and the dirty-tree branch now warns against it explicitly ([68d0d906]).
+- **`update` tells the four failure modes apart instead of blaming local changes for all of them.** A diverged branch, a genuinely dirty tree, a checkout with no git remote (a zip download rather than a clone) and a transport/auth failure each get their own diagnosis and their own runnable recovery command; the last of these now prints git's own message rather than guessing. A checkout diverged **only** by committed runtime files repairs itself and reports what it discarded, so the update completes instead of stranding the user. That reset is the single destructive step in `update` and is gated four ways -- the working tree must be clean, `git status` must be readable, every path in the diverging commits must sit under a RedAmon runtime data directory, and no path may contain a traversal -- with `REDAMON_NO_AUTO_RESET=1` to disable it outright. Anything touching real work stops the update with instructions that preserve it ([68d0d906]).
+- **A mixed root/user checkout now fails fast with the one command that fixes it.** An earlier `sudo ./redamon.sh install` (or the `sudo git commit` the old message provoked) leaves root-owned files in a user-owned clone, and the next non-root run failed piecemeal: git could not rewrite `.git/index`, `_gpu_export_env` could not write `.torch-variant`, and none of the errors pointed at the cause. `update` now checks up front and stops with the `chown`, `install` warns at the point the mistake is made, and a runtime data file that is clean but root-owned is flagged **before** a release that changes it makes `git pull` fail with `unable to unlink ... Permission denied`. A restore that cannot write its target no longer swallows the failure ([68d0d906]).
+
+### Note
+
+A checkout that has **already** diverged still needs one manual recovery, because the fix ships inside `redamon.sh` -- the very file such a checkout cannot pull:
+
+```bash
+cd ~/redamon
+sudo chown -R "$(id -un):$(id -gn)" .   # only if an earlier run used sudo
+git fetch origin
+git reset --hard origin/master
+./redamon.sh update
+```
+
+From this release on it is automatic. See [docs/readmes/TROUBLESHOOTING.md](docs/readmes/TROUBLESHOOTING.md) for the symptom table.
+
+## [6.14.0] - 2026-09-08
+
+### Added
+
+- **Priority Board: a ranked list of every finding, with muting that actually hides.** A new page under the graph that pulls all eight finding types (network + DAST vulnerabilities, secrets, JS-recon, multiscanner, supply-chain packages, GitHub secrets and sensitive files) into one table and orders them by how much they matter, worst first. A deterministic Python scorer does the ranking off signals it reads straight from the graph -- a confirmed exploit or a successful attack-chain step outranks a CISA-KEV CVE, which outranks a live DAST hit with a stored proof-of-concept, which outranks an injectable parameter, and header-hygiene facts (a missing DMARC record, say) sink to the bottom instead of being flagged "needs verification". Each row shows the exact signals that fired as chips (`KEV`, `exploited`, `DAST`, `injectable`, `agent-failed`), so the position is transparent, and a finding the agent actually broke into is marked proven from the graph, never from a guess. Muting a finding adds a `:Muted` label that removes it everywhere it counts -- the graph view, the agent's own queries, analytics, RedZone, reports and export -- while a re-scan still matches the same node so nothing duplicates and unmute is lossless; enforcement lives at the single tenant-isolation chokepoint so no read path can leak a muted node. Runs in the background and survives you leaving the page: re-open the tab and it re-attaches to the run in flight, and only an explicit Stop cancels it. A large language model, when a key is configured, is used only to cluster cross-tool duplicates and write a one-line "why it matters" for the top findings; with no key the ranking is still complete and correct.
+
+- **Origin-IP Discovery: unmask the real server behind a CDN/WAF.** A new GROUP 6 Phase A recon module (parallel with Nuclei, GraphQL, Subdomain Takeover, VHost & SNI, Web Cache Poisoning) that gathers candidate origin IPs from many fingerprints (non-CDN subdomains, SPF/MX records, crt.sh SANs, the favicon hash, the internet-wide scanners Shodan/Censys/FOFA/ZoomEye/OTX/VirusTotal, and SecurityTrails/ViewDNS passive DNS), then confirms each by fetching it directly and Host-header-forged and scoring HTML + TLS cert + headers against the fronted site. Fail-closed SSRF / CDN-range / RoE filters before any probe, a per-scan search budget, and a confirmed origin written as a `HAS_ORIGIN` edge and a `waf_bypass` Vulnerability node (converging with the WAF-bypass security check via a tenant-scoped id). Runs in the full pipeline and as a standalone partial recon; disabled by default.
+
+## [6.13.1] - 2026-09-07
+
+### Fixed
+
+- **"Test Connection" no longer blames your LLM endpoint when the agent is down** ([#184](https://github.com/samugit83/redamon/issues/184)). Adding an OpenAI-compatible provider and pressing Test surfaced `TypeError: fetch failed` directly under the Base URL field, so an agent-container outage read as "your endpoint is wrong". The webapp does not dial your model itself; it proxies to the `agent` container, which does, so a missing agent failed with `getaddrinfo ENOTFOUND agent` before your endpoint was ever contacted. Every webapp→agent call now goes through one wrapper that classifies transport failures and returns a 503 naming the real cause ("the agent container is not running... `docker compose ps -a agent`... this is not a problem with the endpoint you configured"), logged verbatim server-side too. The LLM Providers form preflights the agent and, when it is down, shows a banner with a Re-check button and disables Test before you can click. Also fixed on this path: a wrong `localhost:8090` fallback (nothing listens there from inside the container), a missing request timeout so a hung agent no longer hangs the route, and a per-request budget derived from the provider's own Timeout setting so a slow first-token model is not cut short and then misreported as an agent timeout.
+- **Kali sandbox no longer crash-loops on start after an upgrade** ([#181](https://github.com/samugit83/redamon/issues/181)). Every MCP tool server (network_recon, nuclei, metasploit, nmap, playwright) died on import with `ImportError: FastMCP server support is not installed` / `No module named 'mcp.server.request_state'`, so the RedAmon Terminal could never connect ("WebSocket connection failed. Is the kali-sandbox running?"). Root cause: `fastmcp` and `mcp` were unpinned, so on the `kali-rolling:latest` base (now Python 3.14) `fastmcp` resolved to the 4.x `fastmcp-slim` split, whose server code imports `mcp.server.request_state` (only in `mcp>=2.0`), while a later `pip install semgrep` in the same shared venv hard-pins `mcp==1.29.0` and silently downgraded it, with the build still exiting 0. Pinned the matched pair `fastmcp==3.2.4` + `mcp==1.29.0` (3.2.4 is the newest fastmcp still compatible with `mcp<2.0`, so it coexists with semgrep and does not import `request_state`).
+
+### Changed
+
+- **`redamon.sh status` no longer hides a stopped core service** ([#184](https://github.com/samugit83/redamon/issues/184)). It used a bare `docker compose ps`, which omits exited containers, so a crashed `agent` simply vanished from the table and the stack looked healthy while the UI failed with `ENOTFOUND agent`. It now uses `docker compose ps -a` and prints an explicit "Core services NOT running" section naming each stopped service with the command to inspect it; on a clone that was never installed it points the user at `./redamon.sh install` rather than mislabelling a fresh checkout as an outage.
+- **The kali-sandbox build now guards against this class of dependency skew** ([#181](https://github.com/samugit83/redamon/issues/181)). A global pip constraints file (`mcp/kali-sandbox/pip-constraints.txt`, wired via `PIP_CONSTRAINT`) binds *every* `pip install` in the image, so a later isolated install can no longer silently downgrade a pinned library without failing the build; and a build-time smoke test imports `FastMCP` plus all five MCP server modules as the last step, turning any future skew into a hard build failure instead of a runtime crash-loop.
+
+## [6.13.0] - 2026-09-01
+
+### Added
+
+- **The agent auto-detects and suggests the reverse-shell LHOST** ([#180](https://github.com/samugit83/redamon/issues/180)). `redamon.sh` detects the Docker host's LAN IP on every `install`/`update`/`up` and passes it to the agent, which now proposes it when LHOST is unset -- in chat, and as a **"Detected (default route) -- Use this"** one-click fill in the Agent Behaviour settings (project form and the in-graph settings drawer) -- instead of guessing the unreachable `172.x` sandbox address. The value is IPv4-only, never persisted (so it re-detects on a network change), and overridable with `HOST_LAN_IP=<ip>` in `.env` for VPN / multi-homed hosts. Served by a new read-only agent endpoint `GET /host-ip` behind the JWT-gated webapp proxy ([b8e11cbf]).
+
+### Fixed
+
+- **Reverse-shell LHOST guidance no longer points at the wrong address** ([#180](https://github.com/samugit83/redamon/issues/180)). The agent's tools run inside `kali-sandbox` on a private `172.x` bridge a target cannot reach; the reachable address is the host's LAN IP, with port `4444` forwarded host->container. The settings hint, the agent's own prompt, and the docs now say so (previously a hint suggested a `172.x` container address), and `iproute2` is installed in the sandbox so the agent's `ip addr` probe no longer fails with "command not found" ([b8e11cbf]).
+
+## [6.12.0] - 2026-08-29
+
+### Added
+
+- **`proxy_brain`: the agent's Burp Suite in code.** A single code-as-action tool replaces the ten former `proxy_*` traffic tools. Instead of a fixed menu of narrow commands, the agent writes Python against a pre-imported `redamon` SDK and composes the attack itself (loops, conditionals, crypto, oracles), so anything Burp does (Repeater, Intruder, Comparer, Sequencer, Decoder, JWT Editor, Autorize, Turbo Intruder) is a few lines over the captured [TrafficMind](docs/readmes/README.TRAFFIC.md) corpus. It runs in the kali-sandbox but holds **no database credential**: it reaches the corpus only through the agent's `/traffic/exec` (read) and `/traffic/replay` (active PREPARE) endpoints, the same broker pattern the graph terminal uses, so a foothold in the sandbox cannot touch the store directly ([8096c72a], [2420322d]).
+- **The `redamon` SDK.** Read ops (`search`, `get`, `sitemap`, `params`, `grep`, `diff`, `to_curl`, `query`) in any phase, pure crypto (`decode`, `jwt(tok).forge(...)`), and active ops (`replay`, `batch(parallel=True)`, `fuzz`) gated to the exploitation phases. `batch(parallel=True)` fires prepared sends concurrently over a real thread pool, a genuine race-condition window (limit overrun, double-spend, coupon reuse) ([4c844d93]).
+- **An on-demand operator's manual the agent reads from its own code** via `redamon.manual()` (core map, under 8k) and `redamon.manual("<technique>")` (one deep section), so the cookbook never bloats the prompt. Twenty technique sections ship: recon, intruder, sqli, authz, jwt, race, smuggling, cache, injection, decode, sequencer, flows, report, nosql, graphql, lfi, cmdi, cors, xxe, auth ([4c844d93], [90f232fc]).
+- **A deliberately vulnerable practice target, `testing/guinea_pigs/proxy_brain_target/`** (`pbtarget`), with one endpoint per technique (IDOR, SQLi, reflected XSS, a JWT weak-secret flag, a single-use coupon race, open redirect, CORS, command injection) for end-to-end validation ([ab2708f0]).
+- **Explicit domain-vs-IP targeting in the project form** ([#179](https://github.com/samugit83/redamon/issues/179)). Target mode is now a two-card selector (Domain / Hostname vs IP / CIDR) that separates how a target is named from where it lives, with private/RFC1918 detection warnings and an in-form note on which recon steps are domain-only and skipped in IP mode ([96e3a51a]).
+- **An "Internal Network & Active Directory" recon preset:** IP mode, AD / internal-service ports, Nmap NSE, LAN-safe masscan rate, and public-only tools (OSINT, subdomain enumeration, WHOIS) turned off. Every preset is now tagged with a `targetProfile` + `environment`, the preset picker gains a target-type filter (All / Domain / External IP / Local network) with classification chips, and applying a preset drives the `ipMode` toggle from its profile (create mode only, non-destructive) ([96e3a51a]).
+
+### Changed
+
+- **Security invariants on active sends are enforced in code on the agent side**, so a compromised sandbox cannot bypass them by editing its own script: replays are host-pinned to the origin transaction (`_origin_url` forces a rooted path and asserts the rebuilt netloc matches, else refuses), the `/traffic/replay` endpoint gates sends to the exploitation phases from the verified tag, a per-session send budget (`TRAFFIC_REPLAY_BUDGET`, default 1000) caps one confirmed run, and stealth mode holds back fuzz / batch / rapid replay ([902bef59]).
+- **Tenant isolation travels as an HMAC-signed tag** the agent mints and the endpoint verifies against `INTERNAL_API_KEY` (which the kali worker does not hold), failing closed on a missing key or claim; every read still hard-injects the project + user filter and the `query` op remains a constrained builder with no raw-SQL surface ([8096c72a], [902bef59]).
+- **The agent tool registry, phase map, dangerous-tools set, prompts, and all built-in and community skills** now reference the single `proxy_brain` tool and its SDK instead of the removed `proxy_*` names ([0b41c9d4]). The README, `README.TRAFFIC.md` (section 13 rewritten to the broker architecture), `README.AGENTIC_SYSTEM.md`, and the wiki are updated to match, with a new dedicated Proxy Brain wiki page.
+
+### Fixed
+
+- **`proxy_brain` now pre-imports the `redamon` SDK into the child interpreter**, fixing a live-session `NameError: name 'redamon' is not defined` when agent code used the SDK without importing it; a source-AST regression test guards the wrapper contract ([533285e5], [b9822170]).
+- **Manual recipes corrected after a deep review:** the authz recipe compared against a replay baseline (not formatted `get()` text that never matches), the request-smuggling recipe was rewritten as find-candidates plus a `kali_shell` confirm (curl and the proxy normalise CL/TE framing), JWT forging uses the public `jwt().forge()` rather than a private helper, and GraphQL alias payloads use `json.dumps` ([be19c83b]).
+- **`redamon.search` accepts both a filters dict and keyword arguments**, so `search({...})` and `search(host=...)` both work ([0b41c9d4]).
+
+### Removed
+
+- **The ten `proxy_*` agent tools** (`proxy_search`, `proxy_get`, `proxy_sitemap`, `proxy_params`, `proxy_grep`, `proxy_diff`, `proxy_to_curl`, `proxy_query`, `proxy_replay`, `proxy_fuzz`) and their in-process dispatch (`_run_active_proxy` and the executor intercepts), fully superseded by `proxy_brain` ([2420322d]).
+
+## [6.11.6] - 2026-08-27
+
+### Added
+
+- **New built-in agent skill: Cryptographic Attacks (`crypto_attack`).** A first-class attack class for breaking a cryptographic construction the target trusts -- decrypting or forging a cookie / token / signature / MAC via CBC padding oracles and bit-flipping, ECB analysis, stream / nonce reuse (two-time pad), JWT signature attacks (`alg:none`, HS/RS confusion, weak-secret cracking, `kid` / `jwk` / `jku`), hash length extension, RSA weaknesses, and predictable-token / PRNG reconstruction. Classified by the Intent Router, injected into the exploitation-phase prompt, toggleable per project, and badged **CRYPT**. Attacks are scripted in `execute_code` (PyCryptodome / pwntools / PyJWT) backed by `openssl` / `jwt_tool` / `hashcat` in kali-sandbox. Content is fairness-clean (generic crypto tradecraft only) and covered by a 41-test suite.
+
+## [6.11.5] - 2026-08-23
+
+### Added
+
+- **Per-session agent logs and a machine-readable event stream.** Each session writes its own `agent.<session_id>.log` instead of one shared file, alongside an `agent.<session_id>.events.jsonl` stream carrying `decision` / `tool_result` / `flag_captured` events with timings, provider and token counts. Toggles: `LOG_PER_SESSION`, `LOG_EVENT_STREAM`, `LOG_LLM_VERBOSE`, `LOG_TOOL_OUTPUT_MAX_CHARS` ([663424bf]).
+- **`install` / `update` accept `--gpu` / `--cpu`.** The PyTorch variant is decided once at build time and frozen in `.torch-variant`; every later command obeys that marker instead of re-probing the hardware. With neither flag the NVIDIA *container runtime* is auto-detected, since a card without nvidia-container-toolkit can never be handed to a container. `status` reports `TORCH_BUILD` ([7fda7514]).
+
+### Changed
+
+- **PyTorch is pinned to the CPU wheel, cutting ~11 GB of unused CUDA libraries.** `pip install torch` resolves to the CUDA build by default, vendoring ~2.5 GB of `nvidia-*` runtime per install site across four sites, none of which used a GPU: KB embeddings run on CPU and the AI-attack-surface tools route inference to the local Ollama. `redamon-ai-attack-surface` drops 16.29 GB to 9.17 GB (-43.7%) and the agent's KB torch layer 5.49 GB to 1.50 GB (-72.7%). All three scanner venvs are pinned (giskard pulled torch too, via `bert-score`); both Dockerfiles now fail the build if the resulting torch does not match the requested variant, so a future dependency bump cannot silently restore the bloat ([7fda7514]).
+- **Attack-chain node colours carry the ranking** instead of five types sharing one amber: vivid orange for `ChainFinding`, amber for the chain root, grey for steps, amber-900 for decisions and grey-red for failures, so a dead end cannot read as a success. Insights charts now read the same `--node-chain-*` tokens ([01062dbc]).
+- **Agent log noise is down roughly 90%:** the system prompt is dumped once per session rather than every turn, raw LLM responses are gated behind a toggle, and tool output in the prose log is capped (the full body still reaches the offload and the DB) ([663424bf]).
+
+### Fixed
+
+- **Badge text was unreadable on 18 of the 43 node colours** (Capec yellow at 1.9:1). Badges keep the palette colour, since it is the node's identity on the canvas, and pick whichever of white or near-black scores higher; only a mid-luminance colour no text can clear is nudged darker. A test loops the whole palette so a new colour that cannot reach WCAG AA fails there instead of shipping ([35a3de0f]).
+
+## [6.11.4] - 2026-08-22
+
+### Fixed
+
+- **GVM no longer fails to start with `exit 137` on ordinary hosts** ([#176](https://github.com/samugit83/redamon/issues/176)). The memory governor split `GVM_DATA`'s budget across the eight one-shot feed loaders *after* applying the floor, so each got ~24 MB instead of 192 MB; the loaders `cp -r` a multi-GB Greenbone feed and are SIGKILLed below ~128 MB, and since `gvmd`/`gvm-ospd` are gated on them the whole GVM stack never started (12–32 GB hosts). The per-loader cap is now floored at 512 MB, and the loaders moved to a new **transient** tier excluded from the over-commit budget.
+- **`update` re-applies the GVM caps on every GVM-enabled run**, enumerating every `gvm-*` service (plus `gvmd`) from the compose file, so existing installs self-heal — including `gvm-notus-data`, which the old four-service recreate skipped.
+- **A GVM loader killed by its cap now says so:** `install`/`up` report which container was OOM-killed and the current `GVM_DATA_MEM`, instead of compose's opaque "didn't complete successfully".
+
+## [6.11.3] - 2026-08-21
+
+### Changed
+
+- **The agent's secret scanner is now betterleaks, the gitleaks successor from the same author (Zach Rice).** It is a drop-in replacement baked into kali-sandbox: it reads the same `.gitleaks.toml`, emits gitleaks-compatible JSON, and adds a `confidence` attribute plus a `--git-workers` flag that parallelises the git-log walk. On an 800-commit history it roughly halves scan time (about 460ms single-process down to about 230ms with `--git-workers 4`) at identical detections. The agent now runs `betterleaks git <repo>` (modern gitleaks dropped the `detect` subcommand); `betterleaks dir <path>` scans a working tree without history.
+
+## [6.11.2] - 2026-08-20
+
+### Added
+
+- **Unseen-row badges on every graph table tab.** Each tab in the table selector carries a count of the rows written since that user last opened it, with the reconciled total beside the selector. Watermarks are per user, per project and per tab, stamped from the graph's clock so a fast browser clock cannot hide the next scan's findings, and a user with no stored watermark is seeded to "now" rather than shown twenty four-digit counts on upgrade day. A badge counts the rows its tab **would show**, by invoking that tab's own route, so a badge and an empty table can never disagree ([66af1f7e], [68eace17]).
+- **A sortable `Updated` column on every table backed by the graph.** All ~40 Red Zone sheets, every JS Recon sub-table, All Nodes, the Node Inspector, and the five tables outside the Red Zone (Chain Findings, AI Attack Surface findings, CypherFix remediation, Recon Delta, Version Manager). Always present, newest-first on load, filterable and exported. One shared module owns the descriptor, cell, header and sort so the sheets cannot drift apart; a cross-cutting smoke test fails the build if a new sheet or route drops it ([7cd98aa0], [ba188048], [55e716ef]).
+- **The Secrets page shows every source of credentials RedAmon found**, not two of them. `GithubSecret`, `GithubSensitiveFile` and agent-recovered `ChainFinding` credentials join `:Secret` and `:MultiscannerFinding`; on one project that is 293 rows where 8 were visible. Credentials the agent actually logged in with rank top of the table ([b4bd1675]).
+- **Start a scan from its own settings section.** GVM, GitHub Secret Hunt, Secret Multiscanner and Supply Chain each get Update Settings / Start to Scan on their header; starting saves in place and lands on that scan's logs, which previously opened *underneath* the modal and made the start look inert ([991792c5]).
+- **End-to-end coverage of the Secret Multiscanner GitLab source** against a live account: a create-only fixture builder, a 26-case parameter matrix asserting on published artifacts, a finding-by-finding Neo4j comparison, and a Playwright spec driving every parameter from the form ([98c75b94]).
+
+### Changed
+
+- **`updated_at` is stamped on every node write**, completing the sweep so the `Updated` column is never blank for a row a scan just produced. A plain `SET`, never `ON CREATE SET`: the column means "last written", and frozen at first write it would report a months-old finding as current ([cb79a4f0]).
+- **CVE, MitreData and Capec are documented as global reference nodes.** The schema doc still claimed every node carries `user_id` + `project_id`, which stopped being true when the reference labels were unstamped; the three rules that follow had each already been violated in code ([a264fcec]).
+
+### Fixed
+
+- **A recon re-run deleted every other scanner's data.** `clear_project_data` was a bare `MATCH (n) WHERE n.user_id AND n.project_id DETACH DELETE n`, so re-running recon wiped the GitHub Secret Hunt results, the Secret Multiscanner findings, the supply-chain packages (1638 OSV vulnerabilities on one dev box), the GVM results and the agent's attack chains, with no error anywhere. Every clear is now scoped to the scan that owns the data, excluding other subsystems both by label and by `source` on the labels recon shares, `Vulnerability` above all ([062eee5c]).
+- **A stopped GitHub Secret Hunt threw away everything it had found.** Every stop arrives as SIGTERM and Python's default handler exits on the spot, so neither `save_results()` nor the Neo4j write ever ran: a stack restart killed a 58-minute scan and turned 14 repos, 4250 files and 799 findings into zero graph nodes. SIGINT was already handled, which hid it, since Ctrl-C saved and a restart did not ([da9bcfdc]).
+- **The column filter panel sheared off its right-hand controls.** A 320px `overflow:hidden` dropdown wrapped a 340px panel, so the "not" checkbox and the kind badges sat on or past the edge, and the two boxes disagreed on max-height. The dropdown is now a pure positioning wrapper and the panel owns its width, chrome and scrolling ([3ee32f56]).
+- **`--include-repos` is a conjunction of two globs**, applied by TruffleHog to `group/project` while enumerating and again to the clone URL, so a pattern matching one form silently scanned nothing ([98c75b94]).
+- **The day-to-day test runner reported a failure the real gate never saw.** `run_tests.sh` built `PYTHONPATH` without `/repo/services`, so `knowledge_base` resolved as an empty namespace package and a healthy test died at collection ([70a55ab7]).
+
+## [6.11.1] - 2026-08-19
+
+### Added
+
+- **Per-source credential drawers on the API Keys settings tab**, grouping the flat credential list into collapsible "GitHub & Supply Chain" and "Secret Multiscanner" cards that summarise what is set and what is missing ([c24694fe]).
+
+### Changed
+
+- **The Supply Chain GitHub token is split from GitHub Secret Hunt's** (`supplyChainGithubToken`), so the two scanners no longer share one PAT and can be scoped and revoked independently; the new column is backfilled from the old one so existing setups keep working ([c24694fe]).
+
+### Fixed
+
+- **The Secret Multiscanner's `github_experimental` (deleted-commit) source could not run at all**, dying with `mkdir /home/trufflehog/.trufflehog: permission denied`: a root-owned `0755` tmpfs mount shadowed the non-root scan user's home, so the mount meant to make `$HOME` writable is what made it unwritable. The home tmpfs is now owned by the scan uid ([51e34adc]).
+- **Two Censys inputs on the settings form wrote to the same field**, so typing in one rewrote the other; the duplicate is removed ([c24694fe]).
+
+## [6.11.0] - 2026-08-18
+
+### Added
+
+- **Secret Multiscanner: 14 secret sources, one container each, running in parallel.** The github-only TruffleHog wrapper becomes a registry-driven scanner covering git, GitHub (plus deleted commits), GitLab, Docker registries, Hugging Face, S3, GCS, filesystem, Jenkins, Elasticsearch, Postman, CircleCI and Travis CI. Config moves off the `Project` row into one `TrufflehogScanProfile` per source, so "one run per source" is a database invariant and any number of *different* sources run at once, gated only by the fleet-wide memory governor; orchestrator state, endpoints, SSE streams, Other Scans rows and the per-source UI are all run-keyed. The 19 credentials are flat `UserSettings` columns handed to the container through the environment, never argv, and the container now runs on the hardened shape (isolated bridge, `cap_drop=ALL`, read-only root, non-root uid, exactly one source's credential, no Neo4j credentials), reads a job file instead of calling settings back over HTTP, and leaves graph ingest to the orchestrator as a separate clean step.
+
+  In the graph, one `MultiscannerScan` per project+source with assets grouped by shape (repository, image, model, bucket, endpoint), stable sha1 node ids (the old builtin `hash()` was randomised per process, so the same repo got a new id every run), every MERGE keyed on the `{id, user_id, project_id}` triple, and **per-source** clearing: ingest used to wipe the whole project first, so a finishing Docker scan silently `DETACH DELETE`d every Hugging Face finding and left a perfect JSON artifact behind. Red Zone's secrets table unions Multiscanner findings alongside `:Secret`, ranking a confirmed-live credential above an unvalidated one and keeping "checked and dead" distinct from "never checked". Built across six phases, then hardened by two review passes ([d48e7e33] to [534aabb5]).
+
+- **Local scan targets, so a source can be exercised with no network.** `scanners/scan_targets/` is the one directory a scan container may read from disk, mounted read-only; filesystem, git and docker can take a local fixture without relaxing the egress guard (a `file://` target presents no host, so the guard is a natural no-op). The path is never operator-typed and is refused at three layers: the container carries that source's credential in its job file, so a free-text `file://` target could be aimed at it and the token would come back as a finding.
+- **A browsable detector catalogue.** The two detector fields accepted only 1060 exact, case-sensitive names that appeared nowhere in the UI, and a wrong one stops the engine initialising rather than being ignored. Both now have a filterable picker, built from the `DetectorType` enum parsed out of the pinned 3.96.0 binary and fed back to it for validation, so every entry is known-valid rather than plausible.
+- **A scanner's Global Settings key can be set without leaving the form**, on the surface where a scan is configured and the one where it is blocked from starting. One catalogue covers all 22 keys (GitHub Secret Hunt, Supply Chain, the 19 Multiscanner credentials); the box starts empty and saves one key at a time, since pre-filling would send the mask back as the new token.
+- **The graph toolbar's scan cluster, in the project form**: Download Recon, GVM scan with pause/stop, Download GVM and Other Scans, behind a new `useScanControls` that bundles the ten status/SSE hooks the toolbar's 66 props were assembled from. The GVM button applies the same availability, Stealth Mode and recon-data gates with the same tooltips, so it can no longer look startable on a host with no GVM stack.
+
+### Changed
+
+- **The scanner is "Secret Multiscanner", not "TruffleHog"**, and the graph labels follow: `Trufflehog*` -> `Multiscanner*`, `HAS_TRUFFLEHOG_SCAN` -> `HAS_MULTISCANNER_SCAN`, node id prefixes with them. Existing data is migrated at `init_schema`, because a rename alone does not leave old data unmigrated, it leaves it **invisible**: every read is by label, so a finished scan's findings would vanish from the Red Zone and every report. The migration is idempotent, batched at 10k and marker-guarded (the first cut re-scanned all 21 labels on every client construction, which is every scan-container spawn), and constraint and index *names* move with the label, or the new label would silently have had no uniqueness constraint and lost its tenant-isolation guarantee. Identifiers stay `trufflehog*` on purpose: the UI says Secret Multiscanner, the code names the binary it runs ([b19743c1], [91204ab2]).
+- **The Supply Chain input moves into project settings**, next to every other scanner's input, leaving the Other Scans card with run controls only; `SupplyChainInput` is deleted. Organization becomes a persisted input mode that queues one scan per repository (both direct start paths refuse it rather than spawning a container that dies looking for an SBOM) and its name is validated against the operator's registered GitHub host allowlist, like the repository URL.
+- The Recon Delta security lenses are fixed at 4 columns with per-lens scrolling; the project form's vertical rhythm is now owned by containers rather than 13 ad-hoc margins.
+
+### Fixed
+
+- **A Multiscanner run could report "completed, 0 findings" for a scan that never reached its target** - which an operator reads as "no secrets here". Five independent causes, all with that same shape: 3.96.0 exits 0 for a nonexistent path, an unreachable host and a rejected token alike (`--fail-on-scan-errors` now set); the orchestrator judged the run by container exit code while the artifact's own verdict was correct all along; the self-updater could not move its binary on a read-only root and exited 1; the orchestrator image lacked the `neo4j` driver, so `from graph_db import Neo4jClient` raised and *every* ingest was skipped with a warning; and a terminal run's ingest was attempted exactly once, on the poll that removes the container, so a Neo4j blip lost the findings permanently. A missing artifact is now a failure rather than a clean result, and TruffleHog's structured scan-error records are parsed, redacted and published instead of dropped.
+- **One GitHub repository is one asset node again.** TruffleHog reports `repository` as a clone URL for a finding in a file and as bare `owner/repo` for one in an issue or PR comment, so a repository whose comments were scanned became two nodes with its findings split across them and `assets_scanned` inflated. The name is canonicalised against the finding's own host, so an Enterprise repo is not renamed into a github.com one.
+- **A GVM scan ran blind for four hours per target against a stack with no scanner** - 18 hours, four of 1140 IPs, nothing found ([#174]). Three compounding defects: scan containers sent the master `INTERNAL_API_KEY` where the scoped scanner key is required, so every settings read 401'd and every project setting was silently replaced by defaults; a sibling one-shot deleted the live Postgres socket on a repeat `up` (compose leaves a running service alone but re-runs an exited one-shot), crash-looping gvmd while Postgres still reported healthy; and a cached scanner *row* proved nothing about the ospd process, which one SIGKILL had left uncreated, so every task sat at 0% until its timeout. Now a structural test fails any scanner sending the master key alone, the socket cleanup lives in gvm-postgres' own entrypoint, and connect-time verification plus a stall watchdog and a 3-failure breaker stop a stack fault being paid for 1140 times.
+- **LLM providers were saved against a deleted user id** ([#173]). A stale `redamon-current-user` kept being used as the effective user because the act-as reconcile only caught a network throw, not the server's 404, so reads returned an empty list and the first write died on a foreign-key violation surfaced as "Failed to save provider". The stale selection is now cleared and falls back to the admin's own id, the route maps the FK error to a readable 404, and the form shows the server's message. Also: WebSocket close 1008 is the agent refusing the init frame, so the client stops reconnecting and names the cause instead of showing an endless "Connecting...".
+- **The unit gate ran a test that had opted out of it.** `pytest_isolated.py` selects files by name but never passed the tier to pytest, so the one test marked `@pytest.mark.integration` - a wall-clock assertion whose own comment says it is not hermetic - ran in the unit tier and passed in one run, failed in the next.
+- **An IP-target scan imported none of its findings into the graph.** Nuclei reported 16 CVEs and the graph writer logged `Created 0 Vulnerability nodes` / `Skipped 1 items out of scan scope`. IP mode mints a placeholder hostname per target so a `Subdomain` node has a name (`21.40.250.84` -> `21-40-250-84`), but every scanner targets and reports the IP literal, and the graph mixins scoped on `recon_data["subdomains"]` alone - which holds only the placeholders. So 100% of an IP-mode scan's Nuclei findings, and every endpoint, parameter, form and secret from the crawl, were discarded as out-of-scope. The allowed-host set is now built once in `graph_db/mixins/recon/scope.py` from the subdomains **plus** `metadata.subdomain_filter` and `metadata.expanded_ips` - the same allowed-host list httpx already filters on - and host comparison normalises the forms the scanners actually emit (`host`, `host:port`, a full URL, `[::1]:443`). Genuinely foreign hosts are still dropped ([#172]).
+- **IP-mode hosts were marked "no HTTP" in the graph even when httpx probed them.** The same placeholder-vs-literal mismatch: the sweep that demotes unprobed subdomains to `no_http` diffed placeholder names against probed IPs, so every live IP-mode host was demoted on each HTTP-probe graph update. It now translates through `metadata.ip_to_hostname` first.
+
+## [6.10.0] - 2026-08-15
+
+### Added
+
+- **Supply-chain incident intel (supplychainattack.org).** A second offline dataset beside the OSV database, carrying the attacker domains, the remediation text and the typosquat labels OSV does not have. Populated by `./redamon.sh sca-intel-sync` and refreshed TTL-guarded on the scan-spawn path like the OSV DB, with a retry floor so a broken feed is not re-fetched on every scan; a fetch failure is always best-effort and never blocks the scan that triggered it. Four consumers: **incident context** (summary, remediation, blast radius, status, feed revision) attached to findings that already exist; **malicious-host correlation** from a discovered `BaseURL` to a `ThreatPulse` over a new `CONTACTS_MALICIOUS_HOST` edge; an **`ioc` flag on captured traffic** to a host a published incident names, set identically by both ingest writers; and **typosquat detection** over harvested package names.
+
+  It never changes a verdict - only an OSV `MAL-` id makes a package malicious, and a catalog match is name-only - and never creates a node for the attacker host, which is a third party the target contacts rather than part of its attack surface, so it lives on the relationship. A missing or never-synced catalog is recorded as "did not run", never as a clean result. Two project toggles (Detect malicious hosts, default on; Detect typosquatting, default off) plus a per-user ignore list so an operator's own OAST callbacks are not reported as the target contacting attacker infrastructure.
+
+### Fixed
+
+- **The Supply-Chain SCA table labelled every non-malicious finding a GuardDog hit.** The verdict wording was hardcoded for any `verdict != 'malicious'`, so a finding from any other tool was attributed to GuardDog; it is now a function of `source_tool`. The graph writer had the same bug one layer down, stamping `source_tool: 'guarddog'` on every suspicious finding regardless of which tool produced it.
+
+## [6.9.1] - 2026-08-15
+
+### Fixed
+
+- **`./redamon.sh install` failed to build the `kali-sandbox` image on a fresh host.** The Kali rolling base moved its default `python3` to 3.14, which has no prebuilt wheels for `unicorn` (pulled in by `pwntools`) or `pygit2` (pulled in by `guarddog`), so pip fell back to compiling them from source and died on a missing `cmake`. The image now installs the full build toolchain (`cmake`, `ninja-build`, `build-essential`, `libgit2-dev`, `pkg-config`, `python3-dev`) so the source-build fallback succeeds regardless of the base Python version. Verified on Python 3.14.6: `unicorn`, `pygit2` and `guarddog` all build and import ([#170]).
+- **Partial recon died with `cannot import name 'Neo4jClient' from 'graph_db' (unknown location)`.** The orchestrator bound `graph_db` into every spawned scan container using a host path it *derived* by string surgery on a sibling's bind `Source`. Wherever Docker reports a rewritten Source (Docker Desktop on Windows/WSL2) that guess names a path that exists nowhere, and a missing bind source is not an error to Docker: it auto-creates an empty directory and mounts it, shadowing the good `graph_db` baked into the scan image. Python then saw an empty namespace package. The host path is now auto-detected from the orchestrator's own `./graph_db:/app/graph_db:ro` mount, exactly like `RECON_PATH` and every other source path (`GRAPH_DB_PATH` overrides), and when it cannot be detected the bind is skipped rather than allowed to shadow the baked-in copy. Both entry points also preflight the mount: partial recon aborts with one actionable line, and the full pipeline warns loudly instead of finishing green having written nothing to Neo4j (its graph writes are all wrapped in `try/except`, so a broken mount used to degrade in silence) ([#169]).
+
+## [6.9.0] - 2026-08-10
+
+### Added
+
+- **Supply-chain scans reach a GitHub Enterprise server.** The org/user field now accepts a bare name (still github.com) or a URL naming a self-hosted host. The host is allowlisted against the single `githubEnterpriseHost` the operator registered (https only, no credentials, port, IP literals or localhost), re-checked inside the scan container, and clone URLs are rebuilt from the validated owner/repo rather than the server-supplied `clone_url`. `githubEnterpriseToken` is a separate credential, so an Enterprise PAT can never travel to api.github.com and a host matching neither gets no credential at all ([6719ab30]).
+- **The Supply Chain Recon ecosystem filter is a multi-select.** It was free text matched exactly against each harvested package, so a typed `pypi` or `cargo` produced a green scan reporting nothing. It is now a checkbox group over the eight canonical OSV names, and the widget states what the current value does (unmatchable token, empty selection, npm-only harvester). Backend: a whitespace-only value dropped *every* package instead of none ([2422e695]).
+
+### Changed
+
+- **Every service memory limit is derived from the host's RAM, and the graph API is bounded.** A production 16 GB host was serving 502s and hanging requests on the graph page. Three separate causes, all fixed here.
+
+  **The graph API was unbounded.** `/api/graph` returned the whole project graph with no limit while holding three copies at once - the object, the cached copy, and the complete JSON string - which OOM-killed the webapp on a 300K-node project. The payload is now capped (`GRAPH_MAX_NODES`) and the response reports `truncated` with the pre-truncation totals so the UI can say "showing N of M" rather than presenting a partial graph as complete; links whose endpoints did not survive are dropped, because a dangling reference makes the renderer throw or invent a ghost node. The response cache was an unbounded `Map` keyed by project, so N large projects each pinned a full copy for the process lifetime; it is now LRU-bounded on both entry count and total elements. `GRAPH_PERF_DEBUG` was hardcoded `true`, logging on every production request; it is now env-gated and off by default.
+
+  **The Neo4j driver leaked on every production request.** `getDriver()` returned a *fresh* driver - each owning a pool of up to 50 Bolt connections - on every call when `NODE_ENV=production`, while development correctly reused a singleton, and nothing ever closed them. That fits Neo4j's logged `Increase in network aborts detected` far better than memory pressure did. All environments now share one driver. Separately, there was no query timeout: the driver's connection timeouts only bound *acquiring* a connection, so a whole-graph read ran unbounded - the reported "requests stuck in `[pending]` indefinitely". `NEO4J_QUERY_TIMEOUT_MS` (default 120s) is injected at the single `getGraphSession()` seam.
+
+  **Memory limits barely scaled with the host.** Each service took an independent percentage of RAM with a hard ceiling, and four services were not sized at all, so the always-on services consumed **89% of an 8 GB host and 4% of a 512 GB one**, with nothing scaling above ~40 GB. One allocator now derives everything from `MemTotal`: `os_reserve` (`OS_RESERVE_PCT`), then a services pool (`SERVICES_PCT`) split by per-service weights, leaving the rest as the scan pool. Neo4j and Postgres are "reserved" (they really allocate their share) and are never over-committed; every other limit is a true ceiling multiplied by `BURST_FACTOR`, which is a *request* clamped so that `os_reserve + reserved + SUM(burst ceilings)` can never exceed RAM + swap at any host size or profile combination. Software floors (a JVM cannot boot in 128 MB) are the only absolutes and never bind at >= 8 GB; below that the allocator refuses rather than handing out limits that cannot work, so `--gvm` on an 8 GB host is now rejected up front. The result is written to a managed block in `.env`, regenerated on every `up`, so it applies however the stack is started - a bare `docker compose up` previously fell back to a fixed ~12.6 GB budget unrelated to the machine - and sizes pinned by hand before the allocator existed are reported and folded in once.
+
+  Also: the GVM stack was three-quarters ungoverned (only `gvmd` had a limit; ospd-openvas, redis and its postgres had none at all); the orchestrator never received `CAPTURE_PROXY_MEM` / `TRAFFIC_INGEST_MEM` / `CODEFIX_SANDBOX_MEM`, so it spawned those containers at hardcoded 384m/256m on a 31.7 GB host; the OSV sync sidecar, the broker's sibling-tool cap and the local LLM used fixed literals; the admission ledger guessed a flat 6 GB service baseline unrelated to what was actually handed out. All now derive from the same computation. `preflight_ram_gate` ran only in `up`, so `install` built 16 images (30-60 minutes) before discovering the host was too small and `update` never gated at all - both now gate before any Docker work, and the deploy refuses an undersized target before provisioning. `status` gained OOM kills, restart counts, cap drift and free disk. Deploy exposes the shares as percentages, swap becomes `SWAP_PCT` of RAM at every host size, and nginx finally compresses `application/json` (Ubuntu's stock config ships `gzip on` with every `gzip_types` line commented out, so the graph payload crossed the wire raw) ([b32b444f], [ac4c2dac], [5c2ff8fd]).
+
+- **The repository root is reorganized: 33 top-level directories down to 16.** Related directories are grouped under five new parents - `scanners/` (the 11 scan tools: `ai_attack_surface_scan`, `baddns_scan`, `capture_proxy`, `codefix_sandbox`, `github_secret_hunt`, `gvm_scan`, `trufflehog_scan`, `wcvs`, `supply_chain_{analyzer,common,scan}`), `services/` (`docker_broker`, `knowledge_base`, `postgres_db`), `testing/` (`e2e`, `guinea_pigs`), `tooling/` (`scripts`, `hooks`, `deploy`) and `docs/` (`readmes`, `assets`); the git-ignored `internal` and `validation-benchmarks` move under `_local/`. The import roots stay at the root (`agentic`, `recon`, `recon_orchestrator`, `graph_db`, `mcp`, `webapp`, `skills`, `tests`), as do `redamon.wiki` and `DevergoLabs` ([3f4457f5], [d034609d], [e50fec8b], [5e25f71f], [7b43a16f]).
+- **Container-side paths are unchanged.** A scanner is still `/app/<scanner>` inside its container and the knowledge base is still imported as `knowledge_base`, so only host-side sources carry the new prefix. This is why the orchestrator's `/app/<name>`-keyed host-path auto-detection keeps working untouched ([7b43a16f]).
+- **All documentation path references were repointed** - relative links, images, structure trees and inline paths across the README, the `docs/readmes/` set, every `AGENTS.md`, the `skills/*/SKILL.md` files and the wiki. Historical `CHANGELOG.md` entries are deliberately left pointing at the paths that were correct at the time ([0fdba77a]).
+
+### Fixed
+
+- **Upgrading across the reorganization no longer strands your data.** `git pull` moves only tracked files, so every git-ignored artefact would have been left at its old path while the new code read the new one: the knowledge-base FAISS index (which additionally made the KB flag itself flip to disabled), every past scan output shown in the UI, and the single-host deploy `.env` plus TLS material. `update`, `up` and `status` now run a one-shot, idempotent layout migration that moves them, never clobbering an existing destination and reporting anything it could not move (root-owned, container-written files) with a `sudo ./redamon.sh migrate-layout` fix-up - also available as a standalone command. `deploy.sh` additionally falls back to a pre-6.9 config directory so an operator who only ran `git pull` can still deploy ([d04945b8]).
+- **Three shell suites were asserting against files that no longer existed** (`deploy_patch_integrity`, `deploy_env_cleanup`, `redamon_secrets` still read `deploy/single-host/` and `knowledge_base/Makefile`), so 13 assertions passed or failed on empty reads ([d04945b8]).
+- **`query_graph` could read another project's data.** The tenant filter was injected by a regex that required an explicit label in the node pattern, so every other shape the text-to-Cypher model can emit ran unfiltered: `MATCH (n)`, multi-label, backtick-quoted labels, unlabelled-with-props, `(:Label)` and anonymous relationship endpoints. Observed live: an agent asked for malicious packages answered 4 on a project owning 3, then spent three iterations investigating the finding that belonged to someone else. The regex is replaced by a lexical scanner that scopes every pattern and a `scope_query` guarantee that refuses what it cannot scope, so all three call sites (the tool, `/text-to-cypher`, `/graph/exec`) fail closed instead of running across projects ([4612d815], [984493a4]).
+- **`query_graph` could sit "Running" for ten minutes and then answer wrong.** Query truncation counted every `RETURN`, so a query built from two `CALL {}` subqueries was cut mid-block into a guaranteed syntax error that burned every regeneration attempt on the same mangled shape; it now counts only top-level returns. Generation is also bounded (`CYPHER_GENERATION_TIMEOUT`, 120s), with a timeout terminal rather than retried. Worst case on a slow provider goes from ~15 minutes of silence to 2 minutes and a message naming the cause. Separately, text-to-Cypher now routes through `retry_llm_call`, so a provider rejecting `temperature=0` self-heals instead of failing all three attempts ([984493a4], [24ed301e]).
+- **The graph cap never lowered the peak.** Truncation ran in Node *after* the driver had already materialised every record, so it shrank the cached copy and the JSON string but not the read that OOM-killed the container. The limit is now applied inside Neo4j (wrapped in a `CALL` subquery, since a bare `LIMIT` after a `UNION` binds to the final arm only). Cache hit and miss also disagreed on the response shape, so `if (data.truncated)` gave different answers for identical data depending on whether the cache was warm ([11156abd]).
+- **Scan history piled up phantom "running" rows.** A `ScanJob` was closed only by a browser polling that project, so the reaper now reconciles stuck rows server-side using the orchestrator's real outcome. Also: the org batch enumerates a personal account's private repos via the authenticated endpoint, the three Scans-tab tables paginate at 30 rows/page, and the repo clone limit rises from 512 MB to 2 GB ([cd90672e]).
+- **`./redamon.sh test unit` was red on any default install.** The three knowledge-base tests require torch / sentence-transformers / faiss, which ship only in the `--kbase` image, and `test_reranker` died at collection rather than at test time. They now skip conditionally. A second flake: the admin suite piped `redamon.sh help` into `grep -q`, which exits on first match and kills the writer with SIGPIPE, failing 11 of 24 runs on a loaded machine ([4bdaa0e1], [64f4ed60]).
+- **Two flaky tests are now deterministic.** `test_virustotal_enrich` keyed its stub on call order while the enrichment runs IPs concurrently, so which IP received the 404 was a race; and the vhost-SNI wall-clock speedup assertion is moved to the integration tier, where a timing check belongs, keeping the unit gate hermetic. The AI-attack-surface page test mocked the `@/components/ui` barrel while `useScanStartFailure` imports `useAlertModal` from the deep path, so all 15 of its cases threw.
+
+## [6.8.0] - 2026-08-10
+
+### Added
+
+- **Scan Queue: a scan that cannot start now waits its turn instead of failing.** When a scan is refused for capacity (not enough memory, a concurrency ceiling, the project already busy, or a version activation in flight), the refusal dialog offers **Add to queue**. A background dispatcher then starts each queued job as capacity frees up, re-running **every** safety check at dispatch time (rules of engagement, guardrails, target validation, object-level authz, memory admission, and a settings fingerprint) rather than trusting the checks made when it was queued. Producers are the refusal modal, the scan scheduler, and the supply-chain org batch; the dispatcher enforces one job per project, a per-user ceiling, and a global ceiling. Built across Phases 1-7 ([f4dd1ed1], [8898a6a5], [fc9cd242], [c1f8abfa], [dc23835c], [eb380f81], [707919a1]).
+- **The "Scans" tab: a project's whole scan lifecycle in one place.** Three sections top to bottom - **Scheduled scans** (what will run), **Scan queue** (what is running or waiting right now), and **Run history** (what already ran) - now cover **every** scan kind: full recon, partial recon, GVM, GitHub hunt, TruffleHog, supply chain (single and per-repo), and AI attack surface. The live view unions three sources (queue rows, `ScanJob` rows, and the orchestrator's in-memory state) and deduplicates them, so a scan started from any surface is visible with the right status, and Run history gains a **Type** column ([cf94dc16], [dc23835c]).
+- **`ScanJob` records every scan kind.** Historically only full recon left a history row, so a directly-started GVM / supply-chain / AI-attack run was invisible once the orchestrator forgot it and absent from history forever. Every kind now writes a `ScanJob` at start and closes it at its terminal state, gaining `kind` and `run_id` columns ([cf94dc16]).
+- **Supply-chain organization batch.** From the **Supply Chain Scanner** card, enter a GitHub organization or user to enumerate its repositories and queue one supply-chain scan per repo (priority -10), which the dispatcher runs one-per-project as capacity frees. Enforced no-manual-input for input types that must come from the graph ([eb380f81]).
+
+### Changed
+
+- **The "Scan Scheduler" tab is now "Scans"** and its sections are ordered by time: Scheduled scans, then the live Scan queue, then Run history. The UI states that schedules run the **full recon pipeline only**; the other scans and partial recon are started by hand from their own cards. Wiki updated ([cf94dc16]).
+- **The supply-chain org batch moved** out of the JS Recon settings tab (where it sat next to the unrelated L2 recon phase) into the **Supply Chain Scanner** card in Other Scans, as a third input mode beside Upload and GitHub repository ([cf94dc16]).
+- **The bottom-bar RAM/CPU/DISK readout is meters again** - live queue state moved from a drawer behind the meters into the Scans tab ([cf94dc16]).
+
+### Fixed
+
+- **A queued job waiting for capacity could promote sluggishly or be failed outright.** A capacity refusal (RAM / concurrency cap / project busy / activation) escalated a retry counter and its exponential backoff, so once a slot freed the job sat through a multi-minute backoff, and after 20 such refusals it was marked **failed** with "gave up after 20 attempts" though nothing was wrong with it. Capacity waits now recheck on a short fixed interval and never consume the attempt budget; only a genuine transient error does.
+- **The Scan queue could list a scan that had already stopped.** A `ScanJob` is closed to a terminal state only by a per-project status poll (a browser viewing that project), so a scan that finished with nobody watching left a phantom "running" row. Stale rows are now filtered against the orchestrator's live set, guarded so neither an orchestrator restart (live set momentarily empty) nor a just-started scan is ever wrongly hidden.
+- **A per-repo org-batch scan was listed twice** - once from its `supply_chain_repo` queue row and once from a `supply_chain` live entry, because the orchestrator reports per-repo scans under the single-scan kind. The two are now collapsed to one family in the dedup key.
+- **`./redamon.sh update` could ship stale volume-mounted service code.** The `restart_only` path used a plain `up -d` that a `.py`-only change leaves as a no-op, so a new orchestrator/MCP endpoint could sit on disk unserved on installs that pin resource caps in `.env`. It now forces the recreate, so a mounted-code change is picked up deterministically.
+
+---
+
+## [6.7.0] - 2026-08-09
+
+### Added
+
+- **Agent-skills ruleset system.** Tiered `AGENTS.md` at the repo root and 6 component scopes (each with a `CLAUDE.md` symlink), plus 13 on-demand skills under `skills/` that record the project's hard-won conventions: testing, agent tools, built-in and community skills, recon tool and AI enrichment, partial recon, settings cascade, graph writes, LLM providers, container spawn, traffic capture, and supply-chain. `sync.sh` compiles each skill's declared triggers into the per-scope auto-invoke tables, while `drift-audit.sh` and a committed advisory pre-commit `citation-check` keep citations honest. System doc in [readmes/skills_management/SKILLS_MANAGEMENT.md](readmes/skills_management/SKILLS_MANAGEMENT.md) ([9b32b8dc]).
+- **Modern testing foundation.** A per-file-isolation Docker gate ([scripts/pytest_isolated.py](scripts/pytest_isolated.py)) run via `./redamon.sh test`, with unit, integration and live tiers auto-marked by filename across every section image, plus per-section coverage floors so a green run stops lying. Guide in [readmes/README.TESTING.md](readmes/README.TESTING.md) ([b84f6cd1]).
+
+---
+
+## [6.6.0] - 2026-08-08
+
+### Added
+
+- **Per-column filters on every graph table.** A schema-free filter across all 20 pages of the table dropdown (Node Inspector, All Nodes, JS Recon sub-tabs, and the 17 Red Zone sheets). Each column infers its own control from the values present (checkbox list, numeric range, date range, text/regex), so no table declares a filter schema, and the active set is remembered per user, project and view in `users.ui_preferences.tableFilters` ([81ccbbba]).
+
+### Changed
+
+- **One row cap for every Red Zone route.** The per-route `LIMIT`s (200 to 2000, depending on which table you happened to open) are replaced by a single 200k ceiling, overridable per process with `REDAMON_REDZONE_ROW_CAP` ([078dcdbd]).
+
+### Fixed
+
+- **Supply-chain scans under-reserved memory.** The dirty analyzer is a second heavy container per job that the admission ledger could not see, so the host reported itself idle while several ~1.5 GB analyzers ran. Envelopes are now tool-qualified, and the analyzer is admitted and released like any other unit ([41110c72]).
+- **A build could die of a full disk and leave the host with no usable images.** A disk preflight now refuses a build that cannot finish (measuring the filesystem Docker writes to, not the one holding the repo), `up` no longer reports success over a stack with no images or with dead services, and every successful build reclaims the cache it orphaned (opt out with `REDAMON_NO_AUTO_PRUNE=1`) ([078dcdbd]).
+- **`./redamon.sh update` refused to fast-forward after any scan.** The MITRE `.last_update` marker is tracked in git *and* rewritten by the spawned recon container, so every scan dirtied the checkout and the next update stopped on a confusing "local changes" error. Now gitignored, and restored before the pull ([078dcdbd]).
+- **The single-host deploy could not configure supply-chain SCA.** The `OSV_DB_*` knobs now reach a deployed host, `verify` reports an empty OSV database instead of leaving it for the first scan to discover, and the analyzer caps documented in `.env.example` are no longer silently inert ([b18c7310]).
+
+---
+
+## [6.5.0] - 2026-08-07
+
+### Added
+
+- **Supply-Chain Discovery: detect malicious and vulnerable dependencies, fully offline.** A new module that finds known-malicious (`MAL-`) and known-vulnerable (`CVE`/`GHSA`) packages in a target's dependency surface, verdicted against a local copy of the [OSV](https://osv.dev) database with **zero network calls**. It ships as **three layers** that share one engine and one graph model, so every path dedups into the same `Package` / `MalPackageFinding` / `Vulnerability{source:'osv'}` nodes. Full reference in [readmes/README.SUPPLY_CHAIN.md](readmes/README.SUPPLY_CHAIN.md); operator guide on the [Supply-Chain Scanning](https://github.com/RedAmon/redamon/wiki/Supply-Chain-Scanning) wiki page.
+  - **L1 — Supply Chain Scan (Other Scans).** Audit an uploaded SBOM/lockfile **or** a GitHub repo. Packages anchor to an `SbomDocument` or `GithubRepository` node under the project `Domain`.
+  - **L2 — Supply-Chain Recon (pipeline, GROUP 5.5).** Black-box harvest of a live target's served packages — source-map mining plus **retire.js** reading library name *and* version straight from the served JS — then an offline OSV verdict, anchored to `BaseURL`. Makes no new network request (parses what JS Recon already downloaded). Optional GuardDog deep analysis on OSV-flagged packages.
+  - **L3 — Agent tools.** `execute_osv_scanner` (offline) and `execute_guarddog` (behavioural, dispatched to the hardened analyzer) the AI agent calls mid-engagement.
+- **Supply-Chain SCA table.** A new Data Table view joining the three node types across three sheets (Verdicts / Packages / Advisories), with a three-state verdict (`malicious` / `suspicious` / **`not analysed`**) and **`unverdictable`** as a first-class status, so "mostly unchecked" never reads as "mostly clean". Deep-linkable and per-sheet XLSX/JSON/MD export.
+- **Offline OSV database, lazy and self-refreshing.** Populate once per ecosystem with `./redamon.sh supply-chain-sync <eco>`; the orchestrator then refreshes it on the scan-spawn path, TTL-guarded (default 24h). Tunable via `OSV_DB_AUTO_REFRESH` / `OSV_DB_ECOSYSTEMS` / `OSV_DB_TTL_SECONDS` / `OSV_DB_REFRESH_TIMEOUT`.
+
+### Security
+
+- **DIRTY/CLEAN split.** Code that touches untrusted bytes (tarballs, target JS) runs in an isolated analyzer container (`cap_drop=ALL`, read-only rootfs, non-root, resource caps, no secrets); only a schema-validated JSON artifact crosses to the credential-holding writer. Enforced by a broker image/volume allowlist and per-tenant MERGE keys.
+- **NO-INSTALL invariant.** RedAmon never runs `npm`/`pip install` on a target manifest (lifecycle scripts are RCE); static parse only, verified by a CI grep test over the supply-chain source.
+
+### Fixed
+
+- **L1 uploads were impossible and the OSV DB was never automatic** ([7d10f649], [81d7afc4]); the `redamon.sh` OSV sync no longer runs before its image exists or aborts install.
+- **Mock IP hostnames silently zeroed both crawlers** during recon ([6f61df08]).
+- **MCP plugin add + audit/prune presets** repaired (resolves #165, [a38d002b]).
+
+---
+
+## [6.4.1] - 2026-08-05
+
+### Fixed
+
+- **Minified JS bundles were silently skipped by the secret scanner.** JS recon scanned line-by-line and dropped any line over 100k chars, so a minified single-line bundle (e.g. a webpack `bundle.<hash>.js`) had every secret in it — Slack webhooks, API keys — missed entirely with no warning. Over-long lines are now scanned in overlapping 100k windows (5k overlap so a secret on a seam stays intact), covering bundles of any size up to the 5 MB download cap. Two O(n²) patterns (Email, GitHub Credentials URL) were bounded to stay linear and ReDoS-safe on large input. Covered by new windowing + integration tests in [recon/tests/test_js_recon.py](recon/tests/test_js_recon.py).
+- **Session restore dropped legitimately-repeated tool calls.** Restore paired `tool_start`/`tool_complete` by content fingerprint (tool name + args), so a tool called twice with the same args collapsed into one card. Each ExecutionStep's stable `step_id` is now threaded through both events ([agentic/websocket_api.py](agentic/websocket_api.py), [agentic/orchestrator_helpers/streaming.py](agentic/orchestrator_helpers/streaming.py)) and restore pairs by identity ([webapp/src/app/graph/components/AIAssistantDrawer/hooks/useConversationRestoration.ts](webapp/src/app/graph/components/AIAssistantDrawer/hooks/useConversationRestoration.ts)).
+- **Live chat events between two persisted ones were mis-ordered on resync.** Timeline reconcile appended not-yet-persisted live events at the very end; they now drop into their correct chronological slot behind the nearest persisted neighbour ([webapp/src/app/graph/components/AIAssistantDrawer/hooks/timelineReconcile.ts](webapp/src/app/graph/components/AIAssistantDrawer/hooks/timelineReconcile.ts)).
+
+### Changed
+
+- **RCE/SSTI skill: no early give-up on a confirmed sink.** Added a blocking pre-give-up self-check and made the object-graph secret search a single scripted BFS harness (exhaust the queue, depth ≥ 5) instead of hop-by-hop tool calls ([agentic/prompts/rce_prompts.py](agentic/prompts/rce_prompts.py)).
+
+---
+
+## [6.4.0] - 2026-07-30
+
+### Added
+
+- **Scan Timeline is now a first-class part of the Red Zone.** **Recon Delta** and **Scan Scheduler** are top-level tabs next to Graph Map (no longer buried), the version switcher sits in the global header, and the Version Manager is reachable from both. Documented in the new [Scan Timeline](https://github.com/RedAmon/redamon/wiki/Scan-Timeline) wiki page.
+- **Recon Delta overlay polish.** The diff canvas fills its container, the legend moved onto the controls bar with per-state counts and a "Show unchanged" toggle, and the node drawer opens at 50% page width so field-level before/after tables are readable.
+- **Unsaved-changes protection on config forms.** Save/Update buttons stay disabled until you actually change something, and leaving a form with unsaved edits (sidebar/header links, project/user switch, tab change, modal close, browser refresh) now prompts before discarding. Covers the recon Project form, `/settings` tabs, and the LLM provider, MCP, and Tradecraft forms. Fixes the case where applying a recon preset did nothing until you clicked Update.
+
+### Fixed
+
+- **Double discard prompt.** Confirming "leave" on a dirty form could re-show the prompt a second time before navigating; the navigation guard now runs each check exactly once.
+- **Scheduled runs blocked by a busy graph vanished from the run history.** A schedule that fired while a scan or a version activation was in progress was skipped silently, so the operator saw a gap with no explanation. Blocked fires are now recorded as `failed` (or `deferred_ram` under memory pressure) with the reason, and the schedule rolls forward to its next slot.
+- **Activating a version left stale snapshot bytes on the promoted row.** The newly-active version renders from the live graph, so its stored snapshot is now cleared on promotion instead of lingering in Postgres.
+- Recon Delta and Scan Scheduler tables no longer clip at a narrow fixed width.
+
+---
+
+## [6.3.0] - 2026-07-30
+
+### Added
+
+- **Scan Timeline: versioned recon graphs.** Every full scan can now be kept as an immutable **version** instead of overwriting the last one. Starting a second scan asks whether to *create a new version* (the current graph is frozen first) or *overwrite* it; the freeze happens **before** the scan starts and aborts the start if it fails, so a graph is never destroyed unsaved. Past versions are read-only snapshots stored in Postgres — **the Neo4j schema does not change** and old data never re-enters the live graph, so it can never reach the agent. See the new "Scan Timeline" section of [readmes/GRAPH.SCHEMA.md](readmes/GRAPH.SCHEMA.md).
+- **Activate a past version.** Any version with a stored snapshot can be made the live graph the agent, RedZone analytics and partial recon work on: the outgoing graph is frozen from LIVE, the recon graph is cleared (agent AttackChain nodes are *preserved*), the snapshot is restored through the same code path the project import uses, and only then does the current pointer move. A failure mid-restore loses nothing and is simply retriable. Held under a per-project lock that is mutually exclusive with scans, partial recon, agent sessions and the scheduler, in both directions.
+- **Version Manager** — rename, pin, delete and "save current as a version", with retention that trims old unpinned versions (`SCAN_VERSION_RETENTION_KEEP`, default 20).
+- **Recon Delta** — compare any two versions: added / removed / changed assets with per-field old→new, a change scorecard, security lenses (newly exposed ports, new and resolved vulnerabilities, technology drift, certificate changes, new parameters) and a colour-coded graph overlay. Assets are matched across versions by a stable identity key, not by Neo4j ids.
+- **Scan Scheduler** — `once` / `every N minutes` / `cron` (UTC) schedules per project, with a static RAM feasibility check at creation (a schedule that could never be admitted, or that overlaps others beyond the scan pool, is refused with the reason). A worker in the recon-orchestrator polls due schedules and starts them through the *same* path a manual scan uses, so RoE time windows, the hard guardrail and the admission ledger all still apply. If the graph is busy or memory is short it records a deferred run with the reason instead of spawning. Tunable via `SCAN_SCHEDULER_ENABLED` / `SCAN_SCHEDULER_TICK_SECONDS`; both default safely, so no `.env` edit is needed.
+- Project **export/import now round-trip the timeline** (versions with their snapshot bytes, run history, schedules). Imported schedules arrive **disabled**, so importing a project can never resume scanning someone else's target on the old cadence.
+
+### Fixed
+
+- **Malformed cron ranges were silently reinterpreted.** `Number('')` is `0`, so a field like `-5` parsed as `0-5` — a typo becoming a schedule that fires at times the operator never asked for. Open-ended ranges are now rejected ([webapp/src/lib/cron.ts](webapp/src/lib/cron.ts)).
+
+---
+
+## [6.2.7] - 2026-07-30
+
+### Fixed
+
+- **"not enough free memory to start this scan" on an 8 GB host with RAM to spare.** Scan admission charged every scan type the same worst-case 4 GB envelope, and it requires `envelope + OS headroom` free RAM, so an 8 GB Docker Desktop VM needed 6 GB free and no scan of any type could ever start once the core services were up (reported with 3.8 GB free and a partial recon, whose real peak is ~150 MB). Envelopes are now **per scan type** (full recon 2 GB, partial recon 768 MB, gvm 2.5 GB, ai-attack 1 GB, github-hunt / trufflehog 768 MB) and ship in git as [recon_orchestrator/resource_profile.default.json](recon_orchestrator/resource_profile.default.json), merged under the host-specific `resource_profile.json` so a calibrated host still wins. 6.0.2 announced this same right-sizing but only ever applied it to the gitignored, host-local profile, so every fresh clone kept running on the 4 GB placeholder. Malformed/hand-edited profile figures (scalar-where-a-map-belongs, negative, zero, `"768m"` strings, garbage) now fail soft to the built-in table instead of crashing admission or reserving 0 bytes. Covered by [tests/test_resource_governor.py](tests/test_resource_governor.py) (per-type table, three-layer merge, robustness, drift guard across both governor copies and the shipped JSON), [tests/test_admission_ledger.py](tests/test_admission_ledger.py) (the reported 8 GB / 3.8 GB-free case) and [tests/test_scan_envelope_integration.py](tests/test_scan_envelope_integration.py) (full admission path per scan type per host size).
+- **Memory-governor tuning knobs were silently inert.** The recon-orchestrator service has no `env_file`, so a variable only reaches it if listed in its compose `environment:` block. `RECON_JOB_ENVELOPE_MEM`, `OS_HEADROOM_MEM`, `SERVICE_BASELINE_MEM`, `REDAMON_MEM_GOVERNOR`, `RESOURCE_PROFILE_PATH` and the `MEM_*` fractions were documented in `.env.example` but never wired, so a small-host operator following the "lower `RECON_JOB_ENVELOPE_MEM`" advice above (from the docs and the rejection message) saw no effect. Now wired in [docker-compose.yml](docker-compose.yml) alongside the D1 CPU/PID knobs, all passed through empty so unset keeps the safe defaults.
+
+---
+
+## [6.2.6] - 2026-07-29
+
+### Fixed
+
+- **`redamon-agent` container crash-looped on a clean build (issue #161).** The `mcp` dependency was unpinned (only a transitive dep of `langchain-mcp-adapters>=0.1.0`), so a fresh `purge && install` resolved `mcp` up to the new **2.0.0** major, which removed `RequestContext` from `mcp.shared.context`. `langchain-mcp-adapters 0.3.x` still imports that name, so the agent failed at import (`ImportError: cannot import name 'RequestContext' from 'mcp.shared.context'`) and restarted forever. Both packages are now pinned to the known-good pair (`langchain-mcp-adapters==0.3.0`, `mcp==1.28.1`) in [agentic/requirements.txt](agentic/requirements.txt); existing images already on `mcp 1.28.1` were unaffected, which is why the crash only surfaced on clean builds. Operators updating must rebuild the agent image: `docker compose build agent && docker compose up -d agent`.
+
+---
+
+## [6.2.5] - 2026-07-28
+
+### Fixed
+
+- **Terminal and AI Agent hung on "Connecting…" when RedAmon was opened over the LAN (issue #159).** A plain `docker compose up` deploy (no reverse proxy) reached by IP/hostname built the WebSocket URL from the page origin (`ws://<host>:3000/ws/*`), but port 3000 runs no WebSocket server, so both sockets hung forever — only `localhost` worked. The server now injects a runtime routing hint so the browser dials the agent's published port (`ws://<host>:8090/ws/*`) with zero config, while reverse-proxied and single-host deploys keep same-origin routing untouched. Tunable at runtime (no rebuild) via `AGENT_WS_MODE` / `AGENT_WS_PUBLIC_URL`. Covered by [webapp/src/hooks/agentWsUrl.test.ts](webapp/src/hooks/agentWsUrl.test.ts).
+- **Metasploit MCP progress server spammed the kali-sandbox log with `BrokenPipeError` double-tracebacks.** A client polling the progress/session endpoint and disconnecting mid-response left the response writers (`_send_json` and the 404/204 paths) writing to a dead socket, then the error handler wrote a 500 to the same socket and faulted again. All response writes now swallow client-disconnect errors. Covered by [mcp/servers/tests/test_metasploit_progress.py](mcp/servers/tests/test_metasploit_progress.py).
+- **Neo4j authentication error on install/update when the `.env` password disagreed with the volume (issue #160).** The password is baked into the neo4j data volume at first init and ignored thereafter, so a hand-set or rotated `.env` value could mismatch and surface later as a cryptic `AuthenticationRateLimit` lockout. `redamon.sh` now verifies the pinned password against the live volume, clears the rate-limit (restart), and reconciles by rotating the volume to the `.env` value (via `NEO4J_PASSWORD_OLD` or the legacy default), or stops with actionable steps. The insecure `changeme123` fallback is removed from the KB Makefile and the per-service compose files (now fail-closed `${NEO4J_PASSWORD:?}`), and Knowledge Base `make` runs receive the real password from `.env`. Covered by [tests/redamon_secrets_test.sh](tests/redamon_secrets_test.sh).
+
+### Changed
+
+- **TrafficMind capture-proxy config is now DB-driven and hot-reloaded — no more env drift.** The egress guard and body-storage policy were baked into the proxy's env at container spawn, so a bring-up could silently diverge from the saved settings (a stale env kept blocking private lab targets even with the UI toggle off). The DB is now the single source of truth: the orchestrator materialises the settings to a shared file the credential-free proxy hot-reloads within seconds — changes apply live with no restart, any start path converges to the DB, and egress/body edits no longer recreate the proxy. Fail-safe throughout (a missing/invalid config blocks all egress). Covered by [capture_proxy/tests/test_capture_config.py](capture_proxy/tests/test_capture_config.py) and [recon_orchestrator/tests/test_capture_config_reconcile.py](recon_orchestrator/tests/test_capture_config_reconcile.py).
+- **LFI and SSTI skills sharpened (general methodology).** Path-traversal gained a mandatory include-vs-stream sink discriminator and log-poisoning payload hygiene (read the target as data, quote-safe payload, corrupted-log pivot); the RCE/SSTI skill gained a constraint-driven filter-bypass menu for character-restricted template sinks.
+
+---
+
+## [6.2.4] - 2026-07-27
+
+### Added
+
+- **HTTP Request Smuggling attack skill.** A new built-in `http_request_smuggling` class (general CL.TE / TE.CL / TE.TE desync methodology with raw-socket tooling) so the agent can detect and exploit front/back-end request-boundary disagreements. Enabled by default; classification, workflow, and behaviour wired end-to-end and covered by [agentic/tests/test_http_smuggling_skill.py](agentic/tests/test_http_smuggling_skill.py) (including a fairness guard that the skill carries no target-specific hints).
+
+### Changed
+
+- **Exploit-Path Search (LATS) scores each probe by an LLM-assigned response class (24-class taxonomy).** Replaces the coarse `verdict` + `error_class` scoring: a bypassable input filter (e.g. an SSTI blacklist) is now kept alive instead of pruned like a dead endpoint, and each class carries an actionable reflection. Reflection-conditioned expansion then makes the next wave act on that class (mutate the payload, extract from a leaked error, ...) instead of a generic pivot. Covered by [agentic/tests/test_lats_response_class.py](agentic/tests/test_lats_response_class.py).
+- **LATS trees now compound knowledge across a run.** A finished tree passes forward its confirmed LEADS and confirmed-dead `class @ target` pairs (with the one-line lesson), merged and deduped across every prior tree, so a later tree stops re-deriving dead ends instead of inheriting bare tool names. A diagnostic/tooling failure is never recorded as ruled-out. Covered by [agentic/tests/test_lats_cross_tree_digest.py](agentic/tests/test_lats_cross_tree_digest.py).
+- **SQLi and LFI skills sharpened (general methodology).** Blind-oracle stability discipline for boolean/time extraction (re-verify and re-establish a session-bound oracle before trusting extracted characters), and a fixed-path-prefix to code-execution (log-poisoning) pivot for when PHP stream wrappers cannot reach a target file.
+
+### Fixed
+
+- **`execute_curl` disables curl URL globbing (`--globoff`).** curl treats `{ } [ ]` in a URL as glob metacharacters and rejected the request with error 3 (URL malformed) before it ever left the harness, silently killing SSTI/template/array payloads; they now reach the target. Covered by [mcp/tests/test_curl_globoff.py](mcp/tests/test_curl_globoff.py).
+
+---
+
+## [6.2.3] - 2026-07-25
+
+### Fixed
+
+- **Concurrent agent sessions cross-contaminated each other's settings, model, and capture routing.** The agent serves all sessions in one event loop but held per-project settings in a module-global singleton and mutated shared LLM / capture fields on the single orchestrator instance, so the last project to start a turn overwrote them for every other session running at the same time. In practice a project with Exploit-Path Search shadow-mode ON forced OBSERVE-ONLY onto concurrent projects that had it OFF (and vice-versa), and two projects on different models could run on each other's LLM. Settings are now bound per asyncio task via `contextvars` (the module global is kept only as a fallback for readers outside a session task), and the session LLM, the capture-proxy gate (`CAPTURE_PROXY_ENABLED`, now read at tool-execution time), and the neo4j text-to-Cypher LLM are all resolved per session. Covered by [agentic/tests/test_settings_llm_isolation.py](agentic/tests/test_settings_llm_isolation.py) (16 unit / integration / concurrency checks, including the race reproduced on the pre-fix code); no regression across the full agent suite.
+- **Exploit-Path Search (LATS) now drives by default when enabled.** The per-project `agentLatsShadowMode` default was flipped from `true` (observe-only) to `false` (drive) across the Prisma schema, the agent defaults, and the AI Agent Behaviour form, so an enabled search issues probes instead of only building the tree. Existing projects keep their stored value.
+- **Web UI: each project now restores its own agent session.** Selecting a different project from the top dropdown used to leave the previous project's conversation on screen (and route new messages to it), because the open session was tracked globally. It is now remembered per project and restored on switch (a fresh chat when the project has none).
+- **Web UI: a pending "Agent Question" no longer follows you into other sessions.** The question / approval / tool-confirmation modal is live drawer state whose only cross-session reset was skipped during a conversation restore, so an unanswered prompt could persist onto every session opened afterwards. Restoring a conversation now clears those modals and their guard refs before re-arming only that conversation's genuinely-pending prompt.
+- **Web UI: session history shows a loading spinner instead of the previous project's list.** Opening history after a project switch briefly showed the old project's sessions until the fetch finished; the list is now cleared on project change and a spinner is shown while the new project's conversations load.
+
+---
+
+## [6.2.2] - 2026-07-25
+
+### Security
+
+- **Unauthenticated OS command injection (RCE) in the agent `GET /files` endpoint closed (CWE-78).** The in-chat file-download endpoint ([agentic/api.py](agentic/api.py)) read a file inside kali-sandbox by interpolating the untrusted `path` query parameter into a `bash -c` command run through the `kali_shell` MCP tool, guarded only by `os.path.normpath` plus a `/tmp/` prefix check. Neither strips shell metacharacters, so `path=/tmp/x; <cmd>` executed arbitrary commands as root inside kali-sandbox, and the route carried no authentication of its own. On a default `docker compose` / `redamon.sh install` the agent is published on `0.0.0.0:8090`, so this was remotely reachable; the `deploy/single-host` hardened posture already keeps the agent REST surface off the public origin (nginx proxies only the four `/ws/*` paths), so that posture was not internet-exposed, though the endpoint stayed reachable unauthenticated container-to-container. The `path` is now `shlex.quote`d in both `kali_shell` sinks so it is always a single literal argument (neutralising `;`, `|`, backtick, `$(...)`, `&&`, and also repairing legitimate filenames with spaces/parens that the unquoted form had broken), and the route now requires `require_internal_auth_only`; the webapp `/api/agent/files` proxy forwards `internalKeyHeaders()` so the now-authenticated endpoint keeps working ([webapp/src/app/api/agent/files/route.ts](webapp/src/app/api/agent/files/route.ts)). Responsibly disclosed by threatroute66; tracked as [GHSA-vqf8-hfgc-v5cf](https://github.com/samugit83/redamon/security/advisories/GHSA-vqf8-hfgc-v5cf) (CVE pending assignment).
+- Covered by [agentic/tests/test_files_injection.py](agentic/tests/test_files_injection.py) (21 unit/regression checks: a `shlex.split` argument-boundary proof over 11 injection/edge vectors plus real `TestClient` auth enforcement) and [tests/test_files_injection_live.sh](tests/test_files_injection_live.sh) (6 live end-to-end checks against the running agent + kali-sandbox: 401 unauthenticated, benign and spaced-filename downloads, and three injection classes proven inert via marker files), plus a webapp route test asserting the internal key is forwarded. Both suites are proven to fail on the pre-fix code.
+- Operators updating an existing deployment must rebuild both changed images: `docker compose build agent webapp && docker compose up -d agent webapp`.
+
+---
+
+## [6.2.1] - 2026-07-25
+
+### Fixed
+
+- **Fresh install no longer aborts silently (`#157`, `#158`).** On a first-time install the generated `.env` has no `POSTGRES_DB` line, so an unguarded `var="$(grep '^POSTGRES_DB=' ... )"` inside `ensure_auth_secrets` failed under `set -euo pipefail` (grep exits non-zero -> `pipefail` -> `set -e`), killing `./redamon.sh install` right after the auth tokens were generated, before the database passwords were written. `status`/`up` then failed with `POSTGRES_PASSWORD must be set` from the fail-closed compose guards. This was not OS-specific; the "Arch Linux" and "Kali Linux" reports were the same fresh-install bug. All env reads now go through a helper that can never return non-zero, and a regression test exercises the install path under `set -e`.
+
+---
+
+## [6.2.0] - 2026-07-23
+
+### Added
+
+- **Exploit-Path Search (LATS).** An opt-in, value-guided tree search over executed exploit probes, running as a single hook inside the think node (same model, no new graph node). It activates during exploitation when the agent finds two or more credible attack paths, fans them out, scores each probe by how close it got to a foothold, concentrates the budget on the highest-value line via UCT, and prunes WAF/403 dead ends. Off by default and shadow-mode by default (builds/streams the tree without driving); every knob (budget, depth, branch width, activation sensitivity, exploration-vs-focus, prune floor, node cap) is per-project in AI Agent Behaviour. Live tree card in the agent drawer plus an expandable React Flow modal with per-node inspector and replay. Operator guide in the [Exploit-Path Search (LATS) wiki page](https://github.com/samugit83/redamon/wiki/Exploit-Path-Search-LATS); architecture in [readmes/README.AGENTIC_SYSTEM.md](readmes/README.AGENTIC_SYSTEM.md#exploit-path-search-lats).
+
+---
+
+## [6.1.1] - 2026-07-21
+
+### Added
+
+- **Granular per-family body storage for TrafficMind.** Each captured body is now routed by content-type family (text, JSON, script, image, font, video, audio, document, archive, binary) to one of four policies: `auto` (size-based), `inline` (database column), `disk` (offloaded blob), or `meta` (drop the bytes, keep only size + sha256). A new **Max store (MB)** ceiling drops oversized bodies to metadata regardless of policy, and request vs response bodies can be kept independently. The shipped **Recommended** preset keeps text / JSON / scripts, drops media noise (images, fonts, video, audio) as `meta`, and offloads leak-worthy downloads (documents, archives, binaries) to disk. Fonts and images mislabeled as `application/octet-stream` are reclassified by filename extension.
+
+### Changed
+
+- **TrafficMind settings moved to the TrafficMind page.** The admin-only settings now open from a **Settings** button on the `/traffic` toolbar in a scrollable modal, instead of the System section of Global Settings. Every control saves automatically the moment you change it (number fields when you click away), persisting only the changed field.
+
+### Fixed
+
+- **A malformed numeric capture env no longer kills capture.** `CAPTURE_MAX_STORE_MB` / `CAPTURE_PROXY_MAX_BODY_KB` now fall back to their defaults instead of crash-loading the proxy addon, which previously stopped all capture silently.
+
+---
+
+## [6.1.0] - 2026-07-19
+
+### Added
+
+- **TrafficMind: engagement-scoped HTTP traffic capture.** A built-in, credential-free man-in-the-middle proxy sits between every offensive tool and its target, records the full request/response of each HTTP transaction, tags it with who produced it (project / user / run / tool via a signed `X-Redamon-Ctx` HMAC context tag), and stores it in Postgres through a trusted, INSERT-only ingest worker. It is Burp-style HTTP history that turns on with a toggle, attributes every request to its source, and is queryable by both the operator and the AI agent. Off by default, two-level gate (global master switch + per-project routing), SSRF egress guard with DNS-rebinding IP pin, secret redaction, passive signal detection (reflected params, missing security headers, cookie-flag issues), content-addressed body offload, CSV/JSON export, and ref-counted body GC. A new **TrafficMind** view in the top navigation exposes the corpus as a paginated, filterable table with a request/response detail drawer. Full architecture in [readmes/README.TRAFFIC.md](readmes/README.TRAFFIC.md); operator guide in the [TrafficMind wiki page](https://github.com/samugit83/redamon/wiki/TrafficMind).
+- **Ten `proxy_*` agent tools over the captured corpus.** Eight read-only analysis tools (`proxy_search`, `proxy_get`, `proxy_sitemap`, `proxy_params`, `proxy_grep`, `proxy_diff`, `proxy_to_curl`, `proxy_query`) turn the traffic history into an interactive attack loop, and two active tools (`proxy_replay`, `proxy_fuzz`) resend or Intruder-style fuzz a captured request. All ten are strictly tenant-scoped (tenant from ContextVars, never tool args; every WHERE hard-injects `project_id` + `user_id`), `proxy_query` is a constrained allowlisted query builder with no raw-SQL surface. The two active tools are host-pinned to their origin (no scope/SSRF pivot), re-captured with `isReplay` / `originId` lineage, danger-flagged, phase-gated (exploitation / post-exploitation only), and stealth-restricted (`proxy_fuzz` forbidden in stealth).
+- **Eight agent HTTP tools routed through the capture proxy** (`execute_curl`, `execute_httpx`, `execute_playwright`, `execute_nuclei`, `execute_katana`, `execute_ffuf`, `execute_arjun`, `execute_wpscan`), mirroring the recon pipeline so the agent's own crawl/fuzz/scan traffic is captured, searchable, and replayable. Routing fails open: if the proxy is enabled but unreachable, tools run direct with no tag and no scan failure.
+
+---
+
+## [6.0.3] - 2026-07-19
+
+### Added
+
+- **Per-provider reasoning effort for OpenAI-compatible (Ollama) providers.** Global Settings -> LLM Providers now exposes an opt-in control (`low`/`medium`/`high`/`max`) forwarded as `reasoning_effort`. Left disabled it sends nothing, preserving the model's default thinking behavior.
+
+### Fixed
+
+- **Reasoning on a non-thinking model no longer breaks the run.** Such models reject `reasoning_effort` with a permanent 400; `retry_llm_call` now drops the param and retries once, mirroring the existing `temperature` self-heal.
+- **Truncated LLM JSON decisions are recovered.** A conservative scanner closes only unambiguous trailing `}`/`]`, so a decision cut off at the token limit no longer fails the step.
+- **New queries no longer replay the previous turn's thinking and tool events.** Transient streaming state is cleared when a query merges into an existing session checkpoint.
+
+---
+
+## [6.0.2] - 2026-07-15
+
+### Fixed
+
+- **Orchestrator no longer freezes during parallel/long scans.** Synchronous Docker calls on the single event loop (status polls, scan spawns, and a per-log-line `container.reload()`) are moved onto dedicated thread pools and the liveness check is throttled, so health checks, status polls, and new scan starts stay responsive even during a GraphQL scan plus many parallel partial recons. Covers recon, partial recon, GVM, GitHub-hunt, and TruffleHog.
+- **Client-side crash after starting a scan.** The memory governor's structured rejection payload was forwarded as an object and rendered as a React child ("Objects are not valid as a React child"), taking the whole page down. All scan start routes now normalize it to a string via a shared helper, and a new root `global-error.tsx` boundary catches any other render error instead of white-screening.
+- **False "not enough RAM" scan rejections.** Every scan reserved a flat 4 GB envelope (~26x the measured ~150 MB peak), so a few parallel partial recons exhausted the reserved budget while 10+ GB was still free. Envelopes right-sized: partial recon 512 MB, full recon 1.5 GB.
+- **Webapp requests to a hung orchestrator no longer hang.** `orchestratorFetch` now applies a default timeout (SSE log streams exempt), so a stalled backend surfaces a clean error instead of a 60s hang.
+
+### Changed
+
+- Default concurrent-scan ceilings raised from 10/20 to 30/30 (`RECON_MAX_CONCURRENT_PER_USER`, `RECON_MAX_CONCURRENT_GLOBAL`).
+
+---
+
+## [6.0.1] - 2026-07-14
+
+### Fixed
+
+- **Browser -> agent WebSocket fallback no longer hardcodes a public `:8090`.** When `NEXT_PUBLIC_AGENT_WS_URL` is not baked into the webapp build, the four WS hooks (chat `/ws/agent`, Kali terminal, both cypherfix sockets) previously fell back to `ws://<host>:8090/ws/...`, which bypasses the nginx single-origin funnel and, in a hardened deploy where the agent port is loopback-bound, is unreachable from the browser (Kali Terminal stuck on "Connecting to kali-sandbox..." forever). The fallback now reuses the current page origin (`host[:port]`) for any non-localhost host, so traffic flows through whatever reverse proxy serves the page; `localhost`/`127.0.0.1` still target the agent on `:8090` for local dev. This is defense-in-depth behind the [6.0.0] build fix that bakes `NEXT_PUBLIC_AGENT_WS_URL` from the deploy overlay.
+- The four hooks now share a single tested helper, [webapp/src/hooks/agentWsUrl.ts](webapp/src/hooks/agentWsUrl.ts) (`buildAgentWsUrl`), replacing four copies of the URL logic. Covered by a regression suite ([webapp/src/hooks/agentWsUrl.test.ts](webapp/src/hooks/agentWsUrl.test.ts)) that asserts no WS path ever emits `:8090` on a proxied host.
+
+---
+
+## [6.0.0] - 2026-07-12
+
+### Security
+
+- **STRIDE remediation and threat model complete.** With wave 2 shipped ([5.5.0]), the STRIDE pass over RedAmon is closed: every enumerated threat is either remediated (fail-closed) or an explicitly accepted, documented residual. The threat model is finalized in [internal/security/README.TM.STRIDE.md](internal/security/README.TM.STRIDE.md), with the system-level view in [readmes/README.TM.SYSTEM_OVERVIEW.md](readmes/README.TM.SYSTEM_OVERVIEW.md).
+- **Consolidated security posture** published in [readmes/README.SECURITY_POSTURE.md](readmes/README.SECURITY_POSTURE.md) - a single reference for the enforced controls (auth, tenant isolation, fail-closed secrets, WS ticketing, rate/spend limits, audit logging), the trust boundaries, and the accepted residuals with their rationale.
+
+### Added
+
+- **Single-host deploy pipeline** under [deploy/single-host/](deploy/single-host/): a one-command `./deploy.sh init` that provisions and hardens a fresh host end to end (repo checkout, `redamon.sh` install, host tuning). Configuration is a single deploy-time `.env` with four public-access modes (`https-domain` / `https-ip` / `http-domain` / `http-ip`), TLS via Let's Encrypt / provided / self-signed, and defense-in-depth host hardening: nginx access gate + ufw allow-lists, key-only SSH, fail2ban, unattended security upgrades, and per-run shredding of the remote secrets. Idempotent `install` / `update` / `dev` flows converge to the same fully-enforced state.
+
+---
+
+## [5.5.0] - 2026-07-12
+
+### Security
+
+- **STRIDE remediation wave 2 - 22 threats closed, each an independently-verified, provably non-breaking commit** (plan: [internal/security/REMEDIATION_PLAN.WAVE2.md](internal/security/REMEDIATION_PLAN.WAVE2.md)). Every fail-open control now fails **closed** while staying non-breaking for real installs (all the required secrets already auto-generate via `redamon.sh`).
+  - **S9 / S5** - the Kali MCP bearer middleware and the tunnel-manager `:8015` now **reject** when their token is unset instead of serving everyone; no unauthenticated fallback on wrapper/import error ([mcp/servers/_auth_middleware.py](mcp/servers/_auth_middleware.py), [mcp/servers/run_servers.py](mcp/servers/run_servers.py), [mcp/servers/tunnel_manager.py](mcp/servers/tunnel_manager.py)).
+  - **S13** - default DB credentials are **fail-closed** in compose (`${VAR:?}`), and `ensure_db_secrets` now **rotates** an already-initialised default volume in place (ALTER the live DB first, then pin `.env`; Community-safe Neo4j `ALTER CURRENT USER`), fail-safe on error ([docker-compose.yml](docker-compose.yml), [redamon.sh](redamon.sh)).
+  - **S2 / S3 / S4** - `/ws/agent`, `/ws/kali-terminal`, and both `/ws/cypherfix-*` sockets require a signed ws-ticket + a server-side same-origin check; identity is bound from verified claims, not the self-asserted frame ([agentic/websocket_api.py](agentic/websocket_api.py), [agentic/api.py](agentic/api.py), [agentic/ws_ticket.py](agentic/ws_ticket.py), [agentic/cypherfix_triage/websocket_handler.py](agentic/cypherfix_triage/websocket_handler.py), [agentic/cypherfix_codefix/websocket_handler.py](agentic/cypherfix_codefix/websocket_handler.py) + the KaliTerminal/cypherfix hooks).
+  - **S8 / I8 / D7 / R12** - `/graph/exec` and `/emergency-stop-all` now require `require_internal_auth`; the Kali worker presents the scoped `SCANNER_API_KEY`; `apoc.atomic.*` added to the write-block; body-identity is dual-mode (logged) pending the R12 enforce wave ([agentic/api.py](agentic/api.py), [mcp/servers/redagraph.py](mcp/servers/redagraph.py), [graph_db/tenant_filter.py](graph_db/tenant_filter.py)).
+  - **E1** - the docker-broker now gates operate-on-existing verbs (exec/attach/kill/archive/...) to broker-owned containers via a marker label + upstream inspect, and scopes `GET /containers/json` to owned - closing the exec-into-infra → host-root pivot ([docker_broker/broker.py](docker_broker/broker.py)).
+  - **R1 / R2 / R5 / S11 / S12** - append-only `AuditLog`/`ActAsAudit` tables + nullable actor columns; act-as and auth events (login success/failure/logout, source IP) audited; in-memory per-account+per-IP login lockout (429 + `Retry-After`); the session cookie's `Secure` flag is now decided in-app from `x-forwarded-proto` ([webapp/prisma/schema.prisma](webapp/prisma/schema.prisma), [webapp/src/lib/audit.ts](webapp/src/lib/audit.ts), [webapp/src/lib/loginThrottle.ts](webapp/src/lib/loginThrottle.ts), [webapp/src/lib/cookieSecurity.ts](webapp/src/lib/cookieSecurity.ts), auth routes).
+  - **D3 / D10** - global + per-user concurrent-scan ceilings at admission (released on every termination path); project-import and agent `fs_extract` zip/tar/gz decompression caps ([recon_orchestrator/admission_ledger.py](recon_orchestrator/admission_ledger.py), [webapp/src/app/api/projects/import/route.ts](webapp/src/app/api/projects/import/route.ts), [agentic/workspace_fs.py](agentic/workspace_fs.py)).
+  - **I4 / I5** - harvested secret values no longer printed to github-hunt stdout; a log redaction filter scrubs token shapes from every agent handler, the LLM-provider test returns a generic error, and the leaked `codefix.log` PAT was purged (rotate it in GitHub) ([github_secret_hunt/github_secret_hunt.py](github_secret_hunt/github_secret_hunt.py), [agentic/logging_config.py](agentic/logging_config.py), [agentic/api.py](agentic/api.py)).
+  - **T3 / I7** - deploy patches are sha256-verified and fatal-on-failure (the secure-cookie and cypherfix-ws-origin patches were folded into the base app and dropped); the remote `deploy.env` + `cert/` are shred+removed on run exit ([deploy/single-host/deploy.sh](deploy/single-host/deploy.sh)).
+- New optional override knobs, all with **safe generous defaults** so unset fails safe to a real limit: `RECON_MAX_CONCURRENT_GLOBAL` (20), `RECON_MAX_CONCURRENT_PER_USER` (10), `LOGIN_MAX_ATTEMPTS` (5), `LOGIN_LOCKOUT_SECONDS` (900), `PROJECT_IMPORT_MAX_*`, `FS_EXTRACT_MAX_*`, `TRUST_PROXY`. No new secret is introduced. `install` and `update` converge to the same fully-enforced state (S13 rotates a legacy-default volume automatically on update).
+- Residuals accepted for this wave (documented in the plan risk register): R12 deep ticket-binding through terminal→redagraph deferred (endpoint is authenticated, tenant still body-derived); S5 loopback rebind dropped in favor of fail-closed bearer (would break the cross-container webapp caller); `/agent-session/stop` left unauthenticated. Release gate: [tests/run_security_remediation_suite.sh](tests/run_security_remediation_suite.sh) (all wave-2 suites + the live S6/I1 E2E green).
+
+---
+
+## [5.4.0] - 2026-07-10
+
+### Security
+
+- **Sequenced STRIDE hardening wave (T15, T17, D3, D1, T1/T2, S2/E2, S3/E6).** Each fix verified before advancing (unit + regression + exploit-repro + live run):
+  - **T15** - KB feeds pinned to immutable upstream commits + per-feed sha256 (fail-closed), NVD response-schema validation, pinned embedder/reranker revisions ([knowledge_base/curation/pins.py](knowledge_base/curation/pins.py)).
+  - **T17** - recon (and Kali) image build pulls pinned to commits/tags; a moved pin now fails the build loudly ([recon/Dockerfile](recon/Dockerfile), [recon/requirements.txt](recon/requirements.txt)).
+  - **D3** - the agent's 9 billed-LLM endpoints now require `X-Internal-Key`/`SCANNER_API_KEY` (constant-time) + token-bucket rate limit + per-user daily spend cap ([agentic/llm_guard.py](agentic/llm_guard.py)).
+  - **D1** - per-container CPU + PID caps on all scan spawns and always-on services; `BROKER_TOOL_PIDS` default 0→512 ([recon_orchestrator/container_manager.py](recon_orchestrator/container_manager.py), [docker-compose.yml](docker-compose.yml)).
+  - **T1/T2** - the docker-broker enforces bind **mode**: source-tree binds must be `:ro`, read-write only under `ALLOWED_RW_PREFIXES` ([docker_broker/broker.py](docker_broker/broker.py)).
+  - **S2/E2** - webapp internal-key is constant-time + allowlist-scoped (log-only, `INTERNAL_KEY_ALLOWLIST_ENFORCE` to enforce); user-CRUD writes require an admin session, so a leaked key can no longer mint an admin ([webapp/src/middleware.ts](webapp/src/middleware.ts), [webapp/src/lib/session.ts](webapp/src/lib/session.ts)).
+  - **S3/E6** - scan containers carry a scoped `SCANNER_API_KEY` (settings/projects GET + agent `/llm/*` only) instead of the master key, closing the admin-mint / key-harvest / control-plane escalation ([recon_orchestrator/container_manager.py](recon_orchestrator/container_manager.py), [redamon.sh](redamon.sh)).
+- **I2/I3** (plaintext secrets at rest) accepted as a documented residual (loopback DBs, single-operator local host). Threat-model status in [internal/security/README.TM.STRIDE.md](internal/security/README.TM.STRIDE.md); release gate in [tests/run_security_remediation_suite.sh](tests/run_security_remediation_suite.sh). No schema change; `SCANNER_API_KEY` auto-generated by `install`/`update`.
+
+---
+
+## [5.3.5] - 2026-07-10
+
+### Security
+
+- **Per-user access control (BOLA) across the webapp - every data route now scoped to the authenticated owner (completes I1; closes S15/I20/E15)** ([webapp/src/lib/access.ts](webapp/src/lib/access.ts), [webapp/src/lib/session.ts](webapp/src/lib/session.ts), [webapp/src/lib/auth.ts](webapp/src/lib/auth.ts), [webapp/src/app/api/auth/act-as/route.ts](webapp/src/app/api/auth/act-as/route.ts), [webapp/src/providers/ProjectProvider.tsx](webapp/src/providers/ProjectProvider.tsx)). RedAmon's login is real (HS256 JWT in an httpOnly cookie) but **~126 of 163 API routes derived "which user/project" from a client-supplied value** (`?userId=`, body `userId`, or the `[id]`/`[projectId]` path param) and never checked the caller owned the resource - so any logged-in user could read or mutate another user's projects, graph, conversations, scans, remediations, reports, presets, workspace files, and settings by substituting an id, and an admin "simulating" a user X could still reach a **different** user Y's data by pasting a URL (the operator-reported impersonation bug). A single trust core now scopes every request to an **effective user** (`getEffectiveUser`): a standard user is always their own id (any impersonation input ignored); an admin is their own id unless actively simulating X via a signed httpOnly `redamon-act-as` cookie set by the new admin-only `POST/DELETE /api/auth/act-as` (there is no "see everything" mode). Reusable guards (`guardProject`, `requireProjectAccess`, `requireConversationAccess`, `requireProjectScopedResource`, `requireUserAccess`, `ownerScope`) enforce ownership on every scan / analytics / workspace / project / conversation / remediation / report / graph-view / preset / user-scoped route, with an `X-Internal-Key` carve-out so the agent (chat persistence), cypherfix (remediations), and scanners keep working. Cross-user access is reported as **404** (anti-enumeration); enforcement is **on by default** (fail-closed, opt-out via `ACCESS_ENFORCE=0` for a log-only phase). Admin impersonation is now server-enforced end-to-end: the client sets the act-as cookie before switching and reconciles it on load, the agent WebSocket ticket binds the **effective** user (so the agent acts as the simulated user, not the admin), and logout clears the cookie. Also **completes STRIDE I1** - the `?internal=true` cleartext-secret unmask that survived on the single-item `settings`, `tradecraft-resources[/[resourceId]]`, and `llm-providers/[providerId]` routes is now header-gated + ownership-checked, so a logged-in user can no longer read another user's OSINT keys / GitHub token / tunnel credentials. Webapp-only change: **no schema migration, no new secret** (the act-as cookie reuses `AUTH_SECRET`), and **no `docker-compose.yml` change**, so an existing operator's `./redamon.sh update` rebuilds only the webapp image and converges to the fully-enforced state in one run (admins hard-refresh once to load the new client).
+- Covered by unit + integration + component tests (`webapp/src/lib/access.test.ts`, [access.composition.test.ts](webapp/src/lib/access.composition.test.ts) - the full impersonation chain against the real resolver, `session.effective.test.ts`, `session.userAccess.test.ts`, `auth.actAs.test.ts`, [ProjectProvider.test.tsx](webapp/src/providers/ProjectProvider.test.tsx), plus per-resource BOLA exploit-repros for projects/graph/export/purge/conversations/remediations/agent-files/ws-ticket) and an authenticated **two-user live E2E** ([tests/test_e2e_bola_live.sh](tests/test_e2e_bola_live.sh)) that seeds two standard users + an admin and asserts 40 checks - cross-user blocked, owner path still works, and admin-simulating-A-pastes-B → blocked. Threat-model status updated in [internal/security/README.TM.STRIDE.md](internal/security/README.TM.STRIDE.md); the authorization model is documented in [readmes/README.WEBAPP.md](readmes/README.WEBAPP.md).
+
+---
+
+## [5.3.4] - 2026-07-10
+
+### Changed
+
+- **Built-in attack-skill prompt hardening — SSTI engine-fingerprinting, SQLi objective-triage + auth-bypass-first, and vulnerability-class → skill routing** ([agentic/prompts/rce_prompts.py](agentic/prompts/rce_prompts.py), [agentic/prompts/sql_injection_prompts.py](agentic/prompts/sql_injection_prompts.py), [agentic/prompts/classification.py](agentic/prompts/classification.py)). The **RCE / SSTI** skill now fingerprints the template engine before concluding "no SSTI": it teaches that sandboxed / logic-less engines (Django templates, Handlebars, Mustache, Liquid, Go `text/template`) do **not** evaluate the `{{7*7}}` arithmetic canary, so a non-`49` result is not evidence the target is safe — confirm instead via **context disclosure** (`{% debug %}` / reading a variable already in the render context), and drive **deferred / stateful render sinks** (multi-step wizards, template-generated emails / PDFs / JS) to their final render before abandoning the class. The **SQL injection** skill gains an **objective-triage gate** (route by *where the target lives* — a DB row → boolean/UNION extraction; a filesystem artifact or code-execution goal → `LOAD_FILE` / `INTO OUTFILE` / an app-level file-upload pivot, not char-by-char extraction) and an **auth-bypass-first** discipline on login forms (sweep every injectable field × multiple payload shapes for a bypass *before* any blind extraction, since login handlers frequently run more than one query and a single failed comment payload does not prove bypass impossible), with an anti-deadlock note bounding blind extraction. A generic **vulnerability-class → housing-skill routing map** lets the agent reach the right skill when a class has no dedicated module (template-injection / expression-language / deserialization / command-injection → `rce`, LFI / directory-traversal → `path_traversal`, etc.) instead of stalling on an unrecognised skill name. All edits are generic, session-agnostic pentest tradecraft.
+
+---
+
+## [5.3.3] - 2026-07-07
+
+### Security
+
+- **STRIDE hardening pass across the agent, recon, webapp, and tunnel surfaces.** SSRF egress guards reject loopback / RFC-1918 / link-local / cloud-metadata / CGNAT destinations on tradecraft-crawl fetches and redirects ([agentic/orchestrator_helpers/fetch_guard.py](agentic/orchestrator_helpers/fetch_guard.py), **I18**) and on URLs probed from a target's JavaScript ([recon/main_recon_modules/ip_filter.py](recon/main_recon_modules/ip_filter.py), **I14**). The agent WebSocket now requires a short-lived HS256 ticket that binds operator identity to `(projectId, sessionId)`, signed with a dedicated secret ([agentic/ws_ticket.py](agentic/ws_ticket.py), [webapp/src/lib/auth.ts](webapp/src/lib/auth.ts), **S6**). Tunnels activate only when explicitly enabled by the operator, and `/tunnel/configure` calls to kali-sandbox carry `TUNNEL_AUTH_TOKEN` so a rogue container can't drive `:8015` ([webapp/src/app/api/users/[id]/settings/route.ts](webapp/src/app/api/users/[id]/settings/route.ts), [mcp/servers/tunnel_manager.py](mcp/servers/tunnel_manager.py), **I19**/**S14**). Covered by new SSRF, ws-ticket, tunnel-gating, session-stop, and skill-switch tests, aggregated by [tests/run_security_remediation_suite.sh](tests/run_security_remediation_suite.sh).
+
+---
+
+## [5.3.2] - 2026-07-06
+
+### Fixed
+
+- **Recon graph writes silently broken on Windows (`cannot import name 'Neo4jClient' from 'graph_db' (unknown location)`)** ([recon_orchestrator/container_manager.py](recon_orchestrator/container_manager.py)). Every spawned scan container (recon / partial-recon / gvm / github-hunt / trufflehog) bind-mounts the host `graph_db/` package over `/app/graph_db`, deriving its host path as the sibling of the recon source via `Path(recon_path).parent / "graph_db"`. The orchestrator always runs Linux, so `PurePosixPath.parent` treats a Windows-style Docker `Source` (`C:\Users\...\recon`, as Docker Desktop reports it when the repo lives on the Windows filesystem) as a single path component and collapses it to the **relative** string `graph_db`. Docker Desktop then materializes that non-existent source as an **empty directory**, so Python imports `graph_db` as a PEP 420 namespace package with no `__init__.py` and every graph read/clear/update in the recon pipeline fails with the `(unknown location)` `ImportError` — the graph is never cleared and no recon nodes are ever written (agent-side writes still worked because the `agent` container bakes `graph_db` into its image). Replaced the five fragile derivations with a separator-aware `sibling_host_path()` helper that strips the final component on either `/` or `\`, yielding a real absolute host path on Windows while producing byte-identical output to the old code on Linux/macOS (zero behavior change there). Fixes apply automatically via `./redamon.sh update` (volume-mounted source, restart-only — no rebuild). Covered by [tests/test_sibling_host_path.py](tests/test_sibling_host_path.py), which imports the shipped function, pins the cross-platform output, and reproduces + guards against the exact Windows regression.
+
+---
+
+## [5.3.1] - 2026-07-05
+
+### Security
+
+- **Kali MCP surface hardening — authenticate + loopback-bind the offensive tool servers** ([docker-compose.yml](docker-compose.yml), [mcp/servers/_auth_middleware.py](mcp/servers/_auth_middleware.py), [mcp/servers/run_servers.py](mcp/servers/run_servers.py), [agentic/tools.py](agentic/tools.py), [redamon.sh](redamon.sh)). Closes a responsibly-disclosed unauthenticated-RCE surface (STRIDE **S10**/**I9**, partial **E1**): the Kali MCP servers (`8000/8002/8003/8004/8005`), progress streams (`8013/8014`), tunnel-manager (`8015`) and ngrok API (`4040`) — plus the datastores (`5432/7474/7687`) — are now published on `127.0.0.1` only. The container still binds `0.0.0.0` inside its network namespace, so the agent reaches every server over the internal `redamon` bridge unchanged, but a LAN/remote client can no longer reach the tool surface. A generated `MCP_AUTH_TOKEN` is now required as `Authorization: Bearer` on every MCP SSE request (pure-ASGI middleware server-side, existing `mcp_registry` `BearerAuth` plumbing client-side); it fails open with a warning only when the token is unset, so token-less dev stacks keep working. `4444` (reverse-shell catcher) is intentionally left routable for direct/no-tunnel reverse shells.
+- **Datastore default-credential hardening (STRIDE S13)** ([redamon.sh](redamon.sh)). `ensure_db_secrets` generates strong `POSTGRES_PASSWORD`/`NEO4J_PASSWORD` on a **fresh** install (before the data volumes initialise) and **warns without rewriting** on an existing install still on the compose default (rewriting would break auth against the already-initialised volume). Combined with the loopback bind of `5432/7474/7687`, the "foothold → default-credentialed DB on the shared bridge" path is closed.
+- Covered by [tests/redamon_secrets_test.sh](tests/redamon_secrets_test.sh), [tests/test_port_bindings.sh](tests/test_port_bindings.sh), [mcp/servers/tests/test_auth_middleware.py](mcp/servers/tests/test_auth_middleware.py), [agentic/tests/test_system_mcp_auth.py](agentic/tests/test_system_mcp_auth.py), [tests/test_exploit_blocked.sh](tests/test_exploit_blocked.sh), aggregated by [tests/run_security_remediation_suite.sh](tests/run_security_remediation_suite.sh). Threat-model status updated in [internal/security/README.TM.STRIDE.md](internal/security/README.TM.STRIDE.md).
+- Reported responsibly by Kavin Kumar ([@kavinkumar0619](https://github.com/kavinkumar0619)); tracked as [GHSA-g49p-36p7-q46x](https://github.com/samugit83/redamon/security/advisories/GHSA-g49p-36p7-q46x) (CVE pending assignment).
+
+---
+
 ## [5.3.0] - 2026-07-04
 
 ### Added

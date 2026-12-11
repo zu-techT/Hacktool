@@ -47,6 +47,26 @@ stop and inform the user honestly — do NOT proceed with noisy techniques.
 ### execute_jsluice -- NO RESTRICTIONS
 - Passive local file analysis only. No network traffic. Use freely.
 
+### execute_osv_scanner -- NO RESTRICTIONS
+- Offline lookup against a local vulnerability database. Sends NO traffic to the
+  target and makes no network calls at all. Use freely.
+
+### execute_guarddog -- RESTRICTED
+- Sends NO traffic to the target, so it does not expose the engagement to the
+  target's monitoring. It DOES download the package archive from the public
+  registry (npmjs.org, PyPI, ...), which is attributable to your egress IP.
+- ALLOWED: triaging a small number of packages that a passive check already
+  flagged as suspicious.
+- FORBIDDEN: sweeping a whole dependency set, which produces a burst of registry
+  downloads. Use execute_osv_scanner (fully offline) for bulk checks instead.
+
+### proxy_brain — RESTRICTED
+- The read/decode side of `redamon` (search/get/sitemap/params/grep/diff/query/decode/jwt) is passive — use freely.
+- FORBIDDEN in stealth: `redamon.fuzz(...)` and `redamon.batch(...)`, and any loop that calls `redamon.replay(...)` more than once — a payload sweep or rapid-fire replay is inherently noisy.
+- ALLOWED: a SINGLE targeted `redamon.replay(...)` (one request) to confirm one finding.
+- `redamon.browser(...)` renders a full page (many sub-requests): FORBIDDEN in stealth except a SINGLE `.goto` + read to confirm one client-side finding. No click/eval loops, no crawling multiple routes.
+- The per-session send budget still applies and the server will refuse once it is exhausted; stay far below it in stealth.
+
 ### execute_curl — RESTRICTED
 - Single targeted requests ONLY (one URL per invocation)
 - MUST include a realistic User-Agent header (`-H 'User-Agent: Mozilla/5.0 ...'`)

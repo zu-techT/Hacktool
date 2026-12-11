@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -8,11 +11,13 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     const result = await session.run(
       `MATCH (t:Technology {project_id: $pid})-[:HAS_KNOWN_CVE]->(c:CVE)
@@ -20,6 +25,7 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (svc:Service {project_id: $pid})-[:USES_TECHNOLOGY]->(t)
        OPTIONAL MATCH (p:Port {project_id: $pid})-[:HAS_TECHNOLOGY]->(t)
        OPTIONAL MATCH (ex:ExploitGvm {project_id: $pid})-[:EXPLOITED_CVE]->(c)
+         WHERE ${notMuted('ex')}
        WITH t,
             collect(DISTINCT c.id)            AS cveIds,
             collect(DISTINCT toFloat(c.cvss)) AS cvssVals,
@@ -45,9 +51,10 @@ export async function GET(request: NextRequest) {
               size(baseurlsClean)                 AS baseUrlCount,
               size(ipsClean)                      AS ipCount,
               sevClean                            AS severities,
-              cveIds[0..5]                        AS topCveIds
+              cveIds[0..5]                        AS topCveIds,
+              t.updated_at                        AS updatedAt
        ORDER BY kevCount DESC, maxCvss DESC, cveCount DESC
-       LIMIT 500`,
+       LIMIT ${rowCap()}`,
       { pid: projectId }
     )
 
@@ -61,6 +68,7 @@ export async function GET(request: NextRequest) {
       ipCount: toNum(r.get('ipCount')),
       severities: (r.get('severities') as string[]) || [],
       topCveIds: (r.get('topCveIds') as string[]) || [],
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     return NextResponse.json({ rows, meta: { totalRows: rows.length } })

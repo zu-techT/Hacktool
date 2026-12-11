@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -8,11 +11,13 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     const result = await session.run(
       `MATCH (ep:Endpoint {project_id: $pid})
@@ -21,6 +26,7 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
        OPTIONAL MATCH (ep)-[:HAS_VULNERABILITY]->(v:Vulnerability)
          WHERE v.source IN ['graphql_scan','graphql_cop']
+           AND ${notMuted('v')}
        RETURN ep.full_url                             AS endpointUrl,
               ep.path                                 AS path,
               bu.url                                  AS baseUrl,
@@ -40,12 +46,13 @@ export async function GET(request: NextRequest) {
               ep.graphql_last_error                   AS lastError,
               ep.sensitive_fields_sample              AS sensitiveFieldsSample,
               collect(DISTINCT coalesce(v.vulnerability_type, v.graphql_cop_key, v.title)) AS vulnTypes,
-              collect(DISTINCT v.severity)            AS vulnSeverities
+              collect(DISTINCT v.severity)            AS vulnSeverities,
+              ep.updated_at                           AS updatedAt
        ORDER BY
          CASE WHEN ep.graphql_introspection_enabled = true THEN 0 ELSE 1 END,
          CASE WHEN ep.graphql_graphiql_exposed = true THEN 0 ELSE 1 END,
          ep.graphql_mutations_count DESC
-       LIMIT 500`,
+       LIMIT ${rowCap()}`,
       { pid: projectId }
     )
 
@@ -70,6 +77,7 @@ export async function GET(request: NextRequest) {
       sensitiveFieldsSample: r.get('sensitiveFieldsSample') as string | null,
       vulnTypes: ((r.get('vulnTypes') as string[]) || []).filter(Boolean),
       vulnSeverities: ((r.get('vulnSeverities') as string[]) || []).filter(Boolean),
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     return NextResponse.json({ rows, meta: { totalRows: rows.length } })

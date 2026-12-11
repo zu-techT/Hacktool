@@ -10,6 +10,7 @@ import { WORKFLOW_TOOLS } from './workflowDefinition'
 import { SubdomainDiscoverySection } from '../sections/SubdomainDiscoverySection'
 import { UrlscanSection } from '../sections/UrlscanSection'
 import { ShodanSection } from '../sections/ShodanSection'
+import { OriginDiscoverySection } from '../sections/OriginDiscoverySection'
 import { OsintEnrichmentSection } from '../sections/OsintEnrichmentSection'
 import { NaabuSection } from '../sections/NaabuSection'
 import { MasscanSection } from '../sections/MasscanSection'
@@ -27,6 +28,7 @@ import { ArjunSection } from '../sections/ArjunSection'
 import { ResourceEnumAiSection } from '../sections/ResourceEnumAiSection'
 import { AiSurfaceReconSection } from '../sections/AiSurfaceReconSection'
 import { JsReconSection } from '../sections/JsReconSection'
+import { SupplyChainReconSection } from '../sections/SupplyChainReconSection'
 import { NucleiSection } from '../sections/NucleiSection'
 import { GraphqlScanSection } from '../sections/GraphqlScanSection'
 import { TakeoverSection } from '../sections/TakeoverSection'
@@ -42,7 +44,9 @@ type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'use
 interface WorkflowNodeModalProps {
   toolId: string | null
   onClose: () => void
-  onSave?: () => Promise<void>
+  /** Resolves TRUE only when the project was actually saved; FALSE means a
+   *  validation refusal, and the modal must stay open. */
+  onSave?: () => Promise<boolean>
   data: FormData
   updateField: <K extends keyof FormData>(field: K, value: FormData[K]) => void
   projectId?: string
@@ -64,8 +68,13 @@ export function WorkflowNodeModal({
     if (!onSave || isSaving) return
     setIsSaving(true)
     try {
-      await onSave()
-      onClose()
+      // Close ONLY on a real save. onSave resolves normally when it refuses on a
+      // validation error (missing project name, no batch hostnames, a blocked
+      // target), so closing on "resolved" dismissed the operator's settings and
+      // their unsaved input, leaving them on the workflow graph with nothing but
+      // a transient alert to explain why. Staying open keeps the offending field
+      // on screen to fix.
+      if (await onSave()) onClose()
     } catch {
       // errors handled by onSave caller
     } finally {
@@ -88,6 +97,7 @@ export function WorkflowNodeModal({
       case 'Urlscan':           return <UrlscanSection {...baseProps} />
       case 'Shodan':            return <ShodanSection {...baseProps} />
       case 'OsintEnrichment':   return <OsintEnrichmentSection {...baseProps} />
+      case 'OriginDiscovery':   return <OriginDiscoverySection {...baseProps} />
       case 'Naabu':             return <NaabuSection {...baseProps} />
       case 'Masscan':           return <MasscanSection {...baseProps} />
       case 'Nmap':              return <NmapSection {...baseProps} />
@@ -104,6 +114,7 @@ export function WorkflowNodeModal({
       case 'EndpointAiClassifier': return <ResourceEnumAiSection {...baseProps} />
       case 'AiSurfaceRecon':    return <AiSurfaceReconSection {...baseProps} />
       case 'JsRecon':           return <JsReconSection {...extendedProps} />
+      case 'SupplyChainRecon':  return <SupplyChainReconSection {...baseProps} />
       case 'Nuclei':            return <NucleiSection {...baseProps} />
       case 'GraphqlScan':       return <GraphqlScanSection {...extendedProps} />
       case 'SubdomainTakeover': return <TakeoverSection {...baseProps} />

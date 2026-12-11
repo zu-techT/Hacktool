@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { guardProject } from '@/lib/access'
 import { promises as fs } from 'fs'
-import { getSession } from '@/app/api/graph/neo4j'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 import { resolveTranscriptPath, transcriptContentType, transcriptDisposition } from '@/lib/aiAttackTranscript'
 
 interface RouteParams {
@@ -13,11 +15,13 @@ const MAX_BYTES = 8 * 1024 * 1024
 // GET /api/ai-attack-surface/{projectId}/transcript?ref=<ai_transcript_ref>
 // Serves a tool's native report for drill-down (§9c). Defence in depth:
 //   1. the ref must resolve to a path UNDER the read-only output mount (no
-//      traversal — resolveTranscriptPath), and
+//      traversal - resolveTranscriptPath), and
 //   2. some Vulnerability IN THIS PROJECT must actually carry that ref (so a
 //      caller can't read another project's transcripts or arbitrary files).
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const { projectId } = await params
+  const __denied = await guardProject(projectId)
+  if (__denied) return __denied
   const ref = request.nextUrl.searchParams.get('ref') || ''
 
   const filePath = resolveTranscriptPath(ref)
@@ -25,11 +29,11 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     return NextResponse.json({ error: 'Invalid transcript reference' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     const owned = await session.run(
       `MATCH (v:Vulnerability {project_id: $pid})
-       WHERE v.ai_transcript_ref = $ref
+       WHERE v.ai_transcript_ref = $ref AND ${notMuted('v')}
        RETURN count(v) AS n LIMIT 1`,
       { pid: projectId, ref },
     )

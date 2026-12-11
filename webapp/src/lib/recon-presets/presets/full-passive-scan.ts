@@ -59,6 +59,8 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 6. Arjun in passive mode discovers parameters without sending requests to the target
 7. All 10 OSINT providers enrich discovered IPs with geolocation, services, banners, threat intelligence, and passive CVEs
 8. CVE lookup and MITRE enrichment map found service versions to known vulnerabilities and attack patterns`,
+  targetProfile: 'both',
+  environment: 'external',
   parameters: {
     // Modules: domain_discovery + port_scan (passive) + resource_enum (GAU/ParamSpider only)
     //        + vuln_scan (needed for CVE lookup + MITRE enrichment -- Nuclei itself is
@@ -66,9 +68,8 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
     // No http_probe (sends requests), no js_recon (downloads files).
     scanModules: ['domain_discovery', 'port_scan', 'resource_enum', 'vuln_scan'],
 
-    // Stealth OFF (not needed -- nothing active), Tor OFF
+    // Stealth OFF (not needed -- nothing active)
     stealthMode: false,
-    useTorForRecon: false,
 
     // --- Subdomain Discovery: all tools enabled, Amass PASSIVE only ---
     subdomainDiscoveryEnabled: true,
@@ -122,6 +123,11 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 
     // --- DISABLE JS Recon (crawls and downloads from target) ---
     jsReconEnabled: false,
+    // Supply Chain: harvest the served package set and verdict it against the
+    // OFFLINE OSV database (passive, no extra target traffic).
+    supplyChainReconEnabled: true,
+    supplyChainReconEcosystems: 'npm',
+    supplyChainReconDeepAnalysisEnabled: false,   // GuardDog downloads tarballs; opt-in only
 
     aiSurfaceReconEnabled: false,
     // --- DISABLE directory fuzzing ---
@@ -153,7 +159,7 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
     nucleiEnabled: false,
     securityCheckEnabled: false,
 
-    // --- VHost & SNI: explicitly disabled — preset's identity is "no packets to target" ---
+    // --- VHost & SNI: explicitly disabled - preset's identity is "no packets to target" ---
     vhostSniEnabled: false,
 
     // --- ENABLE CVE lookup (queries NVD/Vulners APIs, not the target) ---
@@ -169,6 +175,8 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
     mitreEnrichRecon: true,
 
     // --- ENABLE all OSINT providers at maximum ---
+    // --- Origin-IP Discovery: off (this preset runs no active validation probes) ---
+    originDiscoveryEnabled: false,
     osintEnrichmentEnabled: true,
 
     shodanEnabled: true,

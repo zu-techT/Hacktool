@@ -1,13 +1,15 @@
 /**
- * PUT    /api/users/[id]/mcp/[serverId] — update one server
- * DELETE /api/users/[id]/mcp/[serverId] — delete one server
+ * PUT    /api/users/[id]/mcp/[serverId] - update one server
+ * DELETE /api/users/[id]/mcp/[serverId] - delete one server
  *
  * Both fire async POST ${AGENT_API_URL}/mcp/reload after a successful write.
  */
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserAccess } from '@/lib/session'
 import prisma from '@/lib/prisma'
 import { mcpServerSchema, validateMcpServers, type MCPServer } from '@/lib/mcp/schema'
 import { maskMcpServersForApi, restoreMaskedToken } from '../route'
+import { internalKeyHeaders } from '@/lib/agentAuth'
 
 const AGENT_API_URL = process.env.AGENT_API_URL || 'http://agent:8080'
 
@@ -19,7 +21,7 @@ async function fireReload(userMcpServers: unknown) {
   try {
     await fetch(`${AGENT_API_URL}/mcp/reload`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: internalKeyHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ userMcpServers }),
     })
   } catch (e) {
@@ -30,6 +32,8 @@ async function fireReload(userMcpServers: unknown) {
 export async function PUT(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, serverId } = await params
+    const __denied = await requireUserAccess(request, id)
+    if (__denied) return __denied
     const body = await request.json()
 
     // Look up the existing record first so we can restore the literal auth
@@ -88,9 +92,11 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
   }
 }
 
-export async function DELETE(_request: NextRequest, { params }: RouteParams) {
+export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, serverId } = await params
+    const __denied = await requireUserAccess(request, id)
+    if (__denied) return __denied
 
     const existing = await prisma.userSettings.findUnique({
       where: { userId: id },

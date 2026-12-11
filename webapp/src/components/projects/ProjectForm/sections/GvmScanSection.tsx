@@ -13,9 +13,11 @@ type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'use
 interface GvmScanSectionProps {
   data: FormData
   updateField: <K extends keyof FormData>(field: K, value: FormData[K]) => void
+  /** Update Settings / Start to Scan for this scan, rendered in the header. */
+  actions?: React.ReactNode
 }
 
-export function GvmScanSection({ data, updateField }: GvmScanSectionProps) {
+export function GvmScanSection({ data, updateField, actions }: GvmScanSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
 
   return (
@@ -28,6 +30,7 @@ export function GvmScanSection({ data, updateField }: GvmScanSectionProps) {
           <WikiInfoButton target="GvmScan" />
           <span className={styles.badgeActive}>Active</span>
         </h2>
+        {actions}
         <ChevronDown
           size={16}
           className={`${styles.sectionIcon} ${isOpen ? styles.sectionIconOpen : ''}`}
@@ -50,13 +53,13 @@ export function GvmScanSection({ data, updateField }: GvmScanSectionProps) {
                   value={data.gvmScanConfig}
                   onChange={(e) => updateField('gvmScanConfig', e.target.value)}
                 >
-                  <option value="Full and fast">Full and fast — Comprehensive, good performance (recommended)</option>
-                  <option value="Full and fast ultimate">Full and fast ultimate — Most thorough, slower</option>
-                  <option value="Full and very deep">Full and very deep — Deep scan, very slow</option>
-                  <option value="Full and very deep ultimate">Full and very deep ultimate — Maximum coverage, very slow</option>
-                  <option value="Discovery">Discovery — Network discovery only, no vulnerability tests</option>
-                  <option value="Host Discovery">Host Discovery — Basic host enumeration</option>
-                  <option value="System Discovery">System Discovery — System enumeration</option>
+                  <option value="Full and fast">Full and fast - Comprehensive, good performance (recommended)</option>
+                  <option value="Full and fast ultimate">Full and fast ultimate - Most thorough, slower</option>
+                  <option value="Full and very deep">Full and very deep - Deep scan, very slow</option>
+                  <option value="Full and very deep ultimate">Full and very deep ultimate - Maximum coverage, very slow</option>
+                  <option value="Discovery">Discovery - Network discovery only, no vulnerability tests</option>
+                  <option value="Host Discovery">Host Discovery - Basic host enumeration</option>
+                  <option value="System Discovery">System Discovery - System enumeration</option>
                 </select>
                 <span className={styles.fieldHint}>GVM scan configuration preset. &ldquo;Full and fast&rdquo; is recommended for most targets.</span>
                 <TimeEstimate estimate="Discovery: ~5-10 min | Full and fast: ~30-60 min | Deep: hours" />
@@ -69,12 +72,29 @@ export function GvmScanSection({ data, updateField }: GvmScanSectionProps) {
                   value={data.gvmScanTargets}
                   onChange={(e) => updateField('gvmScanTargets', e.target.value)}
                 >
-                  <option value="both">Both — Scan IPs and hostnames separately</option>
-                  <option value="ips_only">IPs Only — Only scan IP addresses</option>
-                  <option value="hostnames_only">Hostnames Only — Only scan hostnames/subdomains</option>
+                  <option value="both">Both - Scan IPs and hostnames separately</option>
+                  <option value="ips_only">IPs Only - Only scan IP addresses</option>
+                  <option value="hostnames_only">Hostnames Only - Only scan hostnames/subdomains</option>
                 </select>
                 <span className={styles.fieldHint}>Which targets from recon data to scan. &ldquo;Both&rdquo; provides the most thorough coverage.</span>
                 <TimeEstimate estimate="&ldquo;Both&rdquo; doubles the number of targets vs single strategy" />
+              </div>
+            </div>
+
+            <div className={styles.fieldRow}>
+              <div className={styles.fieldGroup}>
+                <label className={styles.fieldLabel}>Port List</label>
+                <select
+                  className="select"
+                  value={data.gvmPortList}
+                  onChange={(e) => updateField('gvmPortList', e.target.value || 'All TCP and Nmap top 100 UDP')}
+                >
+                  <option value="All TCP and Nmap top 100 UDP">All TCP and Nmap top 100 UDP - Full TCP, sampled UDP (recommended)</option>
+                  <option value="All IANA assigned TCP">All IANA assigned TCP - TCP only, no UDP</option>
+                  <option value="All IANA assigned TCP and UDP">All IANA assigned TCP and UDP - Exhaustive, hours of UDP timeouts</option>
+                </select>
+                <span className={styles.fieldHint}>Which ports GVM probes on every target. The full IANA UDP range is the single biggest driver of scan time: closed UDP ports answer with silence and must each be timed out, and GVM reports no progress percentage until that finishes.</span>
+                <TimeEstimate estimate="Top 1000 UDP: minutes | All IANA TCP+UDP: hours per target" />
               </div>
             </div>
           </div>

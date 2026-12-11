@@ -7,6 +7,29 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+_STREAMING_TRANSIENT_FIELDS = (
+    "_decision",
+    "_completed_step",
+    "_current_step",
+)
+
+
+def clear_stale_streaming_state(update: dict) -> dict:
+    """Return a graph update that starts a fresh client-visible stream.
+
+    LangGraph merges a new query into the existing checkpoint.  A new
+    ``StreamingCallback`` has empty deduplication sets, so transient fields
+    left by the previous run would otherwise be emitted again before the
+    initialize node gets a chance to replace them.  Explicit ``None`` values
+    clear those fields during the initial merge while preserving the durable
+    conversation state.
+    """
+    return {
+        **update,
+        **dict.fromkeys(_STREAMING_TRANSIENT_FIELDS),
+    }
+
+
 def detect_generated_file(step: dict) -> dict | None:
     """Detect if a tool execution created a downloadable file in /tmp/.
 
@@ -173,6 +196,9 @@ async def emit_streaming_events(state: dict, callback) -> None:
                     # taken. Without this the member-streaming proxy defaults
                     # duration_ms to 0 and completed cards render "0s".
                     duration_ms=cstep.get("duration_ms"),
+                    # Stable step identity: lets session restore pair this
+                    # complete with its tool_start by id, not by content.
+                    step_id=cstep.get("step_id"),
                 )
                 callback._emitted_tool_complete_ids.add(cstep_id)
 
@@ -206,6 +232,9 @@ async def emit_streaming_events(state: dict, callback) -> None:
             think_id = _make_event_id("th", decision, "thought")
             if decision.get("thought") and think_id not in callback._emitted_thinking_ids:
                 try:
+                    _score_obj = state.get("_last_productivity_score") or {}
+                    _score = _score_obj.get("score") if isinstance(_score_obj, dict) else None
+                    _tier = _score_obj.get("tier") if isinstance(_score_obj, dict) else None
                     await callback.on_thinking(
                         state.get("current_iteration", 0),
                         state.get("current_phase", "informational"),
@@ -214,6 +243,9 @@ async def emit_streaming_events(state: dict, callback) -> None:
                         action=decision.get("action"),
                         input_tokens=int(state.get("_input_tokens_this_turn", 0) or 0),
                         output_tokens=int(state.get("_output_tokens_this_turn", 0) or 0),
+                        productivity_score=_score,
+                        productivity_tier=_tier,
+                        stall=int(state.get("_iterations_since_state_grew", 0) or 0),
                     )
                     callback._emitted_thinking_ids.add(think_id)
                 except Exception as e:
@@ -244,7 +276,10 @@ async def emit_streaming_events(state: dict, callback) -> None:
             if step.get("tool_name") and start_id not in callback._emitted_tool_start_ids:
                 await callback.on_tool_start(
                     step["tool_name"],
-                    step.get("tool_args", {})
+                    step.get("tool_args", {}),
+                    # Stable step identity, mirrored on tool_complete, so the
+                    # restore layer pairs start<->complete by id not content.
+                    step_id=step.get("step_id"),
                 )
                 callback._emitted_tool_start_ids.add(start_id)
 

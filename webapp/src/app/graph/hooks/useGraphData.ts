@@ -47,28 +47,65 @@ async function fetchGraphData(projectId: string, fresh = false): Promise<GraphDa
   return data
 }
 
-export function useGraphData(projectId: string | null) {
+/**
+ * Scan Timeline: render a PAST version from its stored snapshot. Same
+ * `{nodes, links}` shape as the live payload, so every downstream consumer
+ * (canvas, clustering, node/link tables) is unchanged. Immutable, so no ETag
+ * negotiation is needed - react-query's cache is enough.
+ */
+async function fetchVersionGraphData(projectId: string, versionId: string): Promise<GraphData> {
+  const response = await fetch(`/api/projects/${projectId}/versions/${versionId}/graph`)
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    throw new Error(body.error || 'Failed to fetch version graph data')
+  }
+  return response.json()
+}
+
+/**
+ * @param versionId when set (and not the current version), the graph is read from
+ * that version's stored snapshot instead of the live graph.
+ * @param enabled when false the graph is never fetched - not on mount, not on an
+ * SSE-driven refetch, not via refetchFresh. This is what the "Render off" switch
+ * buys: on a huge project the /api/graph read is the expensive part, so it has
+ * to be suppressed at the source rather than merely left undrawn.
+ */
+export function useGraphData(projectId: string | null, versionId?: string | null, enabled = true) {
   const queryClient = useQueryClient()
+  const isPastVersion = !!versionId
 
   // No timer-based polling. Refetches are driven by events (SSE log activity from
   // full/partial recon, agent tool-completion websockets, pipeline completion).
   const query = useQuery({
-    queryKey: ['graph', projectId],
-    queryFn: () => fetchGraphData(projectId!),
-    enabled: !!projectId,
+    queryKey: isPastVersion ? ['graph', projectId, versionId] : ['graph', projectId],
+    queryFn: () => isPastVersion
+      ? fetchVersionGraphData(projectId!, versionId!)
+      : fetchGraphData(projectId!),
+    enabled: !!projectId && enabled,
     refetchInterval: false,
-    staleTime: 30000,
+    // A past version is immutable - never re-fetch it.
+    staleTime: isPastVersion ? Infinity : 30000,
     // Only re-render the component when data or error actually change
     notifyOnChangeProps: ['data', 'error', 'isLoading'],
   })
 
   // Bypass all three cache layers (browser, server, client ETag) and
   // update react-query cache directly. Used after pipeline completion.
+  // A past version has nothing to refresh.
   const refetchFresh = useCallback(async () => {
-    if (!projectId) return
+    if (!projectId || isPastVersion || !enabled) return
     const data = await fetchGraphData(projectId, true)
     queryClient.setQueryData(['graph', projectId], data)
-  }, [projectId, queryClient])
+  }, [projectId, isPastVersion, enabled, queryClient])
 
-  return { ...query, refetchFresh }
+  // react-query still honours an explicit refetch() on a disabled query, so the
+  // event-driven refresh path (recon SSE, agent tool completion) needs the same
+  // guard as the initial fetch. Callers only fire and forget, so a no-op is enough.
+  const { refetch: queryRefetch } = query
+  const refetch = useCallback(async () => {
+    if (!enabled) return
+    await queryRefetch()
+  }, [enabled, queryRefetch])
+
+  return { ...query, refetch, refetchFresh }
 }

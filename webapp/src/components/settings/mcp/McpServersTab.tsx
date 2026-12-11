@@ -15,10 +15,14 @@ import {
 } from '@/lib/mcp/schema'
 import { MCP_PRESETS, PRESET_CATEGORY_LABELS, type McpPreset } from '@/lib/mcp/presets'
 import { useAlertModal } from '@/components/ui'
+import { useDirtyState } from '@/hooks/useDirtyState'
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard'
 import styles from './McpServersTab.module.css'
 
 interface Props {
   userId: string
+  /** Reports unsaved-changes state to the parent (drives the tab-switch guard). */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 interface TestResult {
@@ -168,7 +172,7 @@ function transportIcon(t: Transport) {
   return <Globe size={14} />
 }
 
-export default function McpServersTab({ userId }: Props) {
+export default function McpServersTab({ userId, onDirtyChange }: Props) {
   const [servers, setServers] = useState<MCPServer[]>([])
   const [loading, setLoading] = useState(false)
   const [editing, setEditing] = useState<MCPServer | null>(null)
@@ -180,6 +184,17 @@ export default function McpServersTab({ userId }: Props) {
   const [topLevelError, setTopLevelError] = useState<string | null>(null)
   const [tokenVisible, setTokenVisible] = useState(false)
   const { dangerConfirm, alertError } = useAlertModal()
+
+  // Dirty tracking only matters in the edit/add view. Baseline is set when
+  // entering that view: an existing server for edit (dirty on any change), or an
+  // empty server for new/preset (so a prefilled preset is dirty and saveable).
+  const { isDirty: editingChanged, setBaseline } = useDirtyState<MCPServer | null>(editing)
+  const dirty = editing != null && editingChanged
+  // Local-only: the parent /settings page owns the global sidebar/beforeunload
+  // guard via onDirtyChange (avoids a duplicate confirm).
+  const { guardedNavigate } = useUnsavedChangesGuard(dirty, { trackGlobal: false })
+  useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -202,6 +217,7 @@ export default function McpServersTab({ userId }: Props) {
 
   const startNew = () => {
     setEditing(emptyServer())
+    setBaseline(emptyServer())
     setIsNew(true)
     setErrors({})
     setTestResult(null)
@@ -222,6 +238,8 @@ export default function McpServersTab({ userId }: Props) {
     const cloned: MCPServer = JSON.parse(JSON.stringify(preset.template))
     cloned.id = id
     setEditing(cloned)
+    // Baseline = empty, so the prefilled preset is immediately dirty/saveable.
+    setBaseline(emptyServer())
     setIsNew(true)
     setErrors({})
     setTestResult(null)
@@ -230,6 +248,7 @@ export default function McpServersTab({ userId }: Props) {
 
   const startEdit = (srv: MCPServer) => {
     setEditing({ ...srv })
+    setBaseline({ ...srv })
     setIsNew(false)
     setErrors({})
     setTestResult(null)
@@ -391,11 +410,11 @@ export default function McpServersTab({ userId }: Props) {
     description: string,
     inputSchema: unknown,
   ): ToolSpec => {
-    const desc = description || '(filled from MCP server — please refine)'
+    const desc = description || '(filled from MCP server - please refine)'
     return {
       name,
       description: desc,
-      // First line of the MCP description is usually a one-line summary —
+      // First line of the MCP description is usually a one-line summary -
       // good enough as a default purpose. User can refine.
       purpose: desc.split('\n')[0].slice(0, 120) || name,
       // when_to_use is the only field the user genuinely has to think
@@ -460,7 +479,7 @@ export default function McpServersTab({ userId }: Props) {
 
         {loading && <p className={styles.muted}><Loader2 className={styles.spin} size={14} /> Loading…</p>}
 
-        {/* Quick-Add presets — 10 publicly-available MCPs vetted for pentest workflow */}
+        {/* Quick-Add presets - 10 publicly-available MCPs vetted for pentest workflow */}
         {!loading && (
           <div className={styles.presetsBlock}>
             <div className={styles.presetsHeader}>
@@ -501,7 +520,7 @@ export default function McpServersTab({ userId }: Props) {
         )}
 
         {!loading && servers.length === 0 && (
-          <p className={styles.muted}>No saved MCP Tool Plugins yet — pick one from Quick add above, or click Add MCP to configure one manually.</p>
+          <p className={styles.muted}>No saved MCP Tool Plugins yet - pick one from Quick add above, or click Add MCP to configure one manually.</p>
         )}
 
         {!loading && servers.length > 0 && (
@@ -520,7 +539,7 @@ export default function McpServersTab({ userId }: Props) {
                 <tr key={srv.id}>
                   <td>
                     <div className={styles.cellTitle}>{srv.name || srv.id}</div>
-                    <div className={styles.cellSub}>{srv.id}{srv.description ? ` — ${srv.description}` : ''}</div>
+                    <div className={styles.cellSub}>{srv.id}{srv.description ? ` - ${srv.description}` : ''}</div>
                   </td>
                   <td>
                     <span className={styles.transportPill}>
@@ -572,8 +591,8 @@ export default function McpServersTab({ userId }: Props) {
               ? <><Loader2 className={styles.spin} size={14} /> Discovering…</>
               : <><Zap size={14} /> Discover and add new tools</>}
           </button>
-          <button className={styles.secondaryBtn} onClick={cancel} disabled={saving}>Cancel</button>
-          <button className={styles.primaryBtn} onClick={onSave} disabled={saving}>
+          <button className={styles.secondaryBtn} onClick={() => guardedNavigate(cancel)} disabled={saving}>Cancel</button>
+          <button className={styles.primaryBtn} onClick={onSave} disabled={saving || !dirty}>
             {saving ? <><Loader2 className={styles.spin} size={14} /> Saving…</> : 'Save'}
           </button>
         </div>
@@ -589,8 +608,8 @@ export default function McpServersTab({ userId }: Props) {
         <div className={testResult.ok ? styles.testOk : styles.testFail}>
           {testResult.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
           {testResult.ok
-            ? <span><strong>OK</strong> — {testResult.discovered_tools.length} tool(s) discovered in {testResult.elapsed_ms}ms.</span>
-            : <span><strong>Failed</strong> — {testResult.error}</span>}
+            ? <span><strong>OK</strong> - {testResult.discovered_tools.length} tool(s) discovered in {testResult.elapsed_ms}ms.</span>
+            : <span><strong>Failed</strong> - {testResult.error}</span>}
           {testResult.warnings.length > 0 && (
             <ul className={styles.warnList}>
               {testResult.warnings.map((w, i) => (
@@ -776,7 +795,7 @@ export default function McpServersTab({ userId }: Props) {
                   onChange={e => updateField('auth', e.target.value
                     ? { type: 'bearer', token: e.target.value }
                     : undefined)}
-                  placeholder="paste token here (e.g. ghp_...) — stored in DB, masked on display"
+                  placeholder="paste token here (e.g. ghp_...) - stored in DB, masked on display"
                   autoComplete="off"
                   spellCheck={false}
                 />
@@ -838,7 +857,7 @@ export default function McpServersTab({ userId }: Props) {
                 rows={3}
                 value={(editing.args || []).join('\n')}
                 onChange={e => updateField('args', e.target.value.split('\n').map(s => s).filter(s => s !== ''))}
-                placeholder="mcp-server-time&#10;--local-timezone=UTC"
+                placeholder="duckduckgo-mcp-server"
               />
             </label>
             <label className={styles.field}>
@@ -948,7 +967,7 @@ export default function McpServersTab({ userId }: Props) {
                 type="text"
                 value={t.when_to_use}
                 onChange={e => updateTool(i, { when_to_use: e.target.value })}
-                placeholder="Strategic guidance — when should the agent pick this?"
+                placeholder="Strategic guidance - when should the agent pick this?"
               />
               {errOf(`tools.${i}.when_to_use`) && <span className={styles.fieldErr}>{errOf(`tools.${i}.when_to_use`)}</span>}
             </label>
@@ -970,7 +989,7 @@ export default function McpServersTab({ userId }: Props) {
             <label className={`${styles.field} ${styles.fieldWide}`}>
               <span>
                 description
-                <span className={styles.injectedBadge} title="Injected as full multi-line guidance into the system prompt — every phase where this tool's `default_phases` allows it. The phase checkbox toggles whether the tool exists in the registry for that phase, NOT which fields render. If a tool is allowed in a phase, the LLM sees all four fields (name, purpose, when_to_use, args_format, description) in that phase.">
+                <span className={styles.injectedBadge} title="Injected as full multi-line guidance into the system prompt - every phase where this tool's `default_phases` allows it. The phase checkbox toggles whether the tool exists in the registry for that phase, NOT which fields render. If a tool is allowed in a phase, the LLM sees all four fields (name, purpose, when_to_use, args_format, description) in that phase.">
                   → injected in LLM prompt
                 </span>
               </span>

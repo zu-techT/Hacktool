@@ -7,15 +7,18 @@ import { useProject } from '@/providers/ProjectProvider'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { ModelPicker } from '@/components/shared/ModelPicker'
+import { REGEX_IPV4 } from '@/lib/validation'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
 interface AgentBehaviourSectionProps {
   data: FormData
   updateField: <K extends keyof FormData>(field: K, value: FormData[K]) => void
+  /** Docker host's LAN IP (from useDetectedHostIp), suggested as LHOST. Issue #180. */
+  detectedHostIp?: string
 }
 
-export function AgentBehaviourSection({ data, updateField }: AgentBehaviourSectionProps) {
+export function AgentBehaviourSection({ data, updateField, detectedHostIp }: AgentBehaviourSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
   const { userId } = useProject()
 
@@ -132,13 +135,13 @@ export function AgentBehaviourSection({ data, updateField }: AgentBehaviourSecti
                 }}
               >
                 <option value="none">None (manual LHOST/LPORT)</option>
-                <option value="ngrok">ngrok (single port — free, no VPS needed)</option>
-                <option value="chisel">chisel (multi-port — requires VPS)</option>
+                <option value="ngrok">ngrok (single port - free, no VPS needed)</option>
+                <option value="chisel">chisel (multi-port - requires VPS)</option>
               </select>
               <span className={styles.fieldHint}>
                 {data.agentNgrokTunnelEnabled && 'Configure ngrok auth token in Global Settings → Tunneling. Tunnels port 4444 only (handler). Stageless payloads required. Web delivery / HTA not supported.'}
                 {data.agentChiselTunnelEnabled && 'Configure chisel server URL in Global Settings → Tunneling. Requires a chisel server running on your VPS. Tunnels ports 4444 (handler) + 8080 (web delivery). Stageless payloads required.'}
-                {!data.agentNgrokTunnelEnabled && !data.agentChiselTunnelEnabled && 'No tunnel — configure LHOST/LPORT manually below.'}
+                {!data.agentNgrokTunnelEnabled && !data.agentChiselTunnelEnabled && 'No tunnel - configure LHOST/LPORT manually below.'}
               </span>
             </div>
             {(data.agentNgrokTunnelEnabled || data.agentChiselTunnelEnabled) ? (
@@ -155,9 +158,21 @@ export function AgentBehaviourSection({ data, updateField }: AgentBehaviourSecti
                     className="textInput"
                     value={data.agentLhost}
                     onChange={(e) => updateField('agentLhost', e.target.value)}
-                    placeholder="e.g. 172.28.0.2"
+                    placeholder="e.g. 192.168.1.50"
                   />
-                  <span className={styles.fieldHint}>Leave empty for bind mode</span>
+                  <span className={styles.fieldHint}>Your host machine&apos;s LAN IP that the target can reach (not the container&apos;s 172.x address). Leave empty for bind mode.</span>
+                  {detectedHostIp && REGEX_IPV4.test(detectedHostIp) && detectedHostIp !== data.agentLhost && (
+                    <span className={styles.suggestionRow}>
+                      Detected (default route): {detectedHostIp}
+                      <button
+                        type="button"
+                        className={styles.suggestionButton}
+                        onClick={() => updateField('agentLhost', detectedHostIp)}
+                      >
+                        Use this
+                      </button>
+                    </span>
+                  )}
                 </div>
                 <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>LPORT</label>
@@ -251,7 +266,7 @@ export function AgentBehaviourSection({ data, updateField }: AgentBehaviourSecti
                           onChange={(e) => {
                             // Pass raw value (string or NaN) through during typing.
                             // Clamping on every keystroke makes it impossible to enter
-                            // multi-digit numbers — e.g. typing `15` clamps `1` to `2`
+                            // multi-digit numbers - e.g. typing `15` clamps `1` to `2`
                             // before the user can finish.
                             const raw = e.target.value
                             updateField('fireteamMaxConcurrent' as any, (raw === '' ? '' : parseInt(raw)) as any)
@@ -382,6 +397,223 @@ export function AgentBehaviourSection({ data, updateField }: AgentBehaviourSecti
             )
           })()}
 
+          {/* Exploit-Path Search (LATS) */}
+          {(() => {
+            const latsEnabled = (data as any).agentLatsEnabled ?? false
+            const shadowMode = (data as any).agentLatsShadowMode ?? false
+            const phaseExpl = (data as any).agentLatsPhaseExploitation ?? true
+            const phasePostExpl = (data as any).agentLatsPhasePostExpl ?? false
+            const maxRollouts = (data as any).agentLatsMaxRollouts ?? 50
+            const maxDepth = (data as any).agentLatsMaxDepth ?? 6
+            const branching = (data as any).agentLatsBranching ?? 6
+            const minHypotheses = (data as any).agentLatsMinHypotheses ?? 2
+            const maxTreeNodes = (data as any).agentLatsMaxTreeNodes ?? 120
+            const uctC = (data as any).agentLatsUctC ?? 1.4
+            const pruneFloor = (data as any).agentLatsPruneFloor ?? 0.15
+            const noPhase = latsEnabled && !phaseExpl && !phasePostExpl
+            return (
+              <div className={styles.subSection}>
+                <h3 className={styles.subSectionTitle}>
+                  Exploit-Path Search (LATS)
+                  <WikiInfoButton target="Lats" />
+                </h3>
+                <div className={styles.fieldHint} style={{ marginBottom: 8 }}>
+                  Systematic tree search over exploit probes. Turns on only when the agent finds &gt;= 2 credible
+                  attack paths on a discovered surface, then concentrates the budget on the highest-value line and
+                  backs out of WAF/403 dead ends.
+                </div>
+                <div className={styles.toggleRow}>
+                  <Toggle
+                    checked={latsEnabled}
+                    onChange={(v) => updateField('agentLatsEnabled' as any, v as any)}
+                    labelOn="Exploit-Path Search enabled"
+                    labelOff="Exploit-Path Search disabled"
+                  />
+                </div>
+                {latsEnabled && (
+                  <>
+                    {shadowMode && (
+                      <div className={styles.shodanWarning} style={{ borderColor: 'rgba(59, 130, 246, 0.4)', background: 'rgba(59, 130, 246, 0.08)' }}>
+                        <span>Observe-only mode: the search tree is built and visualized but the normal agent drives the actual probes.</span>
+                      </div>
+                    )}
+                    <div className={styles.toggleRow}>
+                      <Toggle
+                        checked={shadowMode}
+                        onChange={(v) => updateField('agentLatsShadowMode' as any, v as any)}
+                        labelOn="Shadow mode (observe only)"
+                        labelOff="Shadow mode off (search drives)"
+                      />
+                    </div>
+                    <div className={styles.fieldGroup}>
+                      <label className={styles.fieldLabel}>Search in phases</label>
+                      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={phaseExpl}
+                            onChange={(e) => updateField('agentLatsPhaseExploitation' as any, e.target.checked as any)}
+                          />
+                          <span style={{ fontSize: '0.85rem' }}>exploitation</span>
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={phasePostExpl}
+                            onChange={(e) => updateField('agentLatsPhasePostExpl' as any, e.target.checked as any)}
+                          />
+                          <span style={{ fontSize: '0.85rem' }}>post-exploitation <em>(experimental)</em></span>
+                        </label>
+                      </div>
+                      <span className={styles.fieldHint}>At least one phase required. Post-exploitation scoring is experimental (§6.1).</span>
+                    </div>
+                    <div className={styles.fieldRow}>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.fieldLabel}>Search budget (max live probes)</label>
+                        <input
+                          type="number"
+                          className="textInput"
+                          value={maxRollouts}
+                          min={4}
+                          max={300}
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            updateField('agentLatsMaxRollouts' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                          }}
+                          onBlur={(e) => {
+                            const n = parseInt(e.target.value)
+                            const v = Number.isFinite(n) ? Math.max(4, Math.min(300, n)) : 50
+                            updateField('agentLatsMaxRollouts' as any, v as any)
+                          }}
+                        />
+                        <span className={styles.fieldHint}>
+                          4-300. Hard cap on real requests one search fires. Worst case: up to {maxRollouts} live probes, chains up to {maxDepth} deep.
+                        </span>
+                      </div>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.fieldLabel}>Max chain depth</label>
+                        <input
+                          type="number"
+                          className="textInput"
+                          value={maxDepth}
+                          min={2}
+                          max={10}
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            updateField('agentLatsMaxDepth' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                          }}
+                          onBlur={(e) => {
+                            const n = parseInt(e.target.value)
+                            const v = Number.isFinite(n) ? Math.max(2, Math.min(10, n)) : 6
+                            updateField('agentLatsMaxDepth' as any, v as any)
+                          }}
+                        />
+                        <span className={styles.fieldHint}>2-10. Longest attack chain from the entry point (a ceiling, not the typical depth).</span>
+                      </div>
+                    </div>
+                    <div className={styles.fieldRow}>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.fieldLabel}>Branch width (probes per step)</label>
+                        <input
+                          type="number"
+                          className="textInput"
+                          value={branching}
+                          min={2}
+                          max={10}
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            updateField('agentLatsBranching' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                          }}
+                          onBlur={(e) => {
+                            const n = parseInt(e.target.value)
+                            const v = Number.isFinite(n) ? Math.max(2, Math.min(10, n)) : 6
+                            updateField('agentLatsBranching' as any, v as any)
+                          }}
+                        />
+                        <span className={styles.fieldHint}>2-10. Candidate probes weighed at each node.</span>
+                      </div>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.fieldLabel}>Activation sensitivity</label>
+                        <input
+                          type="number"
+                          className="textInput"
+                          value={minHypotheses}
+                          min={2}
+                          max={4}
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            updateField('agentLatsMinHypotheses' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                          }}
+                          onBlur={(e) => {
+                            const n = parseInt(e.target.value)
+                            const v = Number.isFinite(n) ? Math.max(2, Math.min(4, n)) : 2
+                            updateField('agentLatsMinHypotheses' as any, v as any)
+                          }}
+                        />
+                        <span className={styles.fieldHint}>2-4. Competing hypotheses needed before the search turns on. Higher = more selective.</span>
+                      </div>
+                    </div>
+                    <details className={styles.fieldGroup}>
+                      <summary style={{ cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600 }}>Advanced</summary>
+                      <div className={styles.fieldGroup} style={{ marginTop: 8 }}>
+                        <label className={styles.fieldLabel}>Exploration vs focus: <strong>{Number(uctC).toFixed(1)}</strong></label>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={2.5}
+                          step={0.1}
+                          value={uctC}
+                          onChange={(e) => updateField('agentLatsUctC' as any, parseFloat(e.target.value) as any)}
+                          style={{ width: '100%' }}
+                        />
+                        <span className={styles.fieldHint}>Low = laser-focus the single best line. High = also develop secondary footholds.</span>
+                      </div>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.fieldLabel}>Prune aggressiveness: <strong>{Number(pruneFloor).toFixed(2)}</strong></label>
+                        <input
+                          type="range"
+                          min={0.0}
+                          max={0.5}
+                          step={0.05}
+                          value={pruneFloor}
+                          onChange={(e) => updateField('agentLatsPruneFloor' as any, parseFloat(e.target.value) as any)}
+                          style={{ width: '100%' }}
+                        />
+                        <span className={styles.fieldHint}>Value below which a branch is abandoned. Higher = give up on weak branches sooner.</span>
+                      </div>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.fieldLabel}>Hard node cap</label>
+                        <input
+                          type="number"
+                          className="textInput"
+                          value={maxTreeNodes}
+                          min={10}
+                          max={1000}
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            updateField('agentLatsMaxTreeNodes' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                          }}
+                          onBlur={(e) => {
+                            const n = parseInt(e.target.value)
+                            const v = Number.isFinite(n) ? Math.max(10, Math.min(1000, n)) : 120
+                            updateField('agentLatsMaxTreeNodes' as any, v as any)
+                          }}
+                        />
+                        <span className={styles.fieldHint}>10-1000. Hard tree-size cap.</span>
+                      </div>
+                    </details>
+                    {noPhase && (
+                      <div className={styles.shodanWarning} style={{ borderColor: 'rgba(239, 68, 68, 0.4)', background: 'rgba(239, 68, 68, 0.08)' }}>
+                        <AlertTriangle size={14} style={{ color: '#ef4444' }} />
+                        <span>Select at least one phase for the search to run.</span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )
+          })()}
+
           {/* Agent Limits */}
           <div className={styles.subSection}>
             <h3 className={styles.subSectionTitle}>Agent Limits</h3>
@@ -502,13 +734,13 @@ export function AgentBehaviourSection({ data, updateField }: AgentBehaviourSecti
             </div>
           </div>
 
-          {/* Kali Shell — Library Installation */}
+          {/* Kali Shell - Library Installation */}
           <div className={styles.subSection}>
-            <h3 className={styles.subSectionTitle}>Kali Shell — Library Installation</h3>
+            <h3 className={styles.subSectionTitle}>Kali Shell - Library Installation</h3>
             <div className={styles.toggleRow}>
               <div>
                 <span className={styles.toggleLabel}>Allow Library Installation</span>
-                <p className={styles.toggleDescription}>Let the agent install packages (pip/apt) in kali_shell during a pentest. Installed packages are ephemeral — lost on container restart.</p>
+                <p className={styles.toggleDescription}>Let the agent install packages (pip/apt) in kali_shell during a pentest. Installed packages are ephemeral - lost on container restart.</p>
               </div>
               <Toggle
                 checked={data.agentKaliInstallEnabled}

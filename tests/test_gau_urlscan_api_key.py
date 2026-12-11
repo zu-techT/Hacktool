@@ -444,21 +444,26 @@ class TestSourceIntegrity(unittest.TestCase):
     """Static checks on source files for correct wiring."""
 
     def test_resource_enum_reads_urlscan_key(self):
-        source = (REPO_ROOT / "recon" / "resource_enum.py").read_text()
+        source = (REPO_ROOT / "recon" / "main_recon_modules" / "resource_enum.py").read_text()
         self.assertIn("URLSCAN_API_KEY = settings.get('URLSCAN_API_KEY', '')", source)
 
     def test_resource_enum_passes_key_to_gau(self):
-        source = (REPO_ROOT / "recon" / "resource_enum.py").read_text()
+        source = (REPO_ROOT / "recon" / "main_recon_modules" / "resource_enum.py").read_text()
         idx = source.find("futures['gau'] = executor.submit(")
         self.assertNotEqual(idx, -1, "GAU submit block not found")
         block = source[idx:idx + 500]
         self.assertIn("URLSCAN_API_KEY", block)
 
     def test_runtime_only_keys_includes_urlscan(self):
+        # Read the whole set literal rather than a fixed byte window: the
+        # assertion is about MEMBERSHIP, and a character count silently starts
+        # failing the moment any key is added ahead of this one.
         source = (REPO_ROOT / "recon_orchestrator" / "api.py").read_text()
         idx = source.find("RUNTIME_ONLY_KEYS")
         self.assertNotEqual(idx, -1)
-        block = source[idx:idx + 300]
+        end = source.find("}", idx)
+        self.assertNotEqual(end, -1, "RUNTIME_ONLY_KEYS set is not closed")
+        block = source[idx:end]
         self.assertIn("'URLSCAN_API_KEY'", block)
 
     def test_prisma_schema_has_urlscan_field(self):

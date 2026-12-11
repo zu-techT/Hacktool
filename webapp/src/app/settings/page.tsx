@@ -4,7 +4,13 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { Plus, Pencil, Trash2, Loader2, Eye, EyeOff, Upload, Download, Swords, RotateCw, Copy, Check, ExternalLink, ChevronDown, ChevronRight, Info, BookOpen, Server } from 'lucide-react'
 import { useProject } from '@/providers/ProjectProvider'
+import { useAuth } from '@/providers/AuthProvider'
 import { useVersionCheck } from '@/hooks/useVersionCheck'
+// Shared with the inline shortcuts the scan sections render, so a key cannot be
+// described one way here and another way on the card that asks for it.
+import { CredentialDrawer } from '@/components/settings/CredentialDrawer'
+import { githubKeyGroups, trufflehogKeyGroups } from '@/lib/credentialFields'
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard'
 import { LlmProviderForm } from '@/components/settings/LlmProviderForm'
 import McpServersTab from '@/components/settings/mcp/McpServersTab'
 import type { ProviderData } from '@/components/settings/LlmProviderForm'
@@ -12,13 +18,17 @@ import { TradecraftResourceForm } from '@/components/settings/TradecraftResource
 import { TradecraftResourceList } from '@/components/settings/TradecraftResourceList'
 import { PROVIDER_TYPES } from '@/lib/llmProviderPresets'
 import { Modal } from '@/components/ui/Modal/Modal'
-import { useAlertModal, useToast, WikiInfoButton } from '@/components/ui'
+import { useAlertModal, useToast, WikiInfoButton, Toggle } from '@/components/ui'
+import { TrafficMindProjectMatrix } from '@/components/traffic/TrafficMindProjectMatrix'
 import styles from '@/components/settings/Settings.module.css'
 import { buildTemplate, templateToJson, validateAndParse, isValidationError } from '@/lib/apiKeysTemplate'
 import type { ParsedImport } from '@/lib/apiKeysTemplate'
 
 interface UserSettings {
   githubAccessToken: string
+  supplyChainGithubToken: string
+  githubEnterpriseHost: string
+  githubEnterpriseToken: string
   tavilyApiKey: string
   shodanApiKey: string
   serpApiKey: string
@@ -33,6 +43,8 @@ interface UserSettings {
   virusTotalApiKey: string
   zoomEyeApiKey: string
   criminalIpApiKey: string
+  securitytrailsApiKey: string
+  viewdnsApiKey: string
   quakeApiKey: string
   hunterApiKey: string
   publicWwwApiKey: string
@@ -43,13 +55,40 @@ interface UserSettings {
   driftnetApiKey: string
   wpscanApiToken: string
   pdcpApiKey: string
+  tunnelsEnabled: boolean
   ngrokAuthtoken: string
   chiselServerUrl: string
   chiselAuth: string
+  captureProxyEnabled: boolean
+  captureProxyPort: number
+  captureProxyScope: string
+  captureProxyStoreBodies: boolean
+  captureProxyMaxBodyKb: number
+  captureProxyRetentionDays: number
+  captureProxyRedactSecrets: boolean
+  captureProxyPassiveDetect: boolean
+  captureProxyStoreReqBodies: boolean
+  captureProxyStoreRespBodies: boolean
+  captureProxyMaxStoreMb: number
+  captureProxyBodyRules: Record<string, string>
+  captureEgressBlockEmptyHost: boolean
+  captureEgressBlockHardGuardrail: boolean
+  captureEgressFailClosed: boolean
+  captureEgressBlockUnresolvable: boolean
+  captureEgressBlockPrivate: boolean
+  captureEgressBlockLoopback: boolean
+  captureEgressBlockLinkLocal: boolean
+  captureEgressBlockCgnat: boolean
+  captureEgressBlockReserved: boolean
+  captureEgressBlockMulticast: boolean
+  captureEgressBlockUnspecified: boolean
 }
 
 const EMPTY_SETTINGS: UserSettings = {
   githubAccessToken: '',
+  supplyChainGithubToken: '',
+  githubEnterpriseHost: '',
+  githubEnterpriseToken: '',
   tavilyApiKey: '',
   shodanApiKey: '',
   serpApiKey: '',
@@ -64,6 +103,8 @@ const EMPTY_SETTINGS: UserSettings = {
   virusTotalApiKey: '',
   zoomEyeApiKey: '',
   criminalIpApiKey: '',
+  securitytrailsApiKey: '',
+  viewdnsApiKey: '',
   quakeApiKey: '',
   hunterApiKey: '',
   publicWwwApiKey: '',
@@ -74,10 +115,35 @@ const EMPTY_SETTINGS: UserSettings = {
   driftnetApiKey: '',
   wpscanApiToken: '',
   pdcpApiKey: '',
+  tunnelsEnabled: false,
   ngrokAuthtoken: '',
   chiselServerUrl: '',
   chiselAuth: '',
+  captureProxyEnabled: true,
+  captureProxyPort: 8888,
+  captureProxyScope: 'both',
+  captureProxyStoreBodies: true,
+  captureProxyMaxBodyKb: 64,
+  captureProxyRetentionDays: 14,
+  captureProxyRedactSecrets: true,
+  captureProxyPassiveDetect: true,
+  captureProxyStoreReqBodies: true,
+  captureProxyStoreRespBodies: true,
+  captureProxyMaxStoreMb: 5,
+  captureProxyBodyRules: {},
+  captureEgressBlockEmptyHost: true,
+  captureEgressBlockHardGuardrail: true,
+  captureEgressFailClosed: true,
+  captureEgressBlockUnresolvable: true,
+  captureEgressBlockPrivate: true,
+  captureEgressBlockLoopback: true,
+  captureEgressBlockLinkLocal: true,
+  captureEgressBlockCgnat: true,
+  captureEgressBlockReserved: true,
+  captureEgressBlockMulticast: true,
+  captureEgressBlockUnspecified: true,
 }
+
 
 interface RotationInfo {
   extraKeyCount: number
@@ -98,6 +164,8 @@ const TOOL_NAME_MAP: Record<string, string> = {
   virusTotalApiKey: 'virustotal',
   zoomEyeApiKey: 'zoomeye',
   criminalIpApiKey: 'criminalip',
+  securitytrailsApiKey: 'securitytrails',
+  viewdnsApiKey: 'viewdns',
   quakeApiKey: 'quake',
   hunterApiKey: 'hunter',
   publicWwwApiKey: 'publicwww',
@@ -118,6 +186,7 @@ function getProviderLabel(providerType: string): string {
 
 export default function SettingsPage() {
   const { userId } = useProject()
+  const { isAdmin } = useAuth()
   const { alertError, alert: showAlert, confirm: showConfirm } = useAlertModal()
   const toast = useToast()
 
@@ -189,7 +258,7 @@ export default function SettingsPage() {
     }
   }, [userId])
 
-  // Upload skill from .md file — read file then open name modal
+  // Upload skill from .md file - read file then open name modal
   const handleSkillUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file || !userId) return
@@ -512,6 +581,9 @@ export default function SettingsPage() {
         const data = await resp.json()
         setSettings({
           githubAccessToken: data.githubAccessToken || '',
+          supplyChainGithubToken: data.supplyChainGithubToken || '',
+          githubEnterpriseHost: data.githubEnterpriseHost || '',
+          githubEnterpriseToken: data.githubEnterpriseToken || '',
           tavilyApiKey: data.tavilyApiKey || '',
           shodanApiKey: data.shodanApiKey || '',
           serpApiKey: data.serpApiKey || '',
@@ -526,6 +598,8 @@ export default function SettingsPage() {
           virusTotalApiKey: data.virusTotalApiKey || '',
           zoomEyeApiKey: data.zoomEyeApiKey || '',
           criminalIpApiKey: data.criminalIpApiKey || '',
+          securitytrailsApiKey: data.securitytrailsApiKey || '',
+          viewdnsApiKey: data.viewdnsApiKey || '',
           quakeApiKey: data.quakeApiKey || '',
           hunterApiKey: data.hunterApiKey || '',
           publicWwwApiKey: data.publicWwwApiKey || '',
@@ -536,9 +610,33 @@ export default function SettingsPage() {
           driftnetApiKey: data.driftnetApiKey || '',
           wpscanApiToken: data.wpscanApiToken || '',
           pdcpApiKey: data.pdcpApiKey || '',
+          tunnelsEnabled: !!data.tunnelsEnabled,
           ngrokAuthtoken: data.ngrokAuthtoken || '',
           chiselServerUrl: data.chiselServerUrl || '',
           chiselAuth: data.chiselAuth || '',
+          captureProxyEnabled: data.captureProxyEnabled ?? true,
+          captureProxyPort: data.captureProxyPort ?? 8888,
+          captureProxyScope: data.captureProxyScope || 'both',
+          captureProxyStoreBodies: data.captureProxyStoreBodies ?? true,
+          captureProxyMaxBodyKb: data.captureProxyMaxBodyKb ?? 64,
+          captureProxyRetentionDays: data.captureProxyRetentionDays ?? 14,
+          captureProxyRedactSecrets: data.captureProxyRedactSecrets ?? true,
+          captureProxyPassiveDetect: data.captureProxyPassiveDetect ?? true,
+          captureProxyStoreReqBodies: data.captureProxyStoreReqBodies ?? true,
+          captureProxyStoreRespBodies: data.captureProxyStoreRespBodies ?? true,
+          captureProxyMaxStoreMb: data.captureProxyMaxStoreMb ?? 5,
+          captureProxyBodyRules: data.captureProxyBodyRules ?? {},
+          captureEgressBlockEmptyHost: data.captureEgressBlockEmptyHost ?? true,
+          captureEgressBlockHardGuardrail: data.captureEgressBlockHardGuardrail ?? true,
+          captureEgressFailClosed: data.captureEgressFailClosed ?? true,
+          captureEgressBlockUnresolvable: data.captureEgressBlockUnresolvable ?? true,
+          captureEgressBlockPrivate: data.captureEgressBlockPrivate ?? true,
+          captureEgressBlockLoopback: data.captureEgressBlockLoopback ?? true,
+          captureEgressBlockLinkLocal: data.captureEgressBlockLinkLocal ?? true,
+          captureEgressBlockCgnat: data.captureEgressBlockCgnat ?? true,
+          captureEgressBlockReserved: data.captureEgressBlockReserved ?? true,
+          captureEgressBlockMulticast: data.captureEgressBlockMulticast ?? true,
+          captureEgressBlockUnspecified: data.captureEgressBlockUnspecified ?? true,
         })
         if (data.rotationConfigs) {
           setRotationConfigs(data.rotationConfigs)
@@ -581,13 +679,13 @@ export default function SettingsPage() {
       for (const [, toolName] of Object.entries(TOOL_NAME_MAP)) {
         const info = rotationConfigs[toolName]
         if (info && (info as RotationInfo & { _extraKeys?: string })._extraKeys !== undefined) {
-          // New keys were set via the modal — send them
+          // New keys were set via the modal - send them
           rotPayload[toolName] = {
             extraKeys: (info as RotationInfo & { _extraKeys?: string })._extraKeys!,
             rotateEveryN: info.rotateEveryN,
           }
         } else if (info && info.extraKeyCount > 0) {
-          // Existing keys not modified — send masked marker to preserve
+          // Existing keys not modified - send masked marker to preserve
           rotPayload[toolName] = {
             extraKeys: '••••',
             rotateEveryN: info.rotateEveryN,
@@ -595,15 +693,23 @@ export default function SettingsPage() {
         }
       }
 
+      // TrafficMind capture settings are edited from the /traffic page modal, not
+      // here - strip them so a stale save on this page can't clobber those edits.
+      const settingsPayload = Object.fromEntries(
+        Object.entries(settings).filter(([k]) => !k.startsWith('captureProxy') && !k.startsWith('captureEgress'))
+      )
       const resp = await fetch(`/api/users/${userId}/settings`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...settings, rotationConfigs: rotPayload }),
+        body: JSON.stringify({ ...settingsPayload, rotationConfigs: rotPayload }),
       })
       if (resp.ok) {
         const data = await resp.json()
         setSettings({
           githubAccessToken: data.githubAccessToken || '',
+          supplyChainGithubToken: data.supplyChainGithubToken || '',
+          githubEnterpriseHost: data.githubEnterpriseHost || '',
+          githubEnterpriseToken: data.githubEnterpriseToken || '',
           tavilyApiKey: data.tavilyApiKey || '',
           shodanApiKey: data.shodanApiKey || '',
           serpApiKey: data.serpApiKey || '',
@@ -618,6 +724,8 @@ export default function SettingsPage() {
           virusTotalApiKey: data.virusTotalApiKey || '',
           zoomEyeApiKey: data.zoomEyeApiKey || '',
           criminalIpApiKey: data.criminalIpApiKey || '',
+          securitytrailsApiKey: data.securitytrailsApiKey || '',
+          viewdnsApiKey: data.viewdnsApiKey || '',
           quakeApiKey: data.quakeApiKey || '',
           hunterApiKey: data.hunterApiKey || '',
           publicWwwApiKey: data.publicWwwApiKey || '',
@@ -628,9 +736,33 @@ export default function SettingsPage() {
           driftnetApiKey: data.driftnetApiKey || '',
           wpscanApiToken: data.wpscanApiToken || '',
           pdcpApiKey: data.pdcpApiKey || '',
+          tunnelsEnabled: !!data.tunnelsEnabled,
           ngrokAuthtoken: data.ngrokAuthtoken || '',
           chiselServerUrl: data.chiselServerUrl || '',
           chiselAuth: data.chiselAuth || '',
+          captureProxyEnabled: data.captureProxyEnabled ?? true,
+          captureProxyPort: data.captureProxyPort ?? 8888,
+          captureProxyScope: data.captureProxyScope || 'both',
+          captureProxyStoreBodies: data.captureProxyStoreBodies ?? true,
+          captureProxyMaxBodyKb: data.captureProxyMaxBodyKb ?? 64,
+          captureProxyRetentionDays: data.captureProxyRetentionDays ?? 14,
+          captureProxyRedactSecrets: data.captureProxyRedactSecrets ?? true,
+          captureProxyPassiveDetect: data.captureProxyPassiveDetect ?? true,
+          captureProxyStoreReqBodies: data.captureProxyStoreReqBodies ?? true,
+          captureProxyStoreRespBodies: data.captureProxyStoreRespBodies ?? true,
+          captureProxyMaxStoreMb: data.captureProxyMaxStoreMb ?? 5,
+          captureProxyBodyRules: data.captureProxyBodyRules ?? {},
+          captureEgressBlockEmptyHost: data.captureEgressBlockEmptyHost ?? true,
+          captureEgressBlockHardGuardrail: data.captureEgressBlockHardGuardrail ?? true,
+          captureEgressFailClosed: data.captureEgressFailClosed ?? true,
+          captureEgressBlockUnresolvable: data.captureEgressBlockUnresolvable ?? true,
+          captureEgressBlockPrivate: data.captureEgressBlockPrivate ?? true,
+          captureEgressBlockLoopback: data.captureEgressBlockLoopback ?? true,
+          captureEgressBlockLinkLocal: data.captureEgressBlockLinkLocal ?? true,
+          captureEgressBlockCgnat: data.captureEgressBlockCgnat ?? true,
+          captureEgressBlockReserved: data.captureEgressBlockReserved ?? true,
+          captureEgressBlockMulticast: data.captureEgressBlockMulticast ?? true,
+          captureEgressBlockUnspecified: data.captureEgressBlockUnspecified ?? true,
         })
         if (data.rotationConfigs) {
           setRotationConfigs(data.rotationConfigs)
@@ -646,7 +778,7 @@ export default function SettingsPage() {
     }
   }, [userId, settings, rotationConfigs])
 
-  const updateSetting = useCallback(<K extends keyof UserSettings>(field: K, value: string) => {
+  const updateSetting = useCallback(<K extends keyof UserSettings>(field: K, value: UserSettings[K]) => {
     setSettings(prev => ({ ...prev, [field]: value }))
     setSettingsDirty(true)
   }, [])
@@ -677,7 +809,7 @@ export default function SettingsPage() {
     if (!rotationModal) return
     const existing = rotationConfigs[rotationModal]
     if (rotationDraftDirty) {
-      // User typed new keys — send them (may be empty to clear)
+      // User typed new keys - send them (may be empty to clear)
       const keys = rotationDraft.extraKeys.split('\n').filter(k => k.trim())
       setRotationConfigs(prev => ({
         ...prev,
@@ -688,7 +820,7 @@ export default function SettingsPage() {
         } as RotationInfo & { _extraKeys: string },
       }))
     } else {
-      // Only rotateEveryN changed — preserve existing keys
+      // Only rotateEveryN changed - preserve existing keys
       setRotationConfigs(prev => ({
         ...prev,
         [rotationModal]: {
@@ -752,7 +884,7 @@ export default function SettingsPage() {
         return
       }
       if (result.keyCount === 0 && result.rotationCount === 0 && result.tunnelingCount === 0) {
-        toast.error('No keys to import — all values are empty or masked.')
+        toast.error('No keys to import - all values are empty or masked.')
         return
       }
       setPendingImport(result)
@@ -776,13 +908,30 @@ export default function SettingsPage() {
     }
     setSettingsDirty(true)
     setPendingImport(null)
-    toast.success('Keys imported — click "Save Settings" to persist.')
+    toast.success('Keys imported - click "Save Settings" to persist.')
   }, [pendingImport])
 
   const searchParams = useSearchParams()
   const validTabs = ['providers', 'skills', 'chat-skills', 'tradecraft', 'keys', 'mcp', 'system']
   const initialTab = searchParams.get('tab') || 'providers'
   const [activeTab, setActiveTab] = useState(validTabs.includes(initialTab) ? initialTab : 'providers')
+
+  // Unsaved-changes guard. Each tab hosts a distinct form: the API Keys tab uses
+  // the page-level `settingsDirty`; the providers/mcp/tradecraft tabs have child
+  // forms with local state that unmounts on tab switch, so they report dirtiness
+  // up via `childDirty`. Switching tabs, sidebar nav, and browser refresh all
+  // prompt when the tab being left has unsaved edits.
+  const [childDirty, setChildDirty] = useState(false)
+  const pageDirty = settingsDirty || childDirty
+  const { confirmDiscard } = useUnsavedChangesGuard(pageDirty)
+
+  const switchTab = useCallback(async (next: string) => {
+    if (next === activeTab) return
+    const leavingDirty = (activeTab === 'keys' && settingsDirty) || childDirty
+    if (leavingDirty && !(await confirmDiscard())) return
+    setChildDirty(false)
+    setActiveTab(next)
+  }, [activeTab, settingsDirty, childDirty, confirmDiscard])
 
   // Tradecraft Resources state
   type TcResource = import('@/components/settings/TradecraftResourceForm').TradecraftResource & {
@@ -904,25 +1053,25 @@ export default function SettingsPage() {
       </p>
 
       <div className={styles.tabBar}>
-        <button className={`${styles.tab} ${activeTab === 'providers' ? styles.tabActive : ''}`} onClick={() => setActiveTab('providers')}>
+        <button className={`${styles.tab} ${activeTab === 'providers' ? styles.tabActive : ''}`} onClick={() => switchTab('providers')}>
           LLM Providers
         </button>
-        <button className={`${styles.tab} ${activeTab === 'skills' ? styles.tabActive : ''}`} onClick={() => setActiveTab('skills')}>
+        <button className={`${styles.tab} ${activeTab === 'skills' ? styles.tabActive : ''}`} onClick={() => switchTab('skills')}>
           <Swords size={14} /> Agent Skills
         </button>
-        <button className={`${styles.tab} ${activeTab === 'chat-skills' ? styles.tabActive : ''}`} onClick={() => setActiveTab('chat-skills')}>
+        <button className={`${styles.tab} ${activeTab === 'chat-skills' ? styles.tabActive : ''}`} onClick={() => switchTab('chat-skills')}>
           <BookOpen size={14} /> Chat Skills
         </button>
-        <button className={`${styles.tab} ${activeTab === 'tradecraft' ? styles.tabActive : ''}`} onClick={() => setActiveTab('tradecraft')}>
+        <button className={`${styles.tab} ${activeTab === 'tradecraft' ? styles.tabActive : ''}`} onClick={() => switchTab('tradecraft')}>
           <BookOpen size={14} /> Tradecraft
         </button>
-        <button className={`${styles.tab} ${activeTab === 'keys' ? styles.tabActive : ''}`} onClick={() => setActiveTab('keys')}>
+        <button className={`${styles.tab} ${activeTab === 'keys' ? styles.tabActive : ''}`} onClick={() => switchTab('keys')}>
           API Keys & Tunneling
         </button>
-        <button className={`${styles.tab} ${activeTab === 'mcp' ? styles.tabActive : ''}`} onClick={() => setActiveTab('mcp')}>
+        <button className={`${styles.tab} ${activeTab === 'mcp' ? styles.tabActive : ''}`} onClick={() => switchTab('mcp')}>
           <Server size={14} /> MCP Tool Plugins
         </button>
-        <button className={`${styles.tab} ${activeTab === 'system' ? styles.tabActive : ''}`} onClick={() => setActiveTab('system')}>
+        <button className={`${styles.tab} ${activeTab === 'system' ? styles.tabActive : ''}`} onClick={() => switchTab('system')}>
           <Info size={14} /> System
         </button>
       </div>
@@ -950,6 +1099,7 @@ export default function SettingsPage() {
             userId={userId}
             provider={editingProvider}
             existingProviderTypes={providers.map(p => p.providerType)}
+            onDirtyChange={setChildDirty}
             onSave={() => {
               setShowProviderForm(false)
               setEditingProvider(null)
@@ -981,7 +1131,7 @@ export default function SettingsPage() {
                     <div className={styles.providerName}>{p.name}</div>
                     <div className={styles.providerMeta}>
                       {getProviderLabel(p.providerType)}
-                      {p.providerType === 'openai_compatible' && p.modelIdentifier && ` — ${p.modelIdentifier}`}
+                      {p.providerType === 'openai_compatible' && p.modelIdentifier && ` - ${p.modelIdentifier}`}
                     </div>
                   </div>
                   <div className={styles.providerActions}>
@@ -1174,6 +1324,7 @@ export default function SettingsPage() {
           <TradecraftResourceForm
             userId={userId!}
             resource={tcEditing}
+            onDirtyChange={setChildDirty}
             onSave={tcHandleSave}
             onCancel={tcHandleCancel}
           />
@@ -1216,16 +1367,32 @@ export default function SettingsPage() {
           <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
         ) : (
           <div className={styles.settingsGrid}>
-            <SecretField
-              label="GitHub Access Token"
-              hint="Required for GitHub Secret Hunt and TruffleHog scanners. Use repo scope for private repos, or a fine-grained token for specific repos only"
-              signupUrl="https://github.com/settings/tokens"
-              badges={['GitHub Secret Hunt', 'TruffleHog']}
-              value={settings.githubAccessToken}
-              visible={!!visibleFields.githubAccessToken}
-              onToggle={() => toggleFieldVisibility('githubAccessToken')}
-              onChange={v => updateSetting('githubAccessToken', v)}
+            {/* Each drawer carries its own anchor and title, so neither needs
+                a KeyGroup header above it. */}
+            <CredentialDrawer
+              id="github-keys"
+              title="GitHub &amp; Supply Chain"
+              intro="One token per consumer. Secret Hunt and Supply Chain scan a different set of repositories, so they hold separate github.com tokens: scope them differently, or revoke one without stopping the other. A GitHub Enterprise repository uses the Enterprise token instead, which is never sent to github.com."
+              groups={githubKeyGroups()}
+              value={name => (settings as unknown as Record<string, string>)[name] ?? ''}
+              isSet={name => !!(settings as unknown as Record<string, string>)[name]}
+              visible={name => !!visibleFields[name]}
+              onToggleVisibility={toggleFieldVisibility}
+              onChange={(name, v) => updateSetting(name as keyof typeof settings, v)}
             />
+
+            <CredentialDrawer
+              id="trufflehog-keys"
+              title="Secret Multiscanner"
+              intro="One key per source. A source whose key is mandatory cannot start until it is set; the scan card says which one is missing. Keys are stored per user and are never included in a project export."
+              groups={trufflehogKeyGroups()}
+              value={name => (settings as unknown as Record<string, string>)[name] ?? ''}
+              isSet={name => !!(settings as unknown as Record<string, string>)[name]}
+              visible={name => !!visibleFields[name]}
+              onToggleVisibility={toggleFieldVisibility}
+              onChange={(name, v) => updateSetting(name as keyof typeof settings, v)}
+            />
+
             <SecretField
               label="Tavily API Key"
               hint="Enables web_search tool for CVE research and exploit lookups"
@@ -1288,7 +1455,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="NVD API Key"
-              hint="NIST NVD API key — increases CVE lookup rate limit from 5 to 120 requests/30s"
+              hint="NIST NVD API key - increases CVE lookup rate limit from 5 to 120 requests/30s"
               signupUrl="https://nvd.nist.gov/developers/request-an-api-key"
               badges={['Recon Pipeline']}
               value={settings.nvdApiKey}
@@ -1300,7 +1467,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Vulners API Key"
-              hint="Vulners CVE database — alternative to NVD for vulnerability lookups with richer exploit data"
+              hint="Vulners CVE database - alternative to NVD for vulnerability lookups with richer exploit data"
               signupUrl="https://vulners.com/#register"
               badges={['Recon Pipeline']}
               value={settings.vulnersApiKey}
@@ -1312,7 +1479,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="URLScan API Key"
-              hint="Optional — used by URLScan.io OSINT enrichment for higher rate limits. Works without key (public results only)"
+              hint="Optional - used by URLScan.io OSINT enrichment for higher rate limits. Works without key (public results only)"
               signupUrl="https://urlscan.io/user/signup"
               badges={['Recon Pipeline']}
               value={settings.urlscanApiKey}
@@ -1325,7 +1492,7 @@ export default function SettingsPage() {
 
             <SecretField
               label="Censys API Token"
-              hint="Censys Platform personal access token — used by Recon Pipeline and Uncover engine"
+              hint="Censys Platform personal access token - used by Recon Pipeline and Uncover engine"
               signupUrl="https://accounts.censys.io/settings/personal-access-tokens"
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.censysApiToken}
@@ -1335,7 +1502,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Censys Organization ID"
-              hint="Censys Organization ID — paired with API Token above. Found on your Censys account page"
+              hint="Censys Organization ID - paired with API Token above. Found on your Censys account page"
               signupUrl="https://accounts.censys.io/settings/personal-access-tokens"
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.censysOrgId}
@@ -1344,18 +1511,8 @@ export default function SettingsPage() {
               onChange={v => updateSetting('censysOrgId', v)}
             />
             <SecretField
-              label="Censys Personal API Token"
-              hint="Personal Access Token from your Censys account — alternative to API ID + Secret. Takes precedence when both are set."
-              signupUrl="https://accounts.censys.io/settings/personal-access-tokens"
-              badges={['Recon Pipeline']}
-              value={settings.censysApiToken}
-              visible={!!visibleFields.censysApiToken}
-              onToggle={() => toggleFieldVisibility('censysApiToken')}
-              onChange={v => updateSetting('censysApiToken', v)}
-            />
-            <SecretField
               label="FOFA API Key"
-              hint="FOFA cyberspace search — asset discovery by banner, certificate, domain. Key format: email:key"
+              hint="FOFA cyberspace search - asset discovery by banner, certificate, domain. Key format: email:key"
               signupUrl="https://en.fofa.info/"
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.fofaApiKey}
@@ -1367,7 +1524,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="AlienVault OTX Key"
-              hint="Open Threat Exchange — threat intelligence pulses, malware indicators, passive DNS, reputation scoring"
+              hint="Open Threat Exchange - threat intelligence pulses, malware indicators, passive DNS, reputation scoring"
               signupUrl="https://otx.alienvault.com/settings"
               badges={['Recon Pipeline']}
               value={settings.otxApiKey}
@@ -1379,7 +1536,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Netlas API Key"
-              hint="Netlas.io — internet-wide scan data with banners, certificates, and WHOIS info"
+              hint="Netlas.io - internet-wide scan data with banners, certificates, and WHOIS info"
               signupUrl="https://app.netlas.io/profile/"
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.netlasApiKey}
@@ -1403,7 +1560,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="ZoomEye API Key"
-              hint="ZoomEye cyberspace search — host/device discovery with port, banner, and geo data"
+              hint="ZoomEye cyberspace search - host/device discovery with port, banner, and geo data"
               signupUrl="https://www.zoomeye.ai/profile"
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.zoomEyeApiKey}
@@ -1415,7 +1572,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Criminal IP API Key"
-              hint="AI-powered threat intelligence — IP/domain risk scoring, vulnerability detection, proxy/VPN/Tor identification"
+              hint="AI-powered threat intelligence - IP/domain risk scoring, vulnerability detection, proxy/VPN/Tor identification"
               signupUrl="https://search.criminalip.io/mypage/information"
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.criminalIpApiKey}
@@ -1424,6 +1581,30 @@ export default function SettingsPage() {
               onChange={v => updateSetting('criminalIpApiKey', v)}
               onConfigureRotation={() => openRotationModal('criminalIpApiKey')}
               rotationInfo={rotationConfigs.criminalip || null}
+            />
+            <SecretField
+              label="SecurityTrails API Key"
+              hint="SecurityTrails DNS history - reveals a domain's pre-CDN origin IPs. Used by Origin Discovery. Free tier available"
+              signupUrl="https://securitytrails.com/corp/api"
+              badges={['Recon Pipeline']}
+              value={settings.securitytrailsApiKey}
+              visible={!!visibleFields.securitytrailsApiKey}
+              onToggle={() => toggleFieldVisibility('securitytrailsApiKey')}
+              onChange={v => updateSetting('securitytrailsApiKey', v)}
+              onConfigureRotation={() => openRotationModal('securitytrailsApiKey')}
+              rotationInfo={rotationConfigs.securitytrails || null}
+            />
+            <SecretField
+              label="ViewDNS API Key"
+              hint="ViewDNS.info IP history - historical A records exposing the origin behind a CDN. Used by Origin Discovery"
+              signupUrl="https://viewdns.info/api/"
+              badges={['Recon Pipeline']}
+              value={settings.viewdnsApiKey}
+              visible={!!visibleFields.viewdnsApiKey}
+              onToggle={() => toggleFieldVisibility('viewdnsApiKey')}
+              onChange={v => updateSetting('viewdnsApiKey', v)}
+              onConfigureRotation={() => openRotationModal('viewdnsApiKey')}
+              rotationInfo={rotationConfigs.viewdns || null}
             />
 
             {/* Uncover group */}
@@ -1434,7 +1615,7 @@ export default function SettingsPage() {
             </div>
             <SecretField
               label="Quake API Key"
-              hint="360 Quake cyberspace search — asset discovery by service, certificate, and banner"
+              hint="360 Quake cyberspace search - asset discovery by service, certificate, and banner"
               signupUrl="https://quake.360.net/quake/#/index"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.quakeApiKey}
@@ -1446,7 +1627,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Hunter API Key"
-              hint="Qianxin Hunter cyberspace search — Chinese threat intelligence platform"
+              hint="Qianxin Hunter cyberspace search - Chinese threat intelligence platform"
               signupUrl="https://hunter.qianxin.com/"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.hunterApiKey}
@@ -1458,7 +1639,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="PublicWWW API Key"
-              hint="Search engine for source code — find websites using specific technologies, scripts, or snippets"
+              hint="Search engine for source code - find websites using specific technologies, scripts, or snippets"
               signupUrl="https://publicwww.com/profile/signup.html"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.publicWwwApiKey}
@@ -1470,7 +1651,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="HunterHow API Key"
-              hint="hunter.how internet search — asset discovery and reconnaissance"
+              hint="hunter.how internet search - asset discovery and reconnaissance"
               signupUrl="https://hunter.how/"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.hunterHowApiKey}
@@ -1482,7 +1663,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Google Custom Search API Key"
-              hint="Google Custom Search JSON API — for Uncover Google search engine (different from SerpAPI)"
+              hint="Google Custom Search JSON API - for Uncover Google search engine (different from SerpAPI)"
               signupUrl="https://developers.google.com/custom-search/v1/introduction"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.googleApiKey}
@@ -1492,7 +1673,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Google Custom Search CX"
-              hint="Programmable Search Engine ID — paired with Google API Key above"
+              hint="Programmable Search Engine ID - paired with Google API Key above"
               signupUrl="https://programmablesearchengine.google.com/controlpanel/create"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.googleApiCx}
@@ -1502,7 +1683,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Onyphe API Key"
-              hint="Onyphe — cyber defense search engine for exposed assets, threat detection, and attack surface management"
+              hint="Onyphe - cyber defense search engine for exposed assets, threat detection, and attack surface management"
               signupUrl="https://search.onyphe.io/signup"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.onypheApiKey}
@@ -1514,7 +1695,7 @@ export default function SettingsPage() {
             />
             <SecretField
               label="Driftnet API Key"
-              hint="Driftnet — fast internet-wide port and service discovery"
+              hint="Driftnet - fast internet-wide port and service discovery"
               signupUrl="https://driftnet.io/auth?state=signup"
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.driftnetApiKey}
@@ -1537,12 +1718,25 @@ export default function SettingsPage() {
           </h2>
         </div>
         <p className={styles.sectionHint}>
-          Configure reverse shell tunneling. Choose ngrok (free, single port) or chisel (multi-port, requires VPS). Changes apply immediately.
+          Configure reverse shell tunneling. Choose ngrok (free, single port) or chisel (requires VPS). Tunnels must be explicitly enabled below and are turned OFF automatically on restart - re-enable them each session (they expose an internet-reachable listener, breaking the LAN-only posture).
         </p>
         {settingsLoading ? (
           <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
         ) : (
           <div className={styles.settingsGrid}>
+            <div className="formGroup">
+              <label className="formLabel" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                <input
+                  type="checkbox"
+                  checked={settings.tunnelsEnabled}
+                  onChange={e => updateSetting('tunnelsEnabled', e.target.checked)}
+                />
+                <span>Enable tunnels</span>
+              </label>
+              <span className="formHint">
+                When off, saved credentials are stored but no tunnel is started. Enabling exposes port 4444 to the internet via ngrok/chisel.
+              </span>
+            </div>
             <SecretField
               label="ngrok Auth Token"
               hint="Enables ngrok TCP tunnel for reverse shells on port 4444. Stageless payloads only."
@@ -1562,12 +1756,12 @@ export default function SettingsPage() {
                 placeholder="e.g. http://your-vps.com:9090"
               />
               <span className="formHint">
-                Your VPS chisel server URL. Run on VPS: <code>chisel server -p 9090 --reverse</code>. Tunnels ports 4444 (handler) + 8080 (web delivery).
+                Your VPS chisel server URL. Run on VPS: <code>chisel server -p 9090 --reverse</code>. Tunnels port 4444 (reverse-shell handler).
               </span>
             </div>
             <SecretField
               label="Chisel Auth"
-              hint="user:pass for chisel server authentication (optional — only if your chisel server requires auth)"
+              hint="user:pass for chisel server authentication (optional - only if your chisel server requires auth)"
               value={settings.chiselAuth}
               visible={!!visibleFields.chiselAuth}
               onToggle={() => toggleFieldVisibility('chiselAuth')}
@@ -1585,9 +1779,13 @@ export default function SettingsPage() {
       </div></>}
 
       {/* Tab: System */}
-      {activeTab === 'mcp' && userId && <McpServersTab userId={userId} />}
+      {activeTab === 'mcp' && userId && <McpServersTab userId={userId} onDirtyChange={setChildDirty} />}
 
-      {activeTab === 'system' && <SystemSection />}
+      {activeTab === 'system' && (
+        <>
+          <SystemSection />
+        </>
+      )}
 
       {/* Skill upload modal */}
       <Modal
@@ -1639,7 +1837,7 @@ export default function SettingsPage() {
             maxLength={500}
           />
           <span className="formHint">
-            Helps the agent understand when to use this skill. Without a description, the first 500 characters of the markdown are used instead &mdash; a good description improves classification accuracy.
+            Helps the agent understand when to use this skill. Without a description, the first 500 characters of the markdown are used instead - a good description improves classification accuracy.
           </span>
         </div>
       </Modal>
@@ -1681,7 +1879,7 @@ export default function SettingsPage() {
             autoFocus
           />
           <span className="formHint">
-            Helps the agent understand when to use this skill. Without a description, the first 500 characters of the markdown are used instead &mdash; a good description improves classification accuracy.
+            Helps the agent understand when to use this skill. Without a description, the first 500 characters of the markdown are used instead - a good description improves classification accuracy.
           </span>
         </div>
       </Modal>
@@ -1812,7 +2010,7 @@ export default function SettingsPage() {
       <Modal
         isOpen={!!rotationModal}
         onClose={closeRotationModal}
-        title={`Key Rotation — ${rotationModal || ''}`}
+        title={`Key Rotation - ${rotationModal || ''}`}
         size="small"
         footer={
           <>
@@ -2088,7 +2286,6 @@ function SystemSection() {
   )
 }
 
-// Badge color mapping
 const BADGE_STYLES: Record<string, React.CSSProperties> = {
   'AI Agent': {
     display: 'inline-block',
@@ -2114,31 +2311,9 @@ const BADGE_STYLES: Record<string, React.CSSProperties> = {
     verticalAlign: 'middle',
     letterSpacing: '0.02em',
   },
-  'GitHub Secret Hunt': {
-    display: 'inline-block',
-    fontSize: '10px',
-    fontWeight: 600,
-    padding: '1px 6px',
-    borderRadius: '4px',
-    background: 'rgba(139, 92, 246, 0.12)',
-    color: '#8b5cf6',
-    marginLeft: '6px',
-    verticalAlign: 'middle',
-    letterSpacing: '0.02em',
-  },
-  'TruffleHog': {
-    display: 'inline-block',
-    fontSize: '10px',
-    fontWeight: 600,
-    padding: '1px 6px',
-    borderRadius: '4px',
-    background: 'rgba(139, 92, 246, 0.12)',
-    color: '#8b5cf6',
-    marginLeft: '6px',
-    verticalAlign: 'middle',
-    letterSpacing: '0.02em',
-  },
-}
+    // A badge with no entry here renders in the AI-Agent blue fallback. Define
+  // every badge you add.
+  }
 
 // Reusable secret field component
 function SecretField({
@@ -2220,7 +2395,7 @@ function SecretField({
         {hint}
         {signupUrl && (
           <>
-            {' — '}
+            {' - '}
             <a href={signupUrl} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)' }}>
               Get API key
             </a>

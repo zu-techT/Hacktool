@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserAccess } from '@/lib/session'
 import prisma from '@/lib/prisma'
 
 interface RouteParams {
@@ -37,6 +38,21 @@ const BUILT_IN_SKILLS = [
     description: 'Arbitrary file read via path traversal, Local File Inclusion, Remote File Inclusion, PHP wrapper chains (php://filter, data://, expect://), log poisoning, and Zip Slip archive-extraction tests',
   },
   {
+    id: 'access_control',
+    name: 'Broken Access Control',
+    description: 'Authorization bypass: forced browsing, IDOR / BOLA, vertical/horizontal privilege escalation, HTTP verb tampering, 401/403 path-normalization and trust-header bypass, hidden-field / role tampering, JWT attacks, and CORS/GraphQL authz flaws',
+  },
+  {
+    id: 'xxe',
+    name: 'XML External Entity',
+    description: 'XXE testing against XML parsers: in-band file read, php-filter source read, error-based and out-of-band exfiltration via external/local DTD, SSRF via entities, XInclude, content-type switching, and XXE in SVG/DOCX/SAML uploads',
+  },
+  {
+    id: 'crypto_attack',
+    name: 'Cryptographic Attacks',
+    description: 'Break trusted crypto: CBC padding oracles and bit-flipping, ECB analysis, stream/nonce reuse (two-time pad), JWT signature attacks (alg:none, HS/RS confusion, weak-secret cracking, kid/jwk/jku), hash length extension, RSA weaknesses, and predictable-token/PRNG reconstruction',
+  },
+  {
     id: 'brute_force_credential_guess',
     name: 'Credential Testing',
     description: 'Credential policy validation using Hydra against login services',
@@ -53,10 +69,12 @@ const BUILT_IN_SKILLS = [
   },
 ]
 
-// GET /api/users/[id]/attack-skills/available — Built-in + user skills for project toggle UI
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+// GET /api/users/[id]/attack-skills/available - Built-in + user skills for project toggle UI
+export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
+    const __denied = await requireUserAccess(request, id)
+    if (__denied) return __denied
 
     const userSkills = await prisma.userAttackSkill.findMany({
       where: { userId: id },

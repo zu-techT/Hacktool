@@ -6,7 +6,7 @@ import logging
 from typing import Optional, Tuple
 
 from state import LLMDecision, OutputAnalysis, ExtractedTargetInfo, ToolPlan
-from .json_utils import extract_json
+from .json_utils import extract_json, repair_trailing_json_delimiters
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +121,22 @@ def try_parse_llm_decision(response_text: str) -> Tuple[Optional[LLMDecision], O
 
         # Pre-process JSON to handle empty nested objects that would fail validation
         # LLM sometimes outputs empty objects like user_question: {} or phase_transition: {}
-        data = json.loads(json_str)
+        try:
+            data = json.loads(json_str)
+        except json.JSONDecodeError as original_error:
+            repaired_json = repair_trailing_json_delimiters(json_str)
+            if not repaired_json:
+                raise
+            try:
+                data = json.loads(repaired_json)
+            except json.JSONDecodeError:
+                # Preserve the original diagnostic when trailing delimiters
+                # were not the complete cause of the malformed response.
+                raise original_error
+            logger.warning(
+                "Recovered LLM JSON response by appending %d trailing delimiter(s)",
+                len(repaired_json) - len(json_str),
+            )
 
         # Remove empty user_question object (would fail validation due to required fields)
         if "user_question" in data and (not data["user_question"] or data["user_question"] == {}):
@@ -130,6 +145,10 @@ def try_parse_llm_decision(response_text: str) -> Tuple[Optional[LLMDecision], O
         # Remove empty phase_transition object
         if "phase_transition" in data and (not data["phase_transition"] or data["phase_transition"] == {}):
             data["phase_transition"] = None
+
+        # Remove empty skill_switch object
+        if "skill_switch" in data and (not data["skill_switch"] or data["skill_switch"] == {}):
+            data["skill_switch"] = None
 
         # Handle empty output_analysis object
         if "output_analysis" in data and (not data["output_analysis"] or data["output_analysis"] == {}):
@@ -162,6 +181,12 @@ def try_parse_llm_decision(response_text: str) -> Tuple[Optional[LLMDecision], O
                     data["fireteam_plan"] = None
                 else:
                     plan["members"] = valid_members
+
+        # NOTE: action=switch_skill with a missing/empty skill_switch is left
+        # as-is. skill_switch is Optional so model_validate still succeeds
+        # (skill_switch=None); the think_node dispatch branch handles None by
+        # rejecting with feedback and looping back to think — which keeps the
+        # agent alive rather than dropping it into the fallback complete() path.
 
         # Validate tool_plan when action is plan_tools
         if data.get("action") == "plan_tools" and data.get("tool_plan"):

@@ -7,10 +7,20 @@ import dynamic from 'next/dynamic'
 import type { Project } from '@prisma/client'
 import { validateProjectForm } from '@/lib/validation'
 import { isHardBlockedDomain } from '@/lib/hard-guardrail'
+import { validateDomainBatch } from '@/lib/domainBatch'
+import { tabForAnchor } from '@/lib/projectSettingsLinks'
+import { graphScanHref, type ScanModal } from '@/lib/scanModalLink'
 import { useProject } from '@/providers/ProjectProvider'
 import useReconStatus from '@/hooks/useReconStatus'
+import { useScanControls } from '@/hooks/useScanControls'
+import { ScanActions } from '@/components/scans/ScanActions'
+import { OtherScansModal } from '@/app/graph/components/OtherScansModal/OtherScansModal'
 import { useMultiPartialReconStatus } from '@/hooks/useMultiPartialReconStatus'
+import { useScanStartFailure } from '@/hooks/useScanStartFailure'
 import { useMultiPartialReconSSE } from '@/hooks/useMultiPartialReconSSE'
+import { useDirtyState } from '@/hooks/useDirtyState'
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard'
+import { useDetectedHostIp } from '@/hooks/useDetectedHostIp'
 import { useAlertModal, useToast, WikiInfoButton } from '@/components/ui'
 import type { PartialReconParams, PartialReconState } from '@/lib/recon-types'
 import { PARTIAL_RECON_PHASE_MAP } from '@/lib/recon-types'
@@ -44,13 +54,17 @@ import { MitreSection } from './sections/MitreSection'
 import { SecurityChecksSection } from './sections/SecurityChecksSection'
 import { GithubSection } from './sections/GithubSection'
 import { TrufflehogSection } from './sections/TrufflehogSection'
+import { SupplyChainReconSection } from './sections/SupplyChainReconSection'
+import { SupplyChainScanSection } from './sections/SupplyChainScanSection'
 import { AgentBehaviourSection } from './sections/AgentBehaviourSection'
 import { AttackSkillsSection } from './sections/AttackSkillsSection'
 import { ShodanSection } from './sections/ShodanSection'
 import { UrlscanSection } from './sections/UrlscanSection'
 import { SubdomainDiscoverySection } from './sections/SubdomainDiscoverySection'
+import { OriginDiscoverySection } from './sections/OriginDiscoverySection'
 import { ToolMatrixSection } from './sections/ToolMatrixSection'
 import { GvmScanSection } from './sections/GvmScanSection'
+import { SectionScanActions } from './sections/SectionScanActions'
 import { CypherFixSettingsSection } from './sections/CypherFixSettingsSection'
 import { RoeSection } from './sections/RoeSection'
 import { OsintEnrichmentSection } from './sections/OsintEnrichmentSection'
@@ -66,6 +80,7 @@ import { seedInitialModels, needsModelGate, hasNoConfiguredProvider } from './pr
 import { SavePresetModal } from './SavePresetModal'
 import { UserPresetDrawer } from './UserPresetDrawer'
 import { getPresetById, type ReconPreset } from '@/lib/recon-presets'
+import { resolveIpModeForPreset } from '@/lib/recon-presets/targeting'
 import { PRESET_EXCLUDED_FIELDS } from '@/lib/project-preset-utils'
 
 const WorkflowView = dynamic(
@@ -151,7 +166,39 @@ const MINIMAL_DEFAULTS: Partial<ProjectFormData> = {
   subdomainList: [],
   ipMode: false,
   targetIps: [],
+  domainBatchMode: false,
+  domainBatchHosts: [],
   scanModules: ['domain_discovery', 'port_scan', 'http_probe', 'resource_enum', 'vuln_scan'],
+}
+
+/** The target requirement per mode, shared by Save and Save-and-stay so the two
+ *  can never disagree about what a valid target is. Returns a message or null. */
+function validateTargetForMode(formData: ProjectFormData): string | null {
+  if (formData.domainBatchMode) {
+    const result = validateDomainBatch(formData.domainBatchHosts || [])
+    return result.ok ? null : result.errors.join('\n')
+  }
+  if (!formData.ipMode && !formData.targetDomain.trim()) {
+    return 'Target domain is required'
+  }
+  return null
+}
+
+/** The first target this project would scan that is permanently blocked, whatever
+ *  the mode. A batch must be checked group by group: one blocked domain in a list
+ *  of twenty is still a blocked scan. */
+function firstHardBlockedTarget(
+  formData: ProjectFormData
+): { domain: string; reason: string } | null {
+  const domains = formData.domainBatchMode
+    ? validateDomainBatch(formData.domainBatchHosts || []).groups.map(g => g.rootDomain)
+    : (!formData.ipMode && formData.targetDomain ? [formData.targetDomain] : [])
+
+  for (const domain of domains) {
+    const check = isHardBlockedDomain(domain)
+    if (check.blocked) return { domain, reason: check.reason }
+  }
+  return null
 }
 
 // Fetch defaults from the recon backend (single source of truth)
@@ -185,11 +232,22 @@ export function ProjectForm({
   const router = useRouter()
   const [activeTab, setActiveTab] = useState<TabId>('target')
   const [viewMode, setViewMode] = useState<'tabs' | 'workflow'>('workflow')
+  // A section anchor waiting to be scrolled to, e.g. arriving from an Other
+  // Scans card via /projects/<id>/settings#github-secret-hunting.
+  const [pendingAnchor, setPendingAnchor] = useState<string | null>(null)
   const [isLoadingDefaults, setIsLoadingDefaults] = useState(mode === 'create')
   const [formData, setFormData] = useState<ProjectFormData>(() => ({
     ...MINIMAL_DEFAULTS,
     ...initialData
   } as ProjectFormData))
+
+  // Dirty tracking: baseline = the last saved/loaded formData. Edit mode adopts
+  // the initial value on mount; create mode re-adopts once async defaults load
+  // (see the defaults effect below). Drives the Update/Save button + the
+  // unsaved-changes guard. Applying a preset mutates formData, so it naturally
+  // marks the form dirty -- fixing the "preset applied but never saved" footgun.
+  const { isDirty, setBaseline } = useDirtyState(formData)
+  const { guardedNavigate } = useUnsavedChangesGuard(isDirty)
 
   // Body wrapper ref -- used to pin log drawer top/bottom to the main content area
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -245,14 +303,41 @@ export function ProjectForm({
       .catch(() => setHasGithubToken(false))
   }, [userId])
 
+  // Deep link into one section: /projects/<id>/settings#github-secret-hunting.
+  // The tab has to be selected first - the section is not in the DOM until then -
+  // so the scroll is deferred to the effect below rather than done here.
+  const openSection = useCallback((anchor: string) => {
+    const tab = tabForAnchor(anchor)
+    if (!tab) return
+    setActiveTab(tab as TabId)
+    setPendingAnchor(anchor)
+  }, [])
+
+  useEffect(() => {
+    const anchor = window.location.hash.slice(1)
+    if (anchor) openSection(anchor)
+  }, [openSection])
+
+  // Both setters above batch into one render, so by the time this runs the
+  // section has been committed and can be scrolled to. Cleared either way: a
+  // missing element must not leave a scroll armed for a later tab switch.
+  useEffect(() => {
+    if (!pendingAnchor) return
+    document.getElementById(pendingAnchor)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    setPendingAnchor(null)
+  }, [pendingAnchor])
+
   // Prefer URL param on settings page so wordlist upload etc. always get a real id.
   // In create mode, generate a stable ID upfront so uploads (JS Recon, FFuf wordlists)
-  // can use it immediately — the same ID is sent to the backend on save.
+  // can use it immediately - the same ID is sent to the backend on save.
   const [generatedId] = useState(() =>
     typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '').slice(0, 25) : ''
   )
   const projectId =
     projectIdFromRoute ?? (initialData as { id?: string } | undefined)?.id ?? (mode === 'create' ? generatedId : undefined)
+  // Scan Queue (Phase 3): a temporary partial-recon start refusal offers Cancel /
+  // Add to queue instead of a dead-end toast.
+  const { handleStartFailure: handlePartialStartFailure } = useScanStartFailure(projectId ?? null)
 
   // Deep-link support: `?tab=<id>` (e.g. from the CodeFix "missing settings" alert
   // linking to `/projects/[id]/settings?tab=cypherfix`) opens that tab directly.
@@ -267,6 +352,20 @@ export function ProjectForm({
 
   // Track recon status in edit mode to reflect running state on the Start Recon button
   const { state: reconState } = useReconStatus({ projectId: mode === 'edit' ? (projectId ?? null) : null, enabled: mode === 'edit' })
+  // Host LAN IP suggested for the LHOST field (issue #180). Fetched in both create
+  // and edit mode; it is a separate signal, never merged into formData, so it never
+  // reaches the save payload.
+  const detectedHostIp = useDetectedHostIp()
+  // The same scan cluster the graph toolbar shows. Only polls in edit mode with
+  // a saved project: a create form has nothing to scan.
+  const scans = useScanControls({
+    projectId: mode === 'edit' ? projectId : null,
+    enabled: mode === 'edit' && Boolean(projectId),
+    // Slower than the graph page's default: this surface reports status, it is
+    // not the live view, and matching the default would double the orchestrator
+    // status traffic whenever both are open.
+    pollingInterval: 15_000,
+  })
   const isReconRunning = reconState?.status === 'running' || reconState?.status === 'starting'
   const isReconPaused = reconState?.status === 'paused'
   const isReconBusy = isReconRunning || isReconPaused
@@ -317,16 +416,24 @@ export function ProjectForm({
         : Promise.resolve(null),
     ]).then(([defaults, user]) => {
       const seeded = seedInitialModels(user)
-      setFormData(prev => ({
-        ...defaults,
-        ...prev,
-        ...initialData,
-        agentOpenaiModel: seeded.agentOpenaiModel,
-        aiPipelineModel: seeded.aiPipelineModel,
-      } as ProjectFormData))
+      let loaded: ProjectFormData | null = null
+      setFormData(prev => {
+        loaded = {
+          ...defaults,
+          ...prev,
+          ...initialData,
+          agentOpenaiModel: seeded.agentOpenaiModel,
+          aiPipelineModel: seeded.aiPipelineModel,
+        } as ProjectFormData
+        return loaded
+      })
+      // Adopt the post-load value as the dirty baseline so freshly-loaded
+      // defaults do NOT read as unsaved changes (would otherwise light up Save
+      // and trigger the guard on a pristine create form).
+      if (loaded) setBaseline(loaded)
       setIsLoadingDefaults(false)
     })
-  }, [mode, initialData, userId])
+  }, [mode, initialData, userId, setBaseline])
 
   // Provider gate: block creating a project when no LLM provider is configured.
   useEffect(() => {
@@ -385,11 +492,15 @@ export function ProjectForm({
       if (!res.ok) {
         const err = await res.json()
         toast.error(err.error || 'Failed to save')
+        return
       }
+      // Workflow toggles persist immediately; adopt the saved field into the
+      // baseline so the batched Update button + guard don't flag it as unsaved.
+      setBaseline(prev => ({ ...prev, [field]: value }))
     } catch {
       toast.error('Failed to save setting')
     }
-  }, [projectId, mode, toast])
+  }, [projectId, mode, toast, setBaseline])
 
   const updateMultipleFields = (fields: Partial<ProjectFormData>) => {
     setFormData(prev => ({ ...prev, ...fields }))
@@ -398,7 +509,7 @@ export function ProjectForm({
   const applyPreset = useCallback(async (preset: ReconPreset) => {
     // Apply ONLY this preset's settings on a clean backend-defaults baseline, so the
     // resulting recon config never depends on whichever preset was selected before
-    // (no merge-from-previous-state — that made disabled tools "stick" across presets).
+    // (no merge-from-previous-state - that made disabled tools "stick" across presets).
     // /api/projects/defaults carries no target-identity keys (name, targetDomain, IPs,
     // RoE), so the spread base `...prev` preserves everything the user entered; the
     // defaults reset every recon-tool field to its baseline; the preset then overrides
@@ -433,12 +544,26 @@ export function ProjectForm({
       }
       next.agentOpenaiModel = p.agentOpenaiModel
       next.aiPipelineModel = p.aiPipelineModel
+      // Drive Start-from-IP from the preset's declared target type. ipMode is a
+      // user-owned identity field (PRESET_EXCLUDED_FIELDS restored it to p above),
+      // so this metadata-driven flip is the ONLY place a preset can set the mode.
+      // Non-destructive: the now-hidden side (targetDomain / targetIps) is left
+      // intact so switching back does not lose what the user typed. resolve()
+      // returns undefined (leave as-is) in edit mode and for 'both' presets.
+      const currentTargetMode = prev.ipMode ? 'ip' : prev.domainBatchMode ? 'batch' : 'domain'
+      const resolvedIpMode = resolveIpModeForPreset(preset.targetProfile, mode, currentTargetMode)
+      if (resolvedIpMode !== undefined) {
+        next.ipMode = resolvedIpMode
+        // Switching to IP targeting cannot leave a batch flagged as well, or the
+        // project would claim two mutually exclusive modes.
+        if (resolvedIpMode) next.domainBatchMode = false
+      }
       return next as ProjectFormData
     })
     setAppliedPreset(preset)
     setIsPresetModalOpen(false)
     toast.success(`Recon preset "${preset.name}" applied`, 'Preset Applied')
-  }, [toast])
+  }, [toast, mode])
 
   const handleLoadUserPreset = useCallback((settings: Record<string, unknown>) => {
     // Only apply keys that already exist in the form: the merged settings can carry
@@ -487,8 +612,9 @@ export function ProjectForm({
       return
     }
 
-    if (!formData.ipMode && !formData.targetDomain.trim()) {
-      alertWarning('Target domain is required')
+    const targetError = validateTargetForMode(formData)
+    if (targetError) {
+      alertWarning(targetError)
       return
     }
 
@@ -500,12 +626,10 @@ export function ProjectForm({
     }
 
     // Hard guardrail: block government/public domains before hitting API
-    if (!formData.ipMode && formData.targetDomain) {
-      const hardCheck = isHardBlockedDomain(formData.targetDomain)
-      if (hardCheck.blocked) {
-        setGuardrailError(hardCheck.reason)
-        return
-      }
+    const blockedTarget = firstHardBlockedTarget(formData)
+    if (blockedTarget) {
+      setGuardrailError(blockedTarget.reason)
+      return
     }
 
     // No LLM provider configured -> ask to set one up, don't open the model picker.
@@ -527,6 +651,9 @@ export function ProjectForm({
         ...(mode === 'create' && projectId ? { id: projectId } : {}),
       }
       await onSubmit(submitData)
+      // Adopt the just-saved state as the new baseline so the form reads clean
+      // (create mode usually navigates away, but this keeps state correct if not).
+      setBaseline(formData)
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to save project'
       if (message.toLowerCase().includes('guardrail') || message.toLowerCase().includes('permanently blocked')) {
@@ -540,37 +667,50 @@ export function ProjectForm({
     }
   }
 
-  const handleSaveAndStay = async () => {
-    if (!onSaveAndStay) return
+  /** `after` runs only once the save actually succeeded - it is how the section
+   *  headers hand off to the graph page without navigating past a failed save.
+   *
+   *  Returns TRUE only when the project was actually written. Every early return
+   *  below is a validation refusal, and a caller that treats "resolved" as
+   *  "saved" will act on a save that never happened: the workflow node modal did
+   *  exactly that and closed itself on a validation error, dropping the operator
+   *  back to the graph with their unsaved input and only a transient alert to
+   *  explain it. */
+  const handleSaveAndStay = async (after?: () => void): Promise<boolean> => {
+    if (!onSaveAndStay) return false
 
     if (!formData.name.trim()) {
+      // Jump to the tab that owns the offending field, so the operator is not
+      // told "required" about something the current view does not show.
+      setActiveTab('target')
       alertWarning('Project name is required')
-      return
+      return false
     }
-    if (!formData.ipMode && !formData.targetDomain.trim()) {
-      alertWarning('Target domain is required')
-      return
+    const targetError = validateTargetForMode(formData)
+    if (targetError) {
+      setActiveTab('target')
+      alertWarning(targetError)
+      return false
     }
     const validationErrors = validateProjectForm(formData as unknown as Record<string, unknown>)
     if (validationErrors.length > 0) {
       alertWarning('Validation errors:\n' + validationErrors.map(e => `- ${e.message}`).join('\n'))
-      return
+      return false
     }
-    if (!formData.ipMode && formData.targetDomain) {
-      const hardCheck = isHardBlockedDomain(formData.targetDomain)
-      if (hardCheck.blocked) {
-        setGuardrailError(hardCheck.reason)
-        return
-      }
+    const blockedTarget = firstHardBlockedTarget(formData)
+    if (blockedTarget) {
+      setActiveTab('target')
+      setGuardrailError(blockedTarget.reason)
+      return false
     }
     // No LLM provider configured -> ask to set one up, don't open the model picker.
-    if (!(await ensureProviderConfigured())) return
+    if (!(await ensureProviderConfigured())) return false
 
     // Force explicit LLM model selection on create (agent + AI recon pipeline)
     if (needsModelGate(mode, formData.agentOpenaiModel, formData.aiPipelineModel)) {
       setPendingSaveAction('stay')
       setShowModelGate(true)
-      return
+      return false
     }
     try {
       const submitData = {
@@ -580,7 +720,10 @@ export function ProjectForm({
         ...(mode === 'create' && projectId ? { id: projectId } : {}),
       }
       await onSaveAndStay(submitData)
+      setBaseline(formData)
       toast.success('Project saved')
+      after?.()
+      return true
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to save project'
       if (message.toLowerCase().includes('guardrail') || message.toLowerCase().includes('permanently blocked')) {
@@ -591,8 +734,37 @@ export function ProjectForm({
       } else {
         alertError(message)
       }
+      return false
     }
   }
+
+  // Update Settings / Start to Scan on a scan section's own header. The first is
+  // the top bar's submit; the second saves in place (nothing to save = go now)
+  // and then opens that scan's modal on the graph page.
+  const updateSettingsFromSection = () => {
+    void handleSubmit({ preventDefault: () => {} } as React.FormEvent)
+  }
+
+  const startScanFromSection = (scan: ScanModal) => {
+    if (!projectId) return
+    const openScan = () => router.push(graphScanHref(projectId, scan))
+    if (!isDirty) {
+      openScan()
+      return
+    }
+    void handleSaveAndStay(openScan)
+  }
+
+  const sectionScanActions = (scan: ScanModal, scanLabel: string) =>
+    mode === 'edit' && projectId ? (
+      <SectionScanActions
+        onUpdateSettings={updateSettingsFromSection}
+        onStartScan={() => startScanFromSection(scan)}
+        scanLabel={scanLabel}
+        isDirty={isDirty}
+        isSubmitting={isSubmitting}
+      />
+    ) : undefined
 
   // Partial recon confirm handler
   const handlePartialReconConfirm = useCallback(async (params: PartialReconParams) => {
@@ -606,7 +778,13 @@ export function ProjectForm({
       })
       if (!response.ok) {
         const data = await response.json().catch(() => ({}))
-        toast.error(data.error || 'Failed to start partial recon')
+        setPartialReconToolId(null)
+        // Temporary -> Cancel / Add to queue; permanent -> error (Scan Queue Phase 3).
+        await handlePartialStartFailure(
+          'partial_recon',
+          { message: data.error || 'Failed to start partial recon', limit: data.limit, status: response.status },
+          params as unknown as Record<string, unknown>,
+        )
         return
       }
       const data: PartialReconState = await response.json()
@@ -620,7 +798,7 @@ export function ProjectForm({
     } finally {
       setIsPartialReconStarting(false)
     }
-  }, [projectId, toast])
+  }, [projectId, toast, handlePartialStartFailure])
 
   // Determine if form can be submitted
   const canSubmit = !isSubmitting && !isLoadingDefaults
@@ -659,7 +837,7 @@ export function ProjectForm({
               <button
                 type="button"
                 className={`reconStartButton${isReconBusy ? ' reconStartButtonActive' : ''}`}
-                onClick={() => router.push(isReconBusy ? `/graph?project=${projectId}&openlogs=recon` : `/graph?project=${projectId}&autostart=true`)}
+                onClick={() => guardedNavigate(() => router.push(isReconBusy ? `/graph?project=${projectId}&openlogs=recon` : `/graph?project=${projectId}&autostart=true`))}
                 disabled={isSubmitting || runningPartialToolIds.size > 0}
                 title={runningPartialToolIds.size > 0 ? 'Partial recon is running -- stop it first' : isReconRunning ? 'Recon is running -- click to view progress' : isReconPaused ? 'Recon is paused -- click to view' : 'Navigate to the graph page and start the full recon pipeline'}
               >
@@ -670,6 +848,8 @@ export function ProjectForm({
                 )}
                 {isReconRunning ? 'Running...' : isReconPaused ? 'Paused' : 'Start Recon Pipeline'}
               </button>
+
+              <ScanActions scans={scans} stealthMode={formData.stealthMode} />
               {/* Partial Recon Badges */}
               {activePartialRecons.length > 0 && (
                 <PartialReconBadges
@@ -686,7 +866,7 @@ export function ProjectForm({
             <button
               type="button"
               className="secondaryButton"
-              onClick={onCancel}
+              onClick={() => guardedNavigate(onCancel)}
               disabled={isSubmitting}
               title="Discard all unsaved changes and return to the previous page"
             >
@@ -728,8 +908,8 @@ export function ProjectForm({
           <button
             type="submit"
             className="primaryButton"
-            disabled={!canSubmit}
-            title={mode === 'create' ? 'Create the project with the current settings and start working' : 'Save all changes to the project settings'}
+            disabled={!canSubmit || !isDirty}
+            title={mode === 'create' ? 'Create the project with the current settings and start working' : !isDirty ? 'No unsaved changes' : 'Save all changes to the project settings'}
           >
             {isLoadingDefaults ? (
               <>
@@ -876,6 +1056,7 @@ export function ProjectForm({
             <ShodanSection data={formData} updateField={updateField} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('Shodan') : undefined} />
             <UrlscanSection data={formData} updateField={updateField} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('Urlscan') : undefined} />
             <OsintEnrichmentSection data={formData} updateField={updateField} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('OsintEnrichment') : undefined} onRunUncover={mode === 'edit' && projectId ? () => setPartialReconToolId('Uncover') : undefined} />
+            <OriginDiscoverySection data={formData} updateField={updateField} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('OriginDiscovery') : undefined} />
           </>
         )}
 
@@ -884,7 +1065,7 @@ export function ProjectForm({
             {!formData.naabuEnabled && !formData.masscanEnabled && (
               <div className={styles.shodanWarning}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-                <span>Both port scanners are disabled. The recon pipeline will skip port scanning entirely &mdash; downstream modules (HTTP probe, vulnerability scanning) require open ports to function and will produce no results.</span>
+                <span>Both port scanners are disabled. The recon pipeline will skip port scanning entirely - downstream modules (HTTP probe, vulnerability scanning) require open ports to function and will produce no results.</span>
               </div>
             )}
             <NaabuSection data={formData} updateField={updateField} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('Naabu') : undefined} />
@@ -914,7 +1095,10 @@ export function ProjectForm({
         )}
 
         {activeTab === 'jsrecon' && viewMode === 'tabs' && (
-          <JsReconSection data={formData} updateField={updateField} projectId={projectId} mode={mode} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('JsRecon') : undefined} />
+          <>
+            <JsReconSection data={formData} updateField={updateField} projectId={projectId} mode={mode} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('JsRecon') : undefined} />
+            <SupplyChainReconSection data={formData} updateField={updateField} onRun={mode === 'edit' && projectId ? () => setPartialReconToolId('SupplyChainRecon') : undefined} />
+          </>
         )}
 
         {activeTab === 'vuln' && viewMode === 'tabs' && (
@@ -940,14 +1124,25 @@ export function ProjectForm({
 
         {activeTab === 'integrations' && (
           <>
-            <GvmScanSection data={formData} updateField={updateField} />
-            <GithubSection data={formData} updateField={updateField} hasGithubToken={hasGithubToken} />
-            <TrufflehogSection data={formData} updateField={updateField} hasGithubToken={hasGithubToken} />
+            <GvmScanSection data={formData} updateField={updateField}
+              actions={sectionScanActions('gvm', 'the GVM scan')} />
+            <GithubSection data={formData} updateField={updateField} hasGithubToken={hasGithubToken}
+              actions={sectionScanActions('other', 'Other Scans')} />
+            <TrufflehogSection data={formData} updateField={updateField}
+              projectId={projectId ?? null} mode={mode}
+              actions={sectionScanActions('other', 'Other Scans')} />
+            {/* Supply-Chain (L1): its input (uploaded SBOM / lockfile, GitHub
+                repository, or an org to batch) is configured here, next to the
+                other Other-Scans tools. The card in Other Scans owns only the
+                run controls and stays disabled until this is set. */}
+            <SupplyChainScanSection data={formData} updateField={updateField}
+              projectId={projectId ?? null} mode={mode}
+              actions={sectionScanActions('other', 'Other Scans')} />
           </>
         )}
 
         {activeTab === 'agent' && (
-          <AgentBehaviourSection data={formData} updateField={updateField} />
+          <AgentBehaviourSection data={formData} updateField={updateField} detectedHostIp={detectedHostIp} />
         )}
 
         {activeTab === 'toolmatrix' && (
@@ -1080,6 +1275,41 @@ export function ProjectForm({
           }}
         />
       )}
+
+      {/* The same modal the graph page opens. Log drawers are deliberately not
+          wired: this surface has nowhere to render a live log stream, so those
+          controls stay disabled rather than opening an empty panel. */}
+      <OtherScansModal
+        isOpen={scans.otherScansOpen}
+        onClose={scans.closeOtherScans}
+        projectId={projectId ?? undefined}
+        onOpenProjectSettings={(anchor) => {
+          // The link's href is this very page, so the hash is updated here to
+          // keep a refresh landing on the section the operator asked for.
+          scans.closeOtherScans()
+          window.history.replaceState(null, '', `#${anchor}`)
+          openSection(anchor)
+        }}
+        hasReconData={scans.hasReconData}
+        hasGithubToken={hasGithubToken}
+        githubHuntStatus={scans.githubHunt.state?.status}
+        onStartGithubHunt={() => void scans.githubHunt.startGithubHunt()}
+        onPauseGithubHunt={() => void scans.githubHunt.pauseGithubHunt()}
+        onResumeGithubHunt={() => void scans.githubHunt.resumeGithubHunt()}
+        onStopGithubHunt={() => void scans.githubHunt.stopGithubHunt()}
+        onDownloadGithubHuntJSON={() => projectId && window.open(`/api/github-hunt/${projectId}/download`, '_blank')}
+        trufflehogProfiles={scans.trufflehog.profiles}
+        trufflehogRunsBySource={scans.trufflehog.bySource}
+        onStartTrufflehog={(source) => void scans.trufflehog.startTrufflehog(source)}
+        onStopTrufflehog={(source) => void scans.trufflehog.stopTrufflehog(source)}
+        onDownloadTrufflehogJSON={() => projectId && window.open(`/api/trufflehog/${projectId}/download`, '_blank')}
+        supplyChainStatus={scans.supplyChain.state?.status}
+        onStartSupplyChain={() => void scans.supplyChain.startSupplyChain()}
+        onPauseSupplyChain={() => void scans.supplyChain.pauseSupplyChain()}
+        onResumeSupplyChain={() => void scans.supplyChain.resumeSupplyChain()}
+        onStopSupplyChain={() => void scans.supplyChain.stopSupplyChain()}
+        onDownloadSupplyChainJSON={() => projectId && window.open(`/api/supply-chain/${projectId}/download`, '_blank')}
+      />
     </form>
   )
 }

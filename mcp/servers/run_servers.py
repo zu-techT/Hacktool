@@ -118,11 +118,22 @@ def run_server(name: str, config: dict, transport: str = "sse"):
                 module.start_hydra_progress_server(hydra_progress_port)
                 logger.info(f"Started Hydra progress server on port {hydra_progress_port}")
 
-            module.mcp.run(
-                transport="sse",
-                host="0.0.0.0",
-                port=config["port"]
-            )
+            # Bind 0.0.0.0 INSIDE the container so the agent can reach us over
+            # the internal `redamon` bridge; host publish is loopback-only. Wrap
+            # the SSE app in bearer-token auth (STRIDE S9/S10). serve_sse_with_auth
+            # fails CLOSED: it requires MCP_AUTH_TOKEN and does not fall back to an
+            # unauthenticated server. If the auth module itself cannot be imported
+            # we REFUSE to start this server (fail-closed) instead of serving it
+            # plaintext, so a broken auth wiring is loud, not silent.
+            try:
+                from _auth_middleware import serve_sse_with_auth
+            except Exception as e:  # noqa: BLE001
+                logger.error(
+                    f"[{name}] _auth_middleware import failed ({e}); REFUSING to "
+                    f"start this MCP server without bearer auth (fail-closed)."
+                )
+                raise
+            serve_sse_with_auth(module.mcp, host="0.0.0.0", port=config["port"])
         else:
             module.mcp.run(transport="stdio")
 

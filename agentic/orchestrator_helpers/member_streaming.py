@@ -32,11 +32,6 @@ _member_streaming_ctx: ContextVar[Optional["MemberScopedCallback"]] = ContextVar
 )
 
 
-def get_member_streaming() -> Optional["MemberScopedCallback"]:
-    """Return the active MemberScopedCallback, or None if not inside a member."""
-    return _member_streaming_ctx.get()
-
-
 def resolve_streaming_callback(streaming_callbacks: dict, session_id: str):
     """Returns the member-scoped proxy if set, else the root callback.
 
@@ -116,7 +111,10 @@ class MemberScopedCallback:
     # ----- Tool lifecycle -----
 
     async def on_tool_start(self, tool_name: str, tool_args: dict,
-                            wave_id: Optional[str] = None, step_index: Optional[int] = None):
+                            wave_id: Optional[str] = None, step_index: Optional[int] = None,
+                            **kwargs):
+        # **kwargs absorbs root-only params (e.g. step_id) that emit_streaming_events
+        # now threads through; fireteam tool cards pair per member panel, not by step_id.
         await self._real.on_fireteam_tool_start(
             fireteam_id=self._fireteam_id,
             member_id=self._member_id,

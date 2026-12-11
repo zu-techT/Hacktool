@@ -101,10 +101,25 @@ RUN pip install --no-cache-dir uv
 # Declared AFTER core pip install so changing SKIP_KB doesn't bust that cache layer.
 ARG SKIP_KB=false
 
+# PyTorch wheel source. Defaults to the CPU-only index (~200 MB). `pip install
+# torch` on linux/amd64 otherwise pulls the CUDA wheel, which vendors ~2.5 GB of
+# nvidia-* runtime libs this workload never uses (embeddings run on CPU via
+# faiss-cpu). A GPU host builds with
+#   --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
+# which redamon.sh sets from the frozen build decision (`.gpu-enabled` marker).
+# Pre-installing torch here means sentence-transformers below finds it already
+# satisfied and never reaches for the default CUDA wheel.
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+
 # KB heavy dependencies: torch, sentence-transformers, faiss-cpu
 # Skipped when SKIP_KB=true (--skipkbase flag)
 RUN if [ "$SKIP_KB" != "true" ]; then \
-        pip install --no-cache-dir -r requirements-kb.txt; \
+        pip install --no-cache-dir torch --index-url "$TORCH_INDEX_URL" \
+        && pip install --no-cache-dir -r requirements-kb.txt \
+        && TORCH_INDEX_URL="$TORCH_INDEX_URL" python -c "import torch,os,sys; \
+want_cpu='/cpu' in os.environ.get('TORCH_INDEX_URL',''); \
+got_cpu=torch.__version__.endswith('+cpu'); \
+sys.exit(0) if want_cpu==got_cpu else (print(f'FATAL: TORCH_INDEX_URL asked for {\"cpu\" if want_cpu else \"cuda\"} but torch is {torch.__version__}'), sys.exit(1))"; \
     fi
 
 # Pre-download the embedding model (~1.3 GB) unless KB is skipped.
@@ -125,12 +140,37 @@ RUN if [ "$SKIP_KB" != "true" ]; then \
         python -c "from sentence_transformers import CrossEncoder; CrossEncoder('${KB_RERANKER_MODEL}')"; \
     fi
 
+# CVE Intel (extended) MCP server. Baked in so the "CVE Intel (extended)"
+# preset works out of the box and SURVIVES container restarts (issue #165),
+# instead of requiring a manual git-clone into an ephemeral /tmp dir. The
+# upstream package is `cve_mcp`, exposed as the `cve-mcp` console script
+# (stdio by default) — the preset invokes that binary directly, no cwd needed.
+# Placed after the heavy KB layers so it never busts their (slow) build cache.
+# The `git config` is not incidental: pip shells out to bookworm's git 2.39 for
+# this VCS install, and GitHub answers its HTTP/2 git-upload-pack POST with 401
+# (surfacing as a credential prompt in a TTY-less build).
+RUN git config --system http.version HTTP/1.1 && \
+    pip install --no-cache-dir "git+https://github.com/mukul975/cve-mcp-server.git@main"
+
+# Trivy vuln scanner + its MCP plugin, baked in so the "Trivy" preset works
+# out of the box (issue #165 audit). Two gotchas handled here: (1) Trivy is
+# NOT in the Debian apt repos, so it's installed via the official script;
+# (2) `trivy mcp` is a PLUGIN (github.com/aquasecurity/trivy-mcp), not a
+# built-in subcommand — so the binary alone is not enough, the plugin must
+# be installed too. The plugin lands in /root/.trivy (the runtime HOME) and
+# is baked into the image, surviving container restarts. Version pinned for
+# reproducible builds.
+ARG TRIVY_VERSION=v0.73.0
+RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+        | sh -s -- -b /usr/local/bin "${TRIVY_VERSION}" \
+    && trivy plugin install mcp
+
 # Copy application code
 # - graph_db/ : shared Neo4j schema (used by both agent and KB)
-# - knowledge_base/ : KB package (sibling to agentic/, imported as `knowledge_base`)
+# - services/knowledge_base/ : KB package (COPY-baked, imported as `knowledge_base`)
 # - agentic/ : the agent itself (orchestrator, tools, prompts, skills, ...)
 COPY graph_db/ ./graph_db/    
-COPY knowledge_base/ ./knowledge_base/
+COPY services/knowledge_base/ ./knowledge_base/
 COPY agentic/ ./
 
 # Make knowledge_base and graph_db importable as top-level packages

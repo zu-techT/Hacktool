@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
-import { getSession } from '../../graph/neo4j'
+import { getGraphSession } from '../../graph/neo4j'
+import { requireEffectiveUser, requireConversationAccess } from '@/lib/access'
 
 // GET /api/conversations/[id] - Get conversation with all messages
 export async function GET(
@@ -9,6 +10,11 @@ export async function GET(
 ) {
   try {
     const { id } = await params
+
+    const eff = await requireEffectiveUser()
+    if (eff instanceof NextResponse) return eff
+    const guard = await requireConversationAccess(eff, id)
+    if (guard instanceof NextResponse) return guard
 
     const conversation = await prisma.conversation.findUnique({
       where: { id },
@@ -43,6 +49,12 @@ export async function PATCH(
 ) {
   try {
     const { id } = await params
+
+    const eff = await requireEffectiveUser()
+    if (eff instanceof NextResponse) return eff
+    const guard = await requireConversationAccess(eff, id)
+    if (guard instanceof NextResponse) return guard
+
     const body = await request.json()
 
     const allowedFields = ['title', 'status', 'agentRunning', 'currentPhase', 'iterationCount', 'activeSkillId']
@@ -76,6 +88,11 @@ export async function DELETE(
   try {
     const { id } = await params
 
+    const eff = await requireEffectiveUser()
+    if (eff instanceof NextResponse) return eff
+    const guard = await requireConversationAccess(eff, id)
+    if (guard instanceof NextResponse) return guard
+
     // Fetch conversation to get sessionId (= chain_id in Neo4j)
     const conversation = await prisma.conversation.findUnique({
       where: { id },
@@ -86,9 +103,29 @@ export async function DELETE(
       return NextResponse.json({ error: 'Conversation not found' }, { status: 404 })
     }
 
-    // Delete attack chain nodes from Neo4j (fire-and-forget — don't block on failure)
+    // STOP the running agent task for this session FIRST. Deleting a conversation
+    // used to leave its agent loop running headlessly: it kept iterating and
+    // re-MERGEing its AttackChain into Neo4j, so the graph repopulated moments
+    // after we cleared it (and it kept burning LLM tokens). Cancelling the task
+    // before the graph/DB delete makes the cleanup stick. Best-effort.
     try {
-      const neo4jSession = getSession()
+      const AGENT_API_URL = process.env.AGENT_API_URL || process.env.NEXT_PUBLIC_AGENT_API_URL || 'http://agent:8080'
+      await fetch(`${AGENT_API_URL}/agent-session/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_id: conversation.userId,
+          project_id: conversation.projectId,
+          session_id: conversation.sessionId,
+        }),
+      })
+    } catch (stopError) {
+      console.error('Failed to stop agent session before delete (continuing):', stopError)
+    }
+
+    // Delete attack chain nodes from Neo4j (fire-and-forget - don't block on failure)
+    try {
+      const neo4jSession = getGraphSession()
       try {
         await neo4jSession.run(
           `MATCH (n)

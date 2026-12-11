@@ -4,8 +4,11 @@ import type { Prisma } from '@prisma/client'
 import { unlink } from 'fs/promises'
 import { existsSync } from 'fs'
 import path from 'path'
-import { getSession } from '@/app/api/graph/neo4j'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { clearProjectGraph } from '@/lib/graphRestore'
 import { orchestratorFetch } from '@/lib/orchestrator'
+import { isInternalRequest, isScannerRequest } from '@/lib/session'
+import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
 
 // Path to output directories (fallback for local deletion)
 const RECON_OUTPUT_PATH = process.env.RECON_OUTPUT_PATH || '/home/samuele/Progetti didattici/RedAmon/recon/output'
@@ -23,6 +26,18 @@ interface RouteParams {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
+
+    // Ownership: the agent/orchestrator (INTERNAL_API_KEY) and scanners
+    // (SCANNER_API_KEY, S3/E6) read projects with X-Internal-Key (carve-out);
+    // every browser caller may only read a project owned by their effective user
+    // (admin only while simulating that user). Closes the BOLA where any
+    // logged-in user could read another user's project by id (S15/E15).
+    if (!isInternalRequest(request) && !isScannerRequest(request)) {
+      const eff = await requireEffectiveUser()
+      if (eff instanceof NextResponse) return eff
+      const access = await requireProjectAccess(eff, id)
+      if (access instanceof NextResponse) return access
+    }
 
     const project = await prisma.project.findUnique({
       where: { id },
@@ -98,6 +113,13 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 export async function PUT(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
+
+    // Only the project's effective owner may mutate it (admin while simulating).
+    const eff = await requireEffectiveUser()
+    if (eff instanceof NextResponse) return eff
+    const access = await requireProjectAccess(eff, id)
+    if (access instanceof NextResponse) return access
+
     const body = await request.json()
 
     // Remove fields that shouldn't be updated directly
@@ -112,6 +134,77 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
     }
     if (Array.isArray(updateData.targetIps)) {
       updateData.targetIps = updateData.targetIps.map((s: string) => s.trim()).filter(Boolean)
+    }
+
+    // Domain batch: the derived groups are the project's SCOPE (the hard guardrail,
+    // the agent and the pipeline all read them), so they are recomputed here from
+    // the raw host list and a client-supplied domainBatchGroups is NEVER trusted.
+    //
+    // Keyed on the project actually BEING a batch, not on the key being present in
+    // the body: the project form PUTs the whole row, so `domainBatchHosts: []` is
+    // present on every single-domain and IP project too. Validating on presence
+    // rejected all of those with "Domain batch mode needs at least one hostname"
+    // and made every project edit fail.
+    const willBeBatch = 'domainBatchMode' in updateData
+      ? updateData.domainBatchMode === true
+      : (await prisma.project.findUnique({
+          where: { id }, select: { domainBatchMode: true },
+        }))?.domainBatchMode === true
+
+    // A client-supplied grouping is never trusted; it is always re-derived below.
+    if ('domainBatchGroups' in updateData) delete updateData.domainBatchGroups
+
+    // Re-derive the scope ONLY when this update actually changes the host list or
+    // flips the mode. A partial save - a single module toggle auto-saving
+    // `{ katanaEnabled: false }` - carries neither, so the stored groups are left
+    // untouched. Without this guard the absent domainBatchHosts read as empty and
+    // every field toggle on a batch project 400'd with "needs at least one hostname".
+    const touchesBatchScope = 'domainBatchHosts' in updateData || 'domainBatchMode' in updateData
+    if (willBeBatch && touchesBatchScope) {
+      const { validateDomainBatch } = await import('@/lib/domainBatch')
+      const raw = updateData.domainBatchHosts
+      const hosts: string[] = Array.isArray(raw)
+        ? raw.filter((h: unknown): h is string => typeof h === 'string')
+        : typeof raw === 'string' ? raw.split(',') : []
+      const batch = validateDomainBatch(hosts)
+      if (!batch.ok) {
+        return NextResponse.json({ error: batch.errors.join(' ') }, { status: 400 })
+      }
+      updateData.domainBatchHosts = batch.groups.flatMap(g => g.hosts)
+      updateData.domainBatchGroups = batch.groups
+    }
+
+    // Mutually exclusive modes, enforced on update as well as create: recon checks
+    // IP_MODE first, so a project flagged both ways silently never runs its batch.
+    const nextIpMode = 'ipMode' in updateData ? updateData.ipMode === true : undefined
+    const nextBatchMode = 'domainBatchMode' in updateData ? updateData.domainBatchMode === true : undefined
+    if (nextIpMode && nextBatchMode) {
+      return NextResponse.json(
+        { error: 'A project cannot be in both IP mode and Domain batch mode.' },
+        { status: 400 },
+      )
+    }
+
+    // Supply-chain input: supplyChainRepoUrl becomes a `git clone` argument in
+    // the scan container, so it is validated server-side. The Other Scans UI
+    // validates too, but a direct PUT bypasses it.
+    // A GitHub Enterprise host is allowed only when the operator registered it in
+    // their global settings, so the allowlist is read from there (never from the
+    // request). Only looked up when a supply-chain field is actually being written.
+    if ('supplyChainRepoUrl' in updateData || 'supplyChainInputMode' in updateData
+        || 'supplyChainRepoRef' in updateData || 'supplyChainOrgName' in updateData) {
+      const [{ validateSupplyChainInput }, { allowedGithubHosts }] = await Promise.all([
+        import('@/lib/validation/supplyChainInput'),
+        import('@/lib/github/ownerTarget'),
+      ])
+      const userSettings = await prisma.userSettings.findUnique({
+        where: { userId: eff.userId }, select: { githubEnterpriseHost: true },
+      }).catch(() => null)
+      const err = validateSupplyChainInput(
+        updateData, allowedGithubHosts(userSettings?.githubEnterpriseHost))
+      if (err) {
+        return NextResponse.json({ error: err }, { status: 400 })
+      }
     }
 
     // Fireteam settings: server-side Zod validation so a direct API call
@@ -172,7 +265,7 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
     // Ensure Domain node exists in Neo4j (create if missing, update if domain changed)
     if (!project.ipMode && project.targetDomain) {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           await session.run(
             `MERGE (d:Domain {name: $name, user_id: $userId, project_id: $projectId})
@@ -208,14 +301,73 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
 }
 
 // DELETE /api/projects/[id] - Delete project and all associated data
-export async function DELETE(_request: NextRequest, { params }: RouteParams) {
+export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
 
-    // 1. Delete project from PostgreSQL
+    // Only the project's effective owner may delete it (admin while simulating).
+    const eff = await requireEffectiveUser()
+    if (eff instanceof NextResponse) return eff
+    const access = await requireProjectAccess(eff, id)
+    if (access instanceof NextResponse) return access
+
+    // Collect captured-traffic body refs BEFORE the cascade removes the rows, so
+    // we can ref-counted-GC the now-unreferenced blobs afterward (§6.6). Prisma
+    // cascade removes the rows but never touches the filesystem.
+    let capturedBodyRefs: (string | null)[] = []
+    try {
+      const doomed = await prisma.capturedHttpTransaction.findMany({
+        where: { projectId: id }, select: { reqBodyRef: true, respBodyRef: true },
+      })
+      capturedBodyRefs = doomed.flatMap(r => [r.reqBodyRef, r.respBodyRef])
+    } catch (e) {
+      console.warn('Could not enumerate captured body refs before project delete:', e)
+    }
+
+    // C-7: stop in-flight work BEFORE deleting. A container that is mid-write keeps
+    // writing project_id-stamped nodes after the row is gone, resurrecting the
+    // deleted project's graph as unreachable orphans; and a scanner falls back to
+    // DEFAULT_*_SETTINGS on a 404, so a job dispatched against a deleted project
+    // would scan with defaults. Cancel queued work and stop running scans first.
+    try {
+      await prisma.jobQueue.updateMany({
+        where: { projectId: id, status: { in: ['queued', 'dispatching', 'running', 'needs_review'] } },
+        data: { status: 'canceled', finishedAt: new Date() },
+      })
+    } catch (e) {
+      console.warn('Could not cancel queued jobs before project delete:', e)
+    }
+    // Best-effort stop of each PROJECT-LEVEL scan container. Run-based scans
+    // (partial_recon, ai_attack) are keyed by run-id, not project, so they are not
+    // stopped here; they finish on their own and their orphaned nodes are swept by
+    // the graph read-path reconcile. Still strictly better than the prior behavior
+    // (which stopped nothing).
+    await Promise.allSettled([
+      ...['recon', 'gvm', 'github-hunt', 'supply-chain'].map(kind =>
+        orchestratorFetch(`${RECON_ORCHESTRATOR_URL}/${kind}/${id}/stop`, { method: 'POST' }),
+      ),
+      // TruffleHog is run-keyed (one run per source, several in parallel), so a
+      // single project-level stop would leave every source but one running with
+      // its project row already gone. stop-all loops the nested state dict.
+      orchestratorFetch(`${RECON_ORCHESTRATOR_URL}/trufflehog/${id}/stop-all`, { method: 'POST' }),
+    ])
+
+    // 1. Delete project from PostgreSQL (cascades captured_http_transactions +
+    //    job_queue rows)
     await prisma.project.delete({
       where: { id }
     })
+
+    // 1b. GC captured body blobs this project exclusively owned (ref-counted).
+    if (capturedBodyRefs.length > 0) {
+      try {
+        const { gcOrphanBodies } = await import('@/lib/captureBodies')
+        const gc = await gcOrphanBodies(capturedBodyRefs)
+        if (gc.deleted > 0) console.log(`[project-delete] GC'd ${gc.deleted} captured body blobs for project ${id}`)
+      } catch (e) {
+        console.warn('Captured body-blob GC failed on project delete:', e)
+      }
+    }
 
     // 2. Delete all output JSON files via orchestrator (it has write permissions)
     //    This covers: recon, GVM, and GitHub Secret Hunt JSON files
@@ -252,13 +404,12 @@ export async function DELETE(_request: NextRequest, { params }: RouteParams) {
 
     // 3. Delete all Neo4j nodes for this project
     try {
-      const session = getSession()
+      const session = getGraphSession()
       try {
-        // Delete all nodes that belong to this project (DETACH DELETE removes relationships too)
-        await session.run(
-          `MATCH (n {project_id: $projectId}) DETACH DELETE n`,
-          { projectId: id }
-        )
+        // Via the shared helper: a raw `MATCH (n {project_id})` here also swept
+        // the global CVE/CWE/CAPEC nodes, which are shared with every other
+        // project that found them, taking those projects' links down too.
+        await clearProjectGraph(session, id)
         console.log(`Deleted Neo4j nodes for project: ${id}`)
       } finally {
         await session.close()

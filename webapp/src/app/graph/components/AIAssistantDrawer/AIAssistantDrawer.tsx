@@ -22,6 +22,7 @@ import { useModelPicker } from './hooks/useModelPicker'
 import { useSettingsModal } from './hooks/useSettingsModal'
 import { useWebSocketHandler } from './hooks/useWebSocketHandler'
 import { useConversationRestoration } from './hooks/useConversationRestoration'
+import { clearProjectSession } from './sessionMemory'
 import { useSendHandlers } from './hooks/useSendHandlers'
 import { useDownloadMarkdown } from './hooks/useDownloadMarkdown'
 
@@ -145,13 +146,14 @@ export function AIAssistantDrawer({
   // ─── Conversation persistence ─────────────────────────────────────────────
   const {
     conversations,
+    loading: conversationsLoading,
     fetchConversations,
     createConversation,
     deleteConversation,
     loadConversation,
   } = useConversations(projectId, userId)
 
-  // ─── handleNewChat (cross-cutting — touches state from multiple hooks) ─────
+  // ─── handleNewChat (cross-cutting - touches state from multiple hooks) ─────
   // Defined before useConversationRestoration via a stable ref pattern
   const handleNewChatRef = useRef<() => void>(() => {})
   const updateConvMetaRef = useRef<(updates: Record<string, any>) => Promise<void>>(async () => {})
@@ -161,8 +163,10 @@ export function AIAssistantDrawer({
     conversationId, setConversationId,
     showHistory, setShowHistory,
     handleSelectConversation,
+    resyncActiveConversation,
     handleHistoryNewChat,
     handleDeleteConversation,
+    restoreForProject,
   } = useConversationRestoration({
     loadConversation,
     deleteConversation,
@@ -209,8 +213,11 @@ export function AIAssistantDrawer({
     setConversationId(null)
     setShowHistory(false)
     setActiveSkill(null)
+    // Explicit "new chat": forget this project's saved session so a later
+    // switch back starts fresh rather than reopening the abandoned chat.
+    clearProjectSession(projectId)
     onResetSession?.()
-  }, [resetChatState, resetInteractionState, resetScrollState, setConversationId, setShowHistory, setActiveSkill, onResetSession])
+  }, [resetChatState, resetInteractionState, resetScrollState, setConversationId, setShowHistory, setActiveSkill, onResetSession, projectId])
 
   // Keep ref up-to-date
   useEffect(() => { handleNewChatRef.current = handleNewChat }, [handleNewChat])
@@ -242,6 +249,10 @@ export function AIAssistantDrawer({
     graphViewCypher,
     enabled: isOpen,
     onMessage: handleWebSocketMessage,
+    // On (re)connect, if we just restored a still-running session, re-read it
+    // now that the backend has flushed its persist queue so the timeline is
+    // complete (fixes the empty/partial chat that trickles in over seconds).
+    onConnect: useCallback(() => { resyncActiveConversation(sessionId) }, [resyncActiveConversation, sessionId]),
   })
 
   // ─── Send handlers ────────────────────────────────────────────────────────
@@ -283,6 +294,7 @@ export function AIAssistantDrawer({
     iterationCount,
     modelName: modelName ?? '',
     todoList,
+    sessionId,
   })
 
   // ─── Side effects ─────────────────────────────────────────────────────────
@@ -315,6 +327,18 @@ export function AIAssistantDrawer({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId])
 
+  // Per-project session memory: when the current project actually changes,
+  // restore THAT project's last-open session (or a fresh chat), so the previous
+  // project's conversation never leaks in. Skips the initial mount so opening
+  // the drawer for the first time keeps its existing blank behavior.
+  const prevProjectIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    const prev = prevProjectIdRef.current
+    prevProjectIdRef.current = projectId
+    if (prev === null || prev === projectId || !projectId) return
+    restoreForProject()
+  }, [projectId, restoreForProject])
+
   // ─── Drawer width (persisted per-user, drag handle on left edge) ───────────
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     if (typeof window === 'undefined') return DEFAULT_WIDTH_PX
@@ -345,7 +369,7 @@ export function AIAssistantDrawer({
       try {
         window.localStorage.setItem(WIDTH_STORAGE_KEY, String(Math.round(lastWidthRef.current)))
       } catch {
-        // localStorage unavailable — width still applies for the session.
+        // localStorage unavailable - width still applies for the session.
       }
     }
     document.addEventListener('mousemove', handleMouseMove)
@@ -394,6 +418,7 @@ export function AIAssistantDrawer({
         onClose={onClose}
         onOpenFileSystem={onOpenFileSystem}
         conversations={conversations}
+        conversationsLoading={conversationsLoading}
         handleSelectConversation={handleSelectConversation}
         handleDeleteConversation={handleDeleteConversation}
         handleHistoryNewChat={handleHistoryNewChat}

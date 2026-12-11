@@ -1,3 +1,4 @@
+import { formatNeo4jDateTime } from '../../utils/formatters'
 import {
   timestampSlug,
   downloadStreaming,
@@ -13,13 +14,15 @@ export interface RedZoneExportColumn {
 }
 
 export interface RedZoneExportConfig {
-  rows: object[]
+  // Readonly: exporting only ever iterates, and the rows handed in are a
+  // filtered view the table also renders from.
+  rows: readonly object[]
   sheetName: string
   fileSlug: string
-  columns: RedZoneExportColumn[]
+  columns: readonly RedZoneExportColumn[]
 }
 
-function* lazyDictRows(rows: object[], columns: RedZoneExportColumn[]): Iterable<Record<string, unknown>> {
+function* lazyDictRows(rows: readonly object[], columns: readonly RedZoneExportColumn[]): Iterable<Record<string, unknown>> {
   for (const row of rows) {
     const out: Record<string, unknown> = {}
     for (const col of columns) {
@@ -29,21 +32,24 @@ function* lazyDictRows(rows: object[], columns: RedZoneExportColumn[]): Iterable
   }
 }
 
-function* lazyDictRowsForJson(rows: object[], columns: RedZoneExportColumn[]): Iterable<Record<string, unknown>> {
+function* lazyDictRowsForJson(rows: readonly object[], columns: readonly RedZoneExportColumn[]): Iterable<Record<string, unknown>> {
   for (const row of rows) {
     const out: Record<string, unknown> = {}
     for (const col of columns) {
       const v = (row as Record<string, unknown>)[col.key]
-      out[col.header] = v ?? null
+      // A Neo4j temporal would serialise as a nested {year:{low..}} object and
+      // make the JSON export disagree with the CSV and with the cell.
+      const temporal = typeof v === 'object' && v !== null ? formatNeo4jDateTime(v) : null
+      out[col.header] = temporal ?? v ?? null
     }
     yield out
   }
 }
 
 export async function exportRedZoneCsv<T extends object>(
-  rows: T[],
+  rows: readonly T[],
   _sheetName: string,
-  columns: RedZoneExportColumn[],
+  columns: readonly RedZoneExportColumn[],
   fileSlug: string,
 ): Promise<void> {
   const headers = columns.map(c => c.header)
@@ -55,9 +61,9 @@ export async function exportRedZoneCsv<T extends object>(
 }
 
 export async function exportRedZoneJson<T extends object>(
-  rows: T[],
+  rows: readonly T[],
   _sheetName: string,
-  columns: RedZoneExportColumn[],
+  columns: readonly RedZoneExportColumn[],
   fileSlug: string,
 ): Promise<void> {
   await downloadStreaming(
@@ -68,9 +74,9 @@ export async function exportRedZoneJson<T extends object>(
 }
 
 export async function exportRedZoneMarkdown<T extends object>(
-  rows: T[],
+  rows: readonly T[],
   sheetName: string,
-  columns: RedZoneExportColumn[],
+  columns: readonly RedZoneExportColumn[],
   fileSlug: string,
 ): Promise<void> {
   const headers = columns.map(c => c.header)

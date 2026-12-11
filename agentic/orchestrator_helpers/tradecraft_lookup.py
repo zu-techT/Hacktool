@@ -20,7 +20,7 @@ module is not yet wired up. PDF handling is a sub-extractor branch inside
 Tier 1.
 
 See plan: /home/samuele/.claude/plans/harmonic-inventing-crown.md
-See README: readmes/README.TRADECRAFT.md
+See README: docs/readmes/README.TRADECRAFT.md
 """
 
 from __future__ import annotations
@@ -35,6 +35,18 @@ import re
 import socket
 import sqlite3
 import textwrap
+import contextvars
+from project_settings import get_setting
+
+# Per-session tradecraft catalog (concurrency isolation). The parsed resource
+# list and its slug index are bound to the current asyncio task so concurrent
+# projects don't fetch each other's resources. Backed by ContextVars via the
+# _resources/_by_slug properties on the manager; default None falls back to the
+# last-set baseline (single-session / non-task callers behave as before).
+_tc_resources_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "tc_resources", default=None)
+_tc_by_slug_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "tc_by_slug", default=None)
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -805,7 +817,10 @@ def _split_github_url(url: str) -> Optional[Tuple[str, str]]:
     if not m:
         return None
     owner, repo = m.groups()
-    return owner, repo.rstrip(".git")
+    # NB: use removesuffix, NOT rstrip(".git") — rstrip strips any trailing
+    # chars in the set {'.','g','i','t'}, mangling repos like "streamlit" ->
+    # "streaml" or "nuclei" -> "nucle" and 404ing the GitHub API (issue #153).
+    return owner, repo.removesuffix(".git")
 
 
 async def _build_sitemap_github_repo(base_url: str, github_token: str = "") -> Dict[str, Any]:
@@ -1469,6 +1484,30 @@ class TradecraftLookupManager:
         self._github_token: str = ""
         self._section_sem = asyncio.Semaphore(max(1, section_picker_concurrency))
 
+    # ---- Per-session catalog (ContextVar-backed; isolates concurrent projects) ----
+    # All reads of self._resources / self._by_slug transparently resolve to the
+    # current asyncio task's catalog (set by set_resources in _apply_project_
+    # settings), falling back to the last-set baseline when the task never set one.
+    @property
+    def _resources(self):
+        v = _tc_resources_ctx.get()
+        return v if v is not None else self.__dict__.get("_resources_base", [])
+
+    @_resources.setter
+    def _resources(self, value):
+        self.__dict__["_resources_base"] = value
+        _tc_resources_ctx.set(value)
+
+    @property
+    def _by_slug(self):
+        v = _tc_by_slug_ctx.get()
+        return v if v is not None else self.__dict__.get("_by_slug_base", {})
+
+    @_by_slug.setter
+    def _by_slug(self, value):
+        self.__dict__["_by_slug_base"] = value
+        _tc_by_slug_ctx.set(value)
+
     # ---- Setters called from orchestrator._apply_project_settings ----
 
     def set_resources(self, raw_resources: List[Dict[str, Any]]) -> None:
@@ -1540,9 +1579,11 @@ class TradecraftLookupManager:
     # ---- Tool factory ----
 
     def get_tool(self) -> Optional[Callable]:
-        """Returns the @tool-decorated callable, or None if no enabled resources."""
-        if not self._resources:
-            return None
+        """Returns the @tool-decorated callable. Always returns the tool (kept
+        permanently registered) so its presence never races across concurrent
+        sessions; the closure reads this session's resources at call time and
+        _invoke returns a graceful "resource not configured" when the current
+        session has none (e.g. tradecraft disabled for that project)."""
         manager = self
 
         @tool
@@ -1742,7 +1783,9 @@ class TradecraftLookupManager:
         if force_refresh:
             self.cache.invalidate(r.url)
         fetched = await fetch_tier1(
-            r.url, timeout=self.fetch_timeout, github_token=token
+            r.url,
+            timeout=get_setting('TRADECRAFT_FETCH_TIMEOUT', self.fetch_timeout),
+            github_token=token,
         )
         if "application/pdf" not in (fetched.content_type or ""):
             return f"PDF '{r.slug}': URL no longer returns a PDF (got {fetched.content_type!r})."
@@ -1784,7 +1827,8 @@ class TradecraftLookupManager:
                 f"Available: {', '.join(sorted(self._by_slug.keys())) or '(none)'}."
             )
         token = r.github_token_override or self._github_token
-        ttl = r.cache_ttl_sec or DEFAULT_TTLS_BY_TYPE.get(r.resource_type, self.default_ttl)
+        ttl = r.cache_ttl_sec or DEFAULT_TTLS_BY_TYPE.get(
+            r.resource_type, get_setting('TRADECRAFT_DEFAULT_TTL_SEC', self.default_ttl))
         cache_status = "miss"
         tier = 1
 
@@ -1906,8 +1950,9 @@ class TradecraftLookupManager:
                 target_url,
                 mcp_manager=self.mcp_manager,
                 github_token=token,
-                timeout=self.fetch_timeout,
-                tier2_threshold_bytes=self.tier2_threshold_bytes,
+                timeout=get_setting('TRADECRAFT_FETCH_TIMEOUT', self.fetch_timeout),
+                tier2_threshold_bytes=get_setting(
+                    'TRADECRAFT_TIER2_THRESHOLD_BYTES', self.tier2_threshold_bytes),
             )
             tier = fetched.tier
             if not fetched.text:

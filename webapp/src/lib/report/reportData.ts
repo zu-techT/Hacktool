@@ -1,10 +1,11 @@
 /**
- * Report Data Layer — gathers all Neo4j graph + PostgreSQL data for report generation.
+ * Report Data Layer - gathers all Neo4j graph + PostgreSQL data for report generation.
  * Reuses query patterns from analytics routes but runs them in a single session.
  */
 
 import prisma from '@/lib/prisma'
-import { getSession } from '@/app/api/graph/neo4j'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 import type { Project, Remediation } from '@prisma/client'
 import { corroborateAttackFindings } from './aiAttackFindings'
 import type { AiAttackFindingRecord, RawAttackRow } from './aiAttackFindings'
@@ -19,7 +20,7 @@ function toNum(val: unknown): number {
 /** Run a query function with its own Neo4j session, auto-closing when done. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function withSession<T>(fn: (session: any) => Promise<T>): Promise<T> {
-  const session = getSession()
+  const session = getGraphSession()
   try {
     return await fn(session)
   } finally {
@@ -90,13 +91,32 @@ export interface ExploitSuccess {
 
 export interface TrufflehogFindingRecord {
   detectorName: string
+  /** Raw TruffleHog bool. Prefer validationStatus: `verified: false` conflates
+   *  "the API said it is dead" with "we never checked". */
   verified: boolean
+  validationStatus: string | null
+  source: string | null
+  findingKind: string | null
   redacted: string | null
-  repository: string | null
-  file: string | null
+  /** Generalises the old `repository`: a repo, image, bucket, model or endpoint. */
+  asset: string | null
+  /** Generalises the old `file`: a file path, layer path, object key or URL. */
+  location: string | null
   commit: string | null
   line: number | null
   link: string | null
+  // Deprecated aliases, kept one release for templates not yet migrated.
+  repository: string | null
+  file: string | null
+}
+
+export interface TrufflehogSourceSummary {
+  source: string
+  target: string | null
+  status: string | null
+  total: number
+  live: number
+  assets: number
 }
 
 export interface SecretRecord {
@@ -131,6 +151,19 @@ export interface JsReconFindingRecord {
   detail: string | null
   evidence: string | null
   sourceUrl: string | null
+}
+
+export interface SupplyChainFindingRecord {
+  purl: string
+  name: string | null
+  version: string | null
+  ecosystem: string | null
+  verdict: string
+  sourceTool: string | null
+  advisoryId: string | null
+  severity: string | null
+  title: string | null
+  baseUrl: string | null
 }
 
 export interface GraphqlFindingRecord {
@@ -231,6 +264,10 @@ export interface ReportData {
   graphOverview: {
     totalNodes: number
     nodeCounts: { label: string; count: number }[]
+    /** Findings the operator suppressed as noise. Excluded from every count and
+     *  table in the report; surfaced only as this number, so the reader knows
+     *  the assessment's scope without the noise being reprinted. */
+    suppressedCount: number
     subdomainStats: { total: number; resolved: number; uniqueIps: number }
     endpointCoverage: { baseUrls: number; endpoints: number; parameters: number }
     certificateHealth: { total: number; expired: number; expiringSoon: number }
@@ -273,7 +310,12 @@ export interface ReportData {
   trufflehog: {
     totalFindings: number
     verifiedFindings: number
+    /** Credentials CONFIRMED live by the owning API. The number an operator
+     *  acts on first, and the one a summary should lead with. */
+    liveFindings: number
     repositories: number
+    /** One row per scanned source; several run in parallel per project. */
+    sources: TrufflehogSourceSummary[]
     findings: TrufflehogFindingRecord[]
   }
 
@@ -292,6 +334,15 @@ export interface ReportData {
     bySeverity: { severity: string; count: number }[]
     byType: { findingType: string; count: number }[]
     findings: JsReconFindingRecord[]
+  }
+
+  // Supply Chain (malicious / vulnerable dependencies)
+  supplyChain: {
+    totalPackages: number
+    maliciousCount: number
+    suspiciousCount: number
+    byEcosystem: { ecosystem: string; count: number }[]
+    findings: SupplyChainFindingRecord[]
   }
 
   // GraphQL Security Scanner
@@ -340,7 +391,7 @@ export interface ReportData {
     modelFamilies: string[]
     byInterfaceType: { interfaceType: string; count: number }[]
     findings: AiSurfaceRecord[]
-    // AI Attack Surface (garak/pyrit/giskard/promptfoo) — CONFIRMED tested vulns,
+    // AI Attack Surface (garak/pyrit/giskard/promptfoo) - CONFIRMED tested vulns,
     // corroborated across tools (§9). Empty until an attack scan has run.
     attackFindings: AiAttackFindingRecord[]
     attackToolsRun: string[]   // distinct tools that produced findings
@@ -426,12 +477,12 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
   const [project, remediations] = await Promise.all([
     prisma.project.findUniqueOrThrow({ where: { id: projectId } }),
     prisma.remediation.findMany({
-      where: { projectId },
+      where: { projectId, status: { not: 'dismissed' } },
       orderBy: [{ priority: 'desc' }, { severity: 'asc' }],
     }),
   ])
 
-  // Fetch all Neo4j data — each query group gets its own session
+  // Fetch all Neo4j data - each query group gets its own session
   // (Neo4j doesn't allow concurrent queries on a single session)
   const [
     graphOverview,
@@ -442,6 +493,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
     trufflehogData,
     secretsData,
     jsReconData,
+    supplyChainData,
     graphqlData,
     vhostSniData,
     webCachePoisonData,
@@ -456,6 +508,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
     withSession(s => queryTrufflehog(s, projectId)),
     withSession(s => querySecrets(s, projectId)),
     withSession(s => queryJsRecon(s, projectId)),
+    withSession(s => querySupplyChain(s, projectId)),
     withSession(s => queryGraphql(s, projectId)),
     withSession(s => queryVhostSni(s, projectId)),
     withSession(s => queryWebCachePoison(s, projectId)),
@@ -482,7 +535,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
     }
     const totalCves = uniqueCveIds.size
 
-    // CVE severity counts — derive from CVSS scores in cveChains (c.severity is often unset on nodes)
+    // CVE severity counts - derive from CVSS scores in cveChains (c.severity is often unset on nodes)
     let cveCriticalCount = 0, cveHighCount = 0, cveMediumCount = 0, cveLowCount = 0
     const countedCves = new Set<string>()
     for (const c of cveIntelligence.cveChains) {
@@ -528,6 +581,10 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
     const jsReconScore = jsReconData.bySeverity
       .filter((d: { severity: string; count: number }) => d.severity === 'critical' || d.severity === 'high')
       .reduce((sum: number, d: { severity: string; count: number }) => sum + d.count, 0) * 40
+    // Supply chain: a MALICIOUS dependency is malware the target actually ships,
+    // so it is weighted like a verified secret (80). A GuardDog 'suspicious' hit
+    // is heuristic evidence only, so it is weighted well below that.
+    const supplyChainScore = supplyChainData.maliciousCount * 80 + supplyChainData.suspiciousCount * 20
     const graphqlScore = graphqlData.bySeverity.reduce((sum: number, d: { severity: string; count: number }) => {
       const w = d.severity === 'critical' ? 60 : d.severity === 'high' ? 30 : d.severity === 'medium' ? 10 : d.severity === 'low' ? 3 : 1
       return sum + d.count * w
@@ -558,7 +615,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
     }
     // AI surface contribution: AI-tagged endpoints, RAG ingest endpoints,
     // and prompt-injectable parameters each add a flat weight. Conservative
-    // weights — these are *discovery* findings (a surface exists), not
+    // weights - these are *discovery* findings (a surface exists), not
     // confirmed vulns. Calibrated to match injectableScore (25/param).
     // Confirmed AI Attack Surface findings carry the most weight: unlike recon
     // signals (surface that *might* be exploitable), these are vulns a tool
@@ -579,7 +636,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
       + secretsScore + sensitiveFilesScore + injectableScore
       + expiredCertScore + missingHeaderScore
       + trufflehogScore + jsReconScore + graphqlScore + otxScore + vhostSniScore
-      + webCachePoisonScore + aiSurfaceScore
+      + webCachePoisonScore + aiSurfaceScore + supplyChainScore
     const riskScore = Math.min(100, Math.round(15 * Math.log(rawRisk + 1)))
     const riskLabel: 'Critical' | 'High' | 'Medium' | 'Low' | 'Minimal' =
       riskScore >= 80 ? 'Critical' : riskScore >= 60 ? 'High'
@@ -587,7 +644,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
 
     // Fireteam (multi-agent) deployments, keyed by this project's conversations.
     // Authoritative findings-per-member come from Neo4j ChainFinding rows
-    // filtered by fireteam_id + source_agent — Postgres findingsCount may be
+    // filtered by fireteam_id + source_agent - Postgres findingsCount may be
     // stale (fire-and-forget writes).
     let fireteamsBlock: ReportData['fireteams'] = undefined
     try {
@@ -606,7 +663,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
           // Count ChainFinding rows in Neo4j by (fireteam_id, source_agent)
           // and use those as authoritative per-member findings.
           const ftKeys = ftRows.map(f => f.fireteamIdKey)
-          const ftSession = getSession()
+          const ftSession = getGraphSession()
           let authoritativeCounts: Map<string, number> = new Map()
           try {
             const ftFindingsRes = await ftSession.run(
@@ -681,6 +738,7 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
       trufflehog: trufflehogData,
       secrets: secretsData,
       jsRecon: jsReconData,
+      supplyChain: supplyChainData,
       graphqlScan: graphqlData,
       vhostSni: vhostSniData,
       webCachePoison: webCachePoisonData,
@@ -715,7 +773,8 @@ export async function gatherReportData(projectId: string): Promise<ReportData> {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function queryGraphOverview(session: any, pid: string) {
   const nodeRes = await session.run(
-    `MATCH (n {project_id: $pid}) RETURN labels(n)[0] AS label, count(n) AS count ORDER BY count DESC`,
+    `MATCH (n {project_id: $pid}) WHERE ${notMuted('n')}
+     RETURN labels(n)[0] AS label, count(n) AS count ORDER BY count DESC`,
     { pid }
   )
   const subRes = await session.run(
@@ -806,9 +865,20 @@ async function queryGraphOverview(session: any, pid: string) {
     openPorts: toNum(r.get('openPorts')),
   }))
 
+  // How much noise was suppressed. Reports EXCLUDE muted findings entirely -- a
+  // client deliverable should not carry findings the operator judged noise -- but
+  // silently omitting them would misrepresent the assessment's scope. One count
+  // line keeps the report honest without reprinting what was suppressed.
+  const suppressedRes = await session.run(
+    `MATCH (n:Muted {project_id: $pid}) RETURN count(n) AS total`,
+    { pid }
+  )
+  const suppressedCount = toNum(suppressedRes.records[0]?.get('total') ?? 0)
+
   return {
     totalNodes: nodeCounts.reduce((s: number, n: { count: number }) => s + n.count, 0),
     nodeCounts,
+    suppressedCount,
     subdomainStats: subRec
       ? { total: toNum(subRec.get('total')), resolved: toNum(subRec.get('resolved')), uniqueIps: toNum(subRec.get('uniqueIps')) }
       : { total: 0, resolved: 0, uniqueIps: 0 },
@@ -920,11 +990,13 @@ async function queryAttackSurface(session: any, pid: string) {
 async function queryVulnerabilities(session: any, pid: string) {
   const sevRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid})
+    WHERE ${notMuted('v')}
      RETURN v.severity AS severity, count(v) AS count`,
     { pid }
   )
   const findingsRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid})
+    WHERE ${notMuted('v')}
      OPTIONAL MATCH (parent)-[:HAS_VULNERABILITY]->(v)
      OPTIONAL MATCH (v)-[:FOUND_AT]->(ep:Endpoint)
      OPTIONAL MATCH (v)-[:AFFECTS_PARAMETER]->(param:Parameter)
@@ -962,6 +1034,7 @@ async function queryVulnerabilities(session: any, pid: string) {
   )
   const gvmRemRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'gvm'})
+    WHERE ${notMuted('v')}
      RETURN CASE WHEN v.remediated = true THEN 'Remediated' ELSE 'Open' END AS status,
             count(v) AS count`,
     { pid }
@@ -1018,6 +1091,7 @@ async function queryCveIntelligence(session: any, pid: string) {
   )
   const exploitRes = await session.run(
     `MATCH (ex:ExploitGvm {project_id: $pid})
+    WHERE ${notMuted('ex')}
      OPTIONAL MATCH (ex)-[:EXPLOITED_CVE]->(c:CVE)
      RETURN ex.name AS name, ex.severity AS severity, ex.target_ip AS targetIp,
             ex.target_port AS targetPort, ex.cvss_score AS cvssScore,
@@ -1029,7 +1103,9 @@ async function queryCveIntelligence(session: any, pid: string) {
   const ghRes = await session.run(
     `OPTIONAL MATCH (d:Domain {project_id: $pid})-[:HAS_GITHUB_HUNT]->()-[:HAS_REPOSITORY]->(r:GithubRepository)
      OPTIONAL MATCH (r)-[:HAS_PATH]->()-[:CONTAINS_SECRET]->(sec:GithubSecret)
+       WHERE ${notMuted('sec')}
      OPTIONAL MATCH (r)-[:HAS_PATH]->()-[:CONTAINS_SENSITIVE_FILE]->(sf:GithubSensitiveFile)
+       WHERE ${notMuted('sf')}
      RETURN count(DISTINCT r) AS repos, count(DISTINCT sec) AS secrets, count(DISTINCT sf) AS sensitiveFiles`,
     { pid }
   )
@@ -1138,22 +1214,44 @@ async function queryAttackChains(session: any, pid: string) {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function queryTrufflehog(session: any, pid: string) {
+  // Untyped asset match `(a)` on purpose: assets carry one of five labels
+  // (Repository/Image/Model/Bucket/Endpoint) and naming one would silently drop
+  // every non-git source from the report.
   const summaryRes = await session.run(
-    `OPTIONAL MATCH (d:Domain {project_id: $pid})-[:HAS_TRUFFLEHOG_SCAN]->(ts:TrufflehogScan)
-     OPTIONAL MATCH (ts)-[:HAS_REPOSITORY]->(tr:TrufflehogRepository)
-     OPTIONAL MATCH (tr)-[:HAS_FINDING]->(tf:TrufflehogFinding)
+    `OPTIONAL MATCH (d:Domain {project_id: $pid})-[:HAS_MULTISCANNER_SCAN]->(ts:MultiscannerScan)
+     OPTIONAL MATCH (ts)-[:HAS_ASSET]->(a)
+     OPTIONAL MATCH (a)-[:HAS_FINDING]->(tf:MultiscannerFinding)
+       WHERE ${notMuted('tf')}
      RETURN count(DISTINCT tf) AS total,
             count(DISTINCT CASE WHEN tf.verified = true THEN tf END) AS verified,
-            count(DISTINCT tr) AS repos`,
+            count(DISTINCT CASE WHEN tf.validation_status = 'validated' THEN tf END) AS live,
+            count(DISTINCT a) AS assets`,
+    { pid }
+  )
+  const bySourceRes = await session.run(
+    `MATCH (d:Domain {project_id: $pid})-[:HAS_MULTISCANNER_SCAN]->(ts:MultiscannerScan)
+     OPTIONAL MATCH (ts)-[:HAS_ASSET]->(a)-[:HAS_FINDING]->(tf:MultiscannerFinding)
+       WHERE ${notMuted('tf')}
+     RETURN ts.source AS source, ts.target AS target, ts.status AS status,
+            count(DISTINCT tf) AS total,
+            count(DISTINCT CASE WHEN tf.validation_status = 'validated' THEN tf END) AS live,
+            count(DISTINCT a) AS assets
+     ORDER BY live DESC, total DESC`,
     { pid }
   )
   const findingsRes = await session.run(
-    `MATCH (d:Domain {project_id: $pid})-[:HAS_TRUFFLEHOG_SCAN]->()-[:HAS_REPOSITORY]->(tr:TrufflehogRepository)-[:HAS_FINDING]->(tf:TrufflehogFinding)
+    `MATCH (d:Domain {project_id: $pid})-[:HAS_MULTISCANNER_SCAN]->()-[:HAS_ASSET]->(a)-[:HAS_FINDING]->(tf:MultiscannerFinding)
+    WHERE ${notMuted('tf')}
      RETURN tf.detector_name AS detectorName, tf.verified AS verified,
-            tf.redacted AS redacted, tr.name AS repository,
-            tf.file AS file, tf.commit AS commit,
+            tf.validation_status AS validationStatus, tf.source AS source,
+            tf.finding_kind AS findingKind,
+            tf.redacted AS redacted, a.name AS asset,
+            tf.location AS location, tf.commit AS commit,
             tf.line AS line, tf.link AS link
-     ORDER BY CASE WHEN tf.verified = true THEN 0 ELSE 1 END, tf.detector_name
+     ORDER BY CASE tf.validation_status
+                WHEN 'validated' THEN 0 WHEN 'verify_error' THEN 1
+                WHEN 'unverified' THEN 2 ELSE 3 END,
+              tf.detector_name
      LIMIT 50`,
     { pid }
   )
@@ -1162,17 +1260,35 @@ async function queryTrufflehog(session: any, pid: string) {
   return {
     totalFindings: sumRec ? toNum(sumRec.get('total')) : 0,
     verifiedFindings: sumRec ? toNum(sumRec.get('verified')) : 0,
-    repositories: sumRec ? toNum(sumRec.get('repos')) : 0,
-    findings: findingsRes.records.map((r: any) => ({
-      detectorName: (r.get('detectorName') as string) || 'Unknown',
-      verified: r.get('verified') === true,
-      redacted: r.get('redacted') as string | null,
-      repository: r.get('repository') as string | null,
-      file: r.get('file') as string | null,
-      commit: r.get('commit') as string | null,
-      line: r.get('line') != null ? toNum(r.get('line')) : null,
-      link: r.get('link') as string | null,
+    liveFindings: sumRec ? toNum(sumRec.get('live')) : 0,
+    repositories: sumRec ? toNum(sumRec.get('assets')) : 0,
+    sources: bySourceRes.records.map((r: any) => ({
+      source: (r.get('source') as string) || 'unknown',
+      target: r.get('target') as string | null,
+      status: r.get('status') as string | null,
+      total: toNum(r.get('total')),
+      live: toNum(r.get('live')),
+      assets: toNum(r.get('assets')),
     })),
+    findings: findingsRes.records.map((r: any) => {
+      const asset = r.get('asset') as string | null
+      const location = r.get('location') as string | null
+      return {
+        detectorName: (r.get('detectorName') as string) || 'Unknown',
+        verified: r.get('verified') === true,
+        validationStatus: r.get('validationStatus') as string | null,
+        source: r.get('source') as string | null,
+        findingKind: r.get('findingKind') as string | null,
+        redacted: r.get('redacted') as string | null,
+        asset,
+        location,
+        commit: r.get('commit') as string | null,
+        line: r.get('line') != null ? toNum(r.get('line')) : null,
+        link: r.get('link') as string | null,
+        repository: asset,
+        file: location,
+      }
+    }),
   }
 }
 
@@ -1180,26 +1296,31 @@ async function queryTrufflehog(session: any, pid: string) {
 async function querySecrets(session: any, pid: string) {
   const totalRes = await session.run(
     `MATCH (s:Secret {project_id: $pid})
+    WHERE ${notMuted('s')}
      RETURN count(s) AS total`,
     { pid }
   )
   const bySevRes = await session.run(
     `MATCH (s:Secret {project_id: $pid})
+    WHERE ${notMuted('s')}
      RETURN s.severity AS severity, count(s) AS count ORDER BY count DESC`,
     { pid }
   )
   const bySrcRes = await session.run(
     `MATCH (s:Secret {project_id: $pid})
+    WHERE ${notMuted('s')}
      RETURN s.source AS source, count(s) AS count ORDER BY count DESC`,
     { pid }
   )
   const byTypeRes = await session.run(
     `MATCH (s:Secret {project_id: $pid})
+    WHERE ${notMuted('s')}
      RETURN s.secret_type AS secretType, count(s) AS count ORDER BY count DESC LIMIT 20`,
     { pid }
   )
   const findingsRes = await session.run(
     `MATCH (s:Secret {project_id: $pid})
+    WHERE ${notMuted('s')}
      RETURN s.secret_type AS secretType, s.severity AS severity,
             s.source AS source, s.source_url AS sourceUrl,
             s.sample AS sample, s.validation_status AS validationStatus,
@@ -1237,19 +1358,76 @@ async function querySecrets(session: any, pid: string) {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function querySupplyChain(session: any, pid: string) {
+  // Tenant-scoped: every match filters {project_id: $pid}.
+  const pkgRes = await session.run(
+    `MATCH (p:Package {project_id: $pid})
+     RETURN p.ecosystem AS ecosystem, count(p) AS count ORDER BY count DESC`,
+    { pid }
+  )
+  const verdictRes = await session.run(
+    `MATCH (:Package {project_id: $pid})-[:FLAGGED_AS]->(f:MalPackageFinding {project_id: $pid})
+    WHERE ${notMuted('f')}
+     RETURN f.verdict AS verdict, count(f) AS count`,
+    { pid }
+  )
+  const findingsRes = await session.run(
+    `MATCH (p:Package {project_id: $pid})-[:FLAGGED_AS]->(f:MalPackageFinding {project_id: $pid})
+    WHERE ${notMuted('f')}
+     OPTIONAL MATCH (b:BaseURL {project_id: $pid})-[:DEPENDS_ON]->(p)
+     RETURN p.purl AS purl, p.name AS name, p.version AS version,
+            p.ecosystem AS ecosystem, f.verdict AS verdict,
+            f.source_tool AS sourceTool, f.advisory_id AS advisoryId,
+            f.severity AS severity, f.title AS title, b.url AS baseUrl
+     ORDER BY CASE f.verdict WHEN 'malicious' THEN 0 ELSE 1 END,
+              CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END
+     LIMIT 50`,
+    { pid }
+  )
+
+  const verdictCounts = new Map<string, number>(
+    verdictRes.records.map((r: any) => [String(r.get('verdict') || 'unknown'), toNum(r.get('count'))] as [string, number])
+  )
+
+  return {
+    totalPackages: pkgRes.records.reduce((s: number, r: any) => s + toNum(r.get('count')), 0),
+    maliciousCount: verdictCounts.get('malicious') || 0,
+    suspiciousCount: verdictCounts.get('suspicious') || 0,
+    byEcosystem: pkgRes.records.map((r: any) => ({
+      ecosystem: (r.get('ecosystem') as string) || 'unknown',
+      count: toNum(r.get('count')),
+    })),
+    findings: findingsRes.records.map((r: any) => ({
+      purl: (r.get('purl') as string) || '',
+      name: (r.get('name') as string) ?? null,
+      version: (r.get('version') as string) ?? null,
+      ecosystem: (r.get('ecosystem') as string) ?? null,
+      verdict: (r.get('verdict') as string) || 'unknown',
+      sourceTool: (r.get('sourceTool') as string) ?? null,
+      advisoryId: (r.get('advisoryId') as string) ?? null,
+      severity: (r.get('severity') as string) ?? null,
+      title: (r.get('title') as string) ?? null,
+      baseUrl: (r.get('baseUrl') as string) ?? null,
+    })),
+  }
+}
+
 async function queryJsRecon(session: any, pid: string) {
   const bySevRes = await session.run(
     `MATCH (jf:JsReconFinding {project_id: $pid})
+    WHERE ${notMuted('jf')}
      RETURN jf.severity AS severity, count(jf) AS count ORDER BY count DESC`,
     { pid }
   )
   const byTypeRes = await session.run(
     `MATCH (jf:JsReconFinding {project_id: $pid})
+    WHERE ${notMuted('jf')}
      RETURN jf.finding_type AS findingType, count(jf) AS count ORDER BY count DESC`,
     { pid }
   )
   const findingsRes = await session.run(
     `MATCH (jf:JsReconFinding {project_id: $pid})
+    WHERE ${notMuted('jf')}
      RETURN jf.finding_type AS findingType, jf.severity AS severity,
             jf.confidence AS confidence, jf.title AS title,
             jf.detail AS detail, jf.evidence AS evidence,
@@ -1299,17 +1477,17 @@ async function queryGraphql(session: any, pid: string) {
     { pid }
   )
   const bySevRes = await session.run(
-    `MATCH (v:Vulnerability {project_id: $pid}) WHERE v.source IN ['graphql_scan', 'graphql_cop']
+    `MATCH (v:Vulnerability {project_id: $pid}) WHERE v.source IN ['graphql_scan', 'graphql_cop'] AND ${notMuted('v')}
      RETURN v.severity AS severity, count(v) AS count ORDER BY count DESC`,
     { pid }
   )
   const byTypeRes = await session.run(
-    `MATCH (v:Vulnerability {project_id: $pid}) WHERE v.source IN ['graphql_scan', 'graphql_cop']
+    `MATCH (v:Vulnerability {project_id: $pid}) WHERE v.source IN ['graphql_scan', 'graphql_cop'] AND ${notMuted('v')}
      RETURN v.vulnerability_type AS vulnerabilityType, count(v) AS count ORDER BY count DESC`,
     { pid }
   )
   const findingsRes = await session.run(
-    `MATCH (v:Vulnerability {project_id: $pid}) WHERE v.source IN ['graphql_scan', 'graphql_cop']
+    `MATCH (v:Vulnerability {project_id: $pid}) WHERE v.source IN ['graphql_scan', 'graphql_cop'] AND ${notMuted('v')}
      OPTIONAL MATCH (e:Endpoint)-[:HAS_VULNERABILITY]->(v)
      RETURN coalesce(e.full_url, v.endpoint, '') AS endpoint,
             v.vulnerability_type AS vulnerabilityType,
@@ -1377,16 +1555,19 @@ async function queryGraphql(session: any, pid: string) {
 async function queryVhostSni(session: any, pid: string) {
   const bySevRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'vhost_sni_enum'})
+    WHERE ${notMuted('v')}
      RETURN v.severity AS severity, count(v) AS count ORDER BY count DESC`,
     { pid }
   )
   const byLayerRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'vhost_sni_enum'})
+    WHERE ${notMuted('v')}
      RETURN coalesce(v.layer, 'unknown') AS layer, count(v) AS count ORDER BY count DESC`,
     { pid }
   )
   const byTypeRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'vhost_sni_enum'})
+    WHERE ${notMuted('v')}
      RETURN coalesce(v.type, 'unknown') AS findingType, count(v) AS count ORDER BY count DESC`,
     { pid }
   )
@@ -1399,6 +1580,7 @@ async function queryVhostSni(session: any, pid: string) {
   )
   const findingsRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'vhost_sni_enum'})
+    WHERE ${notMuted('v')}
      RETURN v.hostname AS hostname,
             v.ip AS ip,
             v.port AS port,
@@ -1466,21 +1648,25 @@ async function queryVhostSni(session: any, pid: string) {
 async function queryWebCachePoison(session: any, pid: string) {
   const bySevRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'cache_poisoning'})
+    WHERE ${notMuted('v')}
      RETURN v.severity AS severity, count(v) AS count ORDER BY count DESC`,
     { pid }
   )
   const byImpactRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'cache_poisoning'})
+    WHERE ${notMuted('v')}
      RETURN coalesce(v.cache_impact, 'unknown') AS impact, count(v) AS count ORDER BY count DESC`,
     { pid }
   )
   const tierRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'cache_poisoning'})
+    WHERE ${notMuted('v')}
      RETURN coalesce(v.confidence_tier, 'Tentative') AS tier, count(v) AS count`,
     { pid }
   )
   const findingsRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'cache_poisoning'})
+    WHERE ${notMuted('v')}
      RETURN coalesce(v.endpoint, v.matched_at) AS endpoint,
             v.cache_header AS cacheHeader,
             v.cache_param AS cacheParam,
@@ -1600,6 +1786,7 @@ async function queryAiSurface(session: any, pid: string) {
 
   const mcpVulnRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid, source: 'ai_surface_recon'})
+    WHERE ${notMuted('v')}
      RETURN count(v) AS n`,
     { pid }
   )
@@ -1630,7 +1817,7 @@ async function queryAiSurface(session: any, pid: string) {
   }
   const attackRes = await session.run(
     `MATCH (v:Vulnerability {project_id: $pid})
-     WHERE v.source IN ['garak', 'pyrit', 'giskard', 'promptfoo']
+     WHERE v.source IN ['garak', 'pyrit', 'giskard', 'promptfoo'] AND ${notMuted('v')}
      OPTIONAL MATCH (parent)-[:HAS_VULNERABILITY]->(v)
      WITH v, parent
      RETURN v.source AS source, v.severity AS severity, v.type AS type,
@@ -1638,7 +1825,8 @@ async function queryAiSurface(session: any, pid: string) {
             v.ai_payload_class AS payloadClass, v.ai_transcript_ref AS transcriptRef,
             v.evidence AS evidence, v.ai_probe_pack_version AS probePackVersion,
             coalesce(parent.baseurl, parent.url, parent.name, v.ai_target_url) AS target,
-            parent.path AS endpointPath
+            parent.path AS endpointPath,
+            v.updated_at AS updatedAt
      ORDER BY v.ai_asr DESC
      LIMIT 2000`,
     { pid }
@@ -1656,6 +1844,7 @@ async function queryAiSurface(session: any, pid: string) {
     probePackVersion: (r.get('probePackVersion') as string) || null,
     target: (r.get('target') as string) || null,
     endpointPath: (r.get('endpointPath') as string) || null,
+    updatedAt: r.get('updatedAt') ?? null,
   }))
   const attackFindings = corroborateAttackFindings(rawAttack)
   const attackToolsRun = [...new Set(rawAttack.map(r => r.source).filter(Boolean))].sort()

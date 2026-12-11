@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -27,13 +30,15 @@ const NET_VULN_TYPES = [
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
   const sensitivePorts = Object.keys(PORT_CATEGORY).map(Number)
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // Part A: sensitive open ports (admin/db/mgmt/smtp/k8s etc.)
     const portResult = await session.run(
@@ -43,7 +48,8 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (p)-[:HAS_TECHNOLOGY]->(t:Technology)
        OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
        OPTIONAL MATCH (ip)-[:HAS_VULNERABILITY]->(v:Vulnerability)
-         WHERE v.type IN $vulnTypes OR v.vulnerability_type IN $vulnTypes OR v.name IN $vulnTypes
+         WHERE (v.type IN $vulnTypes OR v.vulnerability_type IN $vulnTypes OR v.name IN $vulnTypes)
+           AND ${notMuted('v')}
        RETURN 'port'                AS origin,
               ip.address            AS ipAddress,
               p.number              AS port,
@@ -58,15 +64,17 @@ export async function GET(request: NextRequest) {
               ip.cdn_name                             AS cdnName,
               ip.asn                                  AS asn,
               ip.country                              AS country,
-              coalesce(ip.isp, ip.organization)       AS isp
-       LIMIT 500`,
+              coalesce(ip.isp, ip.organization)       AS isp,
+              coalesce(p.updated_at, ip.updated_at)   AS updatedAt
+       LIMIT ${rowCap()}`,
       { pid: projectId, ports: sensitivePorts, vulnTypes: NET_VULN_TYPES }
     )
 
     // Part B: IP-level security-check findings not already captured by port (e.g. waf_bypass)
     const vulnResult = await session.run(
       `MATCH (ip:IP {project_id: $pid})-[:HAS_VULNERABILITY]->(v:Vulnerability)
-       WHERE v.type IN $vulnTypes OR v.vulnerability_type IN $vulnTypes OR v.name IN $vulnTypes
+       WHERE (v.type IN $vulnTypes OR v.vulnerability_type IN $vulnTypes OR v.name IN $vulnTypes)
+         AND ${notMuted('v')}
        OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
        RETURN 'vuln'                        AS origin,
               ip.address                    AS ipAddress,
@@ -82,8 +90,9 @@ export async function GET(request: NextRequest) {
               ip.cdn_name                             AS cdnName,
               ip.asn                                  AS asn,
               ip.country                              AS country,
-              coalesce(ip.isp, ip.organization)       AS isp
-       LIMIT 500`,
+              coalesce(ip.isp, ip.organization)       AS isp,
+              coalesce(v.updated_at, ip.updated_at)   AS updatedAt
+       LIMIT ${rowCap()}`,
       { pid: projectId, vulnTypes: NET_VULN_TYPES }
     )
 
@@ -107,6 +116,7 @@ export async function GET(request: NextRequest) {
         asn: r.get('asn') as string | null,
         country: r.get('country') as string | null,
         isp: r.get('isp') as string | null,
+        updatedAt: (r.get('updatedAt') ?? null) as unknown,
       }
     }
 

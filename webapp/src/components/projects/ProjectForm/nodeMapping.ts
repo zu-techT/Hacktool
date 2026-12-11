@@ -1,6 +1,7 @@
 export const SECTION_INPUT_MAP: Record<string, string[]> = {
   SubdomainDiscovery: ['Domain'],
   Shodan:             ['IP'],
+  OriginDiscovery:    ['Subdomain', 'IP'],
   Urlscan:            ['Domain'],
   OsintEnrichment:    ['IP', 'Domain'],
   Naabu:              ['IP', 'Subdomain'],
@@ -25,6 +26,7 @@ export const SECTION_INPUT_MAP: Record<string, string[]> = {
   SecurityChecks:     ['BaseURL', 'IP', 'Subdomain', 'Domain'],
   Uncover:            ['Domain'],
   JsRecon:            ['BaseURL', 'Endpoint'],
+  SupplyChainRecon:   ['BaseURL', 'Endpoint', 'Technology'],
   GraphqlScan:        ['BaseURL', 'Endpoint'],
   Mitre:              ['CVE'],
   SubdomainTakeover:  ['Subdomain', 'BaseURL', 'Domain'],
@@ -35,6 +37,7 @@ export const SECTION_INPUT_MAP: Record<string, string[]> = {
 export const SECTION_NODE_MAP: Record<string, string[]> = {
   SubdomainDiscovery: ['Subdomain', 'IP', 'DNSRecord', 'ExternalDomain'],
   Shodan:             ['Port', 'Service', 'Subdomain', 'ExternalDomain', 'DNSRecord', 'Vulnerability', 'CVE'],
+  OriginDiscovery:    ['IP', 'Vulnerability'],
   Urlscan:            ['Subdomain', 'ExternalDomain', 'Endpoint', 'Parameter'],
   OsintEnrichment:    ['Subdomain', 'Port', 'Service', 'ExternalDomain', 'DNSRecord', 'ThreatPulse', 'Malware', 'Certificate', 'Vulnerability', 'CVE'],
   Naabu:              ['Port', 'Service'],
@@ -50,7 +53,7 @@ export const SECTION_NODE_MAP: Record<string, string[]> = {
   ParamSpider:        ['Endpoint', 'Parameter', 'BaseURL', 'ExternalDomain'],
   Kiterunner:         ['Endpoint', 'BaseURL'],
   Arjun:              ['Parameter'],
-  EndpointAiClassifier: [],   // produces no new nodes — pure enrichment
+  EndpointAiClassifier: [],   // produces no new nodes - pure enrichment
   AiSurfaceRecon:     ['Vulnerability'],   // annotates Endpoint/Parameter/Technology; creates MCP-poisoning Vulnerability
   Nuclei:             ['Vulnerability', 'Endpoint', 'Parameter', 'CVE', 'MitreData', 'Capec'],
   CveLookup:          ['CVE', 'MitreData', 'Capec'],
@@ -59,6 +62,7 @@ export const SECTION_NODE_MAP: Record<string, string[]> = {
   SecurityChecks:     ['Vulnerability'],
   Uncover:            ['IP', 'Subdomain', 'Port', 'Endpoint'],
   JsRecon:            ['Secret', 'Endpoint'],
+  SupplyChainRecon:   ['Package', 'MalPackageFinding'],
   GraphqlScan:        ['Vulnerability', 'Endpoint'],
   Mitre:              ['MitreData', 'Capec'],
   SubdomainTakeover:  ['Vulnerability'],
@@ -67,8 +71,10 @@ export const SECTION_NODE_MAP: Record<string, string[]> = {
 }
 
 export const SECTION_ENRICH_MAP: Record<string, string[]> = {
+  SupplyChainRecon:   ['BaseURL'],
   SubdomainDiscovery: ['Domain'],
   Shodan:             ['IP'],
+  OriginDiscovery:    ['IP'],
   Urlscan:            ['Domain', 'IP', 'BaseURL'],
   OsintEnrichment:    ['IP', 'Domain'],
   Naabu:              ['IP', 'Domain'],

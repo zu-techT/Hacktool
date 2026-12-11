@@ -29,7 +29,6 @@ def run_katana_crawler(
     allowed_hosts: set,
     custom_headers: List[str],
     exclude_patterns: List[str],
-    use_proxy: bool = False,
     parallelism: int = 5,
     concurrency: int = 10,
 ) -> Tuple[List[str], Dict[str, str]]:
@@ -58,7 +57,6 @@ def run_katana_crawler(
         allowed_hosts: Set of hostnames from the recon pipeline (for scope filtering)
         custom_headers: Custom headers to send
         exclude_patterns: URL patterns to exclude
-        use_proxy: Whether to use Tor proxy
         parallelism: Number of target URLs to crawl simultaneously (-p flag)
         concurrency: Number of concurrent fetchers per target (-c flag)
 
@@ -144,9 +142,14 @@ def run_katana_crawler(
             for header in custom_headers:
                 cmd.extend(["-H", header])
 
-        # Proxy for Tor
-        if use_proxy:
-            cmd.extend(["-proxy", "socks5://127.0.0.1:9050"])
+        # HTTP traffic capture (Phase 1): route this crawl through the capture
+        # proxy when enabled + reachable. The X-Redamon-Ctx tag is added ONLY in
+        # this same branch as -proxy (§20.2), so it can never leak to the target
+        # on the direct path.
+        from helpers.proxy_routing import get_capture_routing
+        _cap_url, _cap_token = get_capture_routing("katana")
+        if _cap_url and _cap_token:
+            cmd.extend(["-proxy", _cap_url, "-H", f"X-Redamon-Ctx: {_cap_token}"])
 
         try:
             # Stream output line-by-line so we can enforce max_urls and kill early
@@ -233,18 +236,35 @@ def run_katana_crawler(
                     process.kill()
                 process.wait()
 
-                # Surface stderr if Katana exited early with no discoveries
-                # (most common cause: -list file unreachable under DinD).
+                # Surface stderr WHENEVER the crawl found nothing.
+                #
+                # This used to also require `elapsed < 10` and a NON-ZERO exit
+                # code, which made it unreachable in the case it was written
+                # for: katana exits 0 when it crawls nothing, and a spawn that
+                # fails (broker denial, unreadable -list under DinD, DNS) can
+                # take longer than 10s. The result was a completely silent
+                # "Discovered 0 URLs" with the real cause captured in the
+                # stderr pipe and then thrown away - which is exactly how a
+                # zero-URL crawl became impossible to diagnose from the logs.
+                #
+                # A crawl that legitimately finds nothing prints a short,
+                # harmless note; a broken one finally prints its reason.
                 elapsed = time.time() - start_time
-                if not discovered_urls and elapsed < 10 and process.returncode not in (0, None):
+                if not discovered_urls:
                     try:
                         stderr_output = process.stderr.read() if process.stderr else ""
-                        if stderr_output:
-                            print(f"[!][Katana] Exited in {elapsed:.1f}s with code {process.returncode}, stderr:")
-                            for line in stderr_output.strip().splitlines()[:20]:
-                                print(f"[!][Katana]   {line}")
                     except Exception:
-                        pass
+                        stderr_output = ""
+                    print(f"[!][Katana] Found 0 URLs in {elapsed:.1f}s "
+                          f"(exit code {process.returncode}). Seed list: {url_file} "
+                          f"({len(valid_urls)} URL(s))")
+                    if stderr_output.strip():
+                        print("[!][Katana] stderr:")
+                        for line in stderr_output.strip().splitlines()[:20]:
+                            print(f"[!][Katana]   {line}")
+                    else:
+                        print("[!][Katana]   (no stderr output - the crawl ran "
+                              "but the target returned no crawlable links)")
 
         except Exception as e:
             print(f"[!][Katana] Error: {e}")
@@ -266,7 +286,6 @@ def run_katana_crawler(
 
 def fetch_forms_from_urls(
     urls: List[str],
-    use_proxy: bool = False,
     max_urls: int = 50
 ) -> List[Dict]:
     """
@@ -274,7 +293,6 @@ def fetch_forms_from_urls(
 
     Args:
         urls: URLs to fetch (will filter to HTML pages only)
-        use_proxy: Whether to use Tor proxy
         max_urls: Maximum URLs to fetch for form extraction
 
     Returns:
@@ -306,15 +324,7 @@ def fetch_forms_from_urls(
     ssl_context.check_hostname = False
     ssl_context.verify_mode = ssl.CERT_NONE
 
-    # Setup proxy if needed
-    if use_proxy:
-        proxy_handler = urllib.request.ProxyHandler({
-            'http': 'socks5://127.0.0.1:9050',
-            'https': 'socks5://127.0.0.1:9050'
-        })
-        opener = urllib.request.build_opener(proxy_handler, urllib.request.HTTPSHandler(context=ssl_context))
-    else:
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_context))
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_context))
 
     for url in html_urls:
         try:

@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number | null {
   if (val == null) return null
@@ -12,14 +15,17 @@ function toNum(val: unknown): number | null {
 // linked to the affected Endpoint and/or BaseURL.
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     const result = await session.run(
       `MATCH (v:Vulnerability {project_id: $pid, source: 'cache_poisoning'})
+       WHERE ${notMuted('v')}
        OPTIONAL MATCH (e:Endpoint)-[:HAS_VULNERABILITY]->(v)
        OPTIONAL MATCH (bu:BaseURL)-[:HAS_VULNERABILITY]->(v)
        WITH v,
@@ -41,9 +47,10 @@ export async function GET(request: NextRequest) {
               v.cache_buster              AS cacheBuster,
               v.cross_vantage             AS crossVantage,
               v.poc_link                  AS pocLink,
-              v.curl_verify               AS curlVerify
+              v.curl_verify               AS curlVerify,
+              v.updated_at                AS updatedAt
        ORDER BY v.cvss_score DESC, v.confidence DESC
-       LIMIT 500`,
+       LIMIT ${rowCap()}`,
       { pid: projectId }
     )
 
@@ -65,6 +72,7 @@ export async function GET(request: NextRequest) {
       crossVantage: r.get('crossVantage') as boolean | null,
       pocLink: r.get('pocLink') as string | null,
       curlVerify: r.get('curlVerify') as string | null,
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     const tiers = rows.reduce<Record<string, number>>((acc, r) => {

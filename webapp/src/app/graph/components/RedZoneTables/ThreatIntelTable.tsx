@@ -4,8 +4,15 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import { ExternalLink } from '@/components/ui'
-import { resolveLinkable } from '@/lib/url-utils'
+import { isHttpUrl, resolveLinkable } from '@/lib/url-utils'
 import {
   Mono,
   Truncated,
@@ -48,6 +55,20 @@ interface ThreatIntelRow {
   pulseCount: number
   malwareHashes: string[]
   malwareCount: number
+  // Supply-chain incident correlation (A2). Present only on BaseURL rows: the
+  // target was observed contacting a third-party host that a published incident
+  // names. Distinct from the OTX arms above, where the asset itself is the
+  // indicator.
+  contactedHost?: string | null
+  contactEvidence?: string | null
+  incidentId?: string | null
+  incidentUrl?: string | null
+  incidentStatus?: string | null
+  incidentSummary?: string | null
+  incidentFeedRevised?: string | null
+  incidentVectors?: string[]
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 100
@@ -66,6 +87,50 @@ function GradeChip({ grade }: { grade: string | null }) {
   return <span className={`${rowStyles.sevBadge} ${cls}`}>{grade}</span>
 }
 
+/** Module-level: the filter profiles are keyed off these, and a fresh array
+ *  literal per render would re-profile every row. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'assetType', header: 'Type' },
+  { key: 'asset', header: 'Asset' },
+  { key: 'vtMaliciousCount', header: 'VT Malicious' },
+  { key: 'vtSuspiciousCount', header: 'VT Suspicious' },
+  { key: 'vtReputation', header: 'VT Reputation' },
+  { key: 'vtTags', header: 'VT Tags' },
+  { key: 'vtJarm', header: 'VT JARM' },
+  { key: 'otxPulseCount', header: 'OTX Pulses' },
+  { key: 'otxUrlCount', header: 'OTX URLs' },
+  { key: 'otxAdversaries', header: 'OTX Adversaries' },
+  { key: 'otxMalwareFamilies', header: 'OTX Malware Families' },
+  { key: 'otxTlp', header: 'OTX TLP' },
+  { key: 'otxAttackIds', header: 'MITRE ATT&CK' },
+  { key: 'criminalipRiskGrade', header: 'CriminalIP Grade' },
+  { key: 'criminalipAbuseCount', header: 'CriminalIP Abuse' },
+  { key: 'criminalipCurrentService', header: 'CriminalIP Service' },
+  { key: 'criminalipScoreInbound', header: 'CriminalIP Score Inbound' },
+  { key: 'criminalipIsTor', header: 'Is Tor' },
+  { key: 'criminalipIsProxy', header: 'Is Proxy' },
+  { key: 'criminalipIsVpn', header: 'Is VPN' },
+  { key: 'criminalipIsDarkweb', header: 'Is Darkweb' },
+  { key: 'criminalipCountry', header: 'Country' },
+  { key: 'subdomains', header: 'Subdomains' },
+  { key: 'pulseNames', header: 'Pulse Names' },
+  { key: 'pulseAdversaries', header: 'Pulse Adversaries' },
+  { key: 'pulseCount', header: 'Pulse Count' },
+  { key: 'malwareHashes', header: 'Malware Hashes' },
+  { key: 'malwareCount', header: 'Malware Count' },
+  // Supply-chain incident correlation (A2), BaseURL rows only. Declared here so
+  // the per-column filter engine and the CSV export both see them.
+  { key: 'contactedHost', header: 'Contacted Host' },
+  { key: 'contactEvidence', header: 'Contact Evidence' },
+  { key: 'incidentId', header: 'Incident' },
+  { key: 'incidentStatus', header: 'Incident Status' },
+  { key: 'incidentSummary', header: 'Incident Summary' },
+  { key: 'incidentVectors', header: 'Attack Vectors' },
+  { key: 'incidentUrl', header: 'Incident URL' },
+  { key: 'incidentFeedRevised', header: 'Feed Revision' },
+  UPDATED_AT_COLUMN,
+]
+
 interface Props { projectId: string | null }
 
 export const ThreatIntelTable = memo(function ThreatIntelTable({ projectId }: Props) {
@@ -74,48 +139,23 @@ export const ThreatIntelTable = memo(function ThreatIntelTable({ projectId }: Pr
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'threatIntel',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: filtered,
+          rows: sortedRows,
           sheetName: 'Threat-Intel',
           fileSlug: 'redzone-threat-intel',
-          columns: [
-            { key: 'assetType', header: 'Type' },
-            { key: 'asset', header: 'Asset' },
-            { key: 'vtMaliciousCount', header: 'VT Malicious' },
-            { key: 'vtSuspiciousCount', header: 'VT Suspicious' },
-            { key: 'vtReputation', header: 'VT Reputation' },
-            { key: 'vtTags', header: 'VT Tags' },
-            { key: 'vtJarm', header: 'VT JARM' },
-            { key: 'otxPulseCount', header: 'OTX Pulses' },
-            { key: 'otxUrlCount', header: 'OTX URLs' },
-            { key: 'otxAdversaries', header: 'OTX Adversaries' },
-            { key: 'otxMalwareFamilies', header: 'OTX Malware Families' },
-            { key: 'otxTlp', header: 'OTX TLP' },
-            { key: 'otxAttackIds', header: 'MITRE ATT&CK' },
-            { key: 'criminalipRiskGrade', header: 'CriminalIP Grade' },
-            { key: 'criminalipAbuseCount', header: 'CriminalIP Abuse' },
-            { key: 'criminalipCurrentService', header: 'CriminalIP Service' },
-            { key: 'criminalipScoreInbound', header: 'CriminalIP Score Inbound' },
-            { key: 'criminalipIsTor', header: 'Is Tor' },
-            { key: 'criminalipIsProxy', header: 'Is Proxy' },
-            { key: 'criminalipIsVpn', header: 'Is VPN' },
-            { key: 'criminalipIsDarkweb', header: 'Is Darkweb' },
-            { key: 'criminalipCountry', header: 'Country' },
-            { key: 'subdomains', header: 'Subdomains' },
-            { key: 'pulseNames', header: 'Pulse Names' },
-            { key: 'pulseAdversaries', header: 'Pulse Adversaries' },
-            { key: 'pulseCount', header: 'Pulse Count' },
-            { key: 'malwareHashes', header: 'Malware Hashes' },
-            { key: 'malwareCount', header: 'Malware Count' },
-          ],
+          columns: COLUMNS,
         }
       : undefined,
-    [filtered, rows.length],
+    [sortedRows, rows.length],
   )
 
   return (
@@ -126,6 +166,7 @@ export const ThreatIntelTable = memo(function ThreatIntelTable({ projectId }: Pr
       onSearchChange={setSearch}
       searchPlaceholder="Search asset, adversary, malware, tag..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
@@ -147,6 +188,8 @@ export const ThreatIntelTable = memo(function ThreatIntelTable({ projectId }: Pr
             <th>CrimIP</th>
             <th>Proxy/Tor/VPN</th>
             <th>Tags</th>
+            <th>Contacted host</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -184,6 +227,21 @@ export const ThreatIntelTable = memo(function ThreatIntelTable({ projectId }: Pr
                 </span>
               </td>
               <td><ListCell items={r.vtTags} max={2} /></td>
+              <td>
+                {r.contactedHost ? (
+                  // The host itself is NOT a node in the graph: it is a third
+                  // party the target contacted, carried on the relationship.
+                  <span title={r.incidentSummary || undefined}>
+                    <Mono>{r.contactedHost}</Mono>
+                    {/* isHttpUrl, not truthiness: the URL comes from a public
+                        feed and React renders a `javascript:` href happily. */}
+                    {isHttpUrl(r.incidentUrl)
+                      ? <> <ExternalLink href={r.incidentUrl!}>{r.incidentId || 'incident'}</ExternalLink></>
+                      : (r.incidentId ? <> <span className={rowStyles.listChip}>{r.incidentId}</span></> : null)}
+                  </span>
+                ) : <span className={rowStyles.nullCell}>-</span>}
+              </td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -191,7 +249,7 @@ export const ThreatIntelTable = memo(function ThreatIntelTable({ projectId }: Pr
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

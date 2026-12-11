@@ -2,7 +2,6 @@
 # ============================================
 # Fully containerized OSINT reconnaissance framework
 # Supports Docker-in-Docker for ProjectDiscovery tools
-# Includes Tor/Proxychains for anonymous scanning
 
 # Stage 1a: Build jsluice binary (Go-based JS analyzer, requires CGO for tree-sitter)
 # Static linking required: Alpine uses musl but the final image uses Debian/glibc
@@ -12,13 +11,14 @@ RUN printf '#!/bin/sh\nmax=5; n=0; until "$@"; do n=$((n+1)); [ $n -ge $max ] &&
     > /usr/local/bin/retry && chmod +x /usr/local/bin/retry
 RUN retry apk add --no-cache gcc musl-dev && \
     CGO_ENABLED=1 retry go install -ldflags='-linkmode external -extldflags "-static"' \
-        github.com/BishopFox/jsluice/cmd/jsluice@latest
+        github.com/BishopFox/jsluice/cmd/jsluice@0ddfab153e060a9eeaded4d8669233f7c071e7e4
 
 # Stage 1b: Build ffuf binary (pure Go, no CGO needed)
 FROM golang:1.22-alpine AS ffuf-builder
 RUN printf '#!/bin/sh\nmax=5; n=0; until "$@"; do n=$((n+1)); [ $n -ge $max ] && exit 1; echo "Retry $n/$max ..."; sleep $((n*5)); done\n' \
     > /usr/local/bin/retry && chmod +x /usr/local/bin/retry
-RUN CGO_ENABLED=0 retry go install github.com/ffuf/ffuf/v2@latest
+# T17: pinned to the v2.1.0 release tag (was @latest -> moving pseudo-version).
+RUN CGO_ENABLED=0 retry go install github.com/ffuf/ffuf/v2@v2.1.0
 
 # Stage 1d: Build subjack binary (pure Go, DNS takeover scanner)
 # Source: https://github.com/haccer/subjack (Apache-2.0)
@@ -27,15 +27,27 @@ RUN CGO_ENABLED=0 retry go install github.com/ffuf/ffuf/v2@latest
 FROM golang:1.25-alpine AS subjack-builder
 RUN printf '#!/bin/sh\nmax=5; n=0; until "$@"; do n=$((n+1)); [ $n -ge $max ] && exit 1; echo "Retry $n/$max ..."; sleep $((n*5)); done\n' \
     > /usr/local/bin/retry && chmod +x /usr/local/bin/retry
-RUN CGO_ENABLED=0 retry go install github.com/haccer/subjack@latest
+# T17: pinned to a specific commit (subjack publishes no stable release tags).
+RUN CGO_ENABLED=0 retry go install github.com/haccer/subjack@b53899ce6230767beb1c4a9f879c6ebba23a98fa
+
+# Stage 1e: Build osv-scanner (Go). Supply-Chain recon (L2) runs it OFFLINE
+# against the mounted redamon-osv-db to verdict harvested packages. Needs Go
+# >= 1.26.4 (v2.4.0), newer than the other builders, so use golang:1-bookworm.
+FROM golang:1-bookworm AS osv-builder
+RUN GOBIN=/out go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.4.0
 
 # Stage 1c: Build masscan from source (C project, requires libpcap)
 FROM debian:bookworm-slim AS masscan-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git gcc make libpcap-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && git clone --depth 1 https://github.com/robertdavidgraham/masscan.git /masscan \
-    && cd /masscan && make -j$(nproc)
+    # T17: pinned to a specific commit (was --depth 1 of moving master HEAD).
+    # HTTP/1.1: bookworm's git 2.39 + GitHub's edge answer the HTTP/2
+    # git-upload-pack POST with 401, which git reports as a credential prompt.
+    && git -c http.version=HTTP/1.1 clone https://github.com/robertdavidgraham/masscan.git /masscan \
+    && cd /masscan \
+    && git -c advice.detachedHead=false checkout 94e118ccd26c2fb263fb2fe731043f7b3240723c \
+    && make -j$(nproc)
 
 # Stage 2: Main recon image
 FROM python:3.11-slim-bookworm
@@ -70,16 +82,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 # Install system dependencies
 # - Docker CLI for orchestrating ProjectDiscovery containers
-# - Tor and proxychains for anonymous scanning
 # - DNS utilities for domain resolution
 # - Git for installing knock-subdomains
 # - Build tools for Python packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
     # Docker CLI (to communicate with host Docker daemon)
     docker-ce-cli \
-    # Tor and proxychains for anonymous scanning
-    tor \
-    proxychains4 \
     # DNS utilities
     dnsutils \
     bind9-host \
@@ -105,20 +113,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy masscan binary from builder stage
 COPY --from=masscan-builder /masscan/bin/masscan /usr/local/bin/masscan
 
-# Configure proxychains for Tor
-# Use dynamic_chain for better reliability
-RUN sed -i 's/^strict_chain/#strict_chain/' /etc/proxychains4.conf && \
-    sed -i 's/^#dynamic_chain/dynamic_chain/' /etc/proxychains4.conf && \
-    echo "socks5 127.0.0.1 9050" >> /etc/proxychains4.conf
-
-# Create Tor configuration for running as service
-RUN mkdir -p /var/run/tor && \
-    chown -R debian-tor:debian-tor /var/run/tor && \
-    echo "SocksPort 0.0.0.0:9050" > /etc/tor/torrc && \
-    echo "ControlPort 9051" >> /etc/tor/torrc && \
-    echo "CookieAuthentication 0" >> /etc/tor/torrc && \
-    echo "Log notice stdout" >> /etc/tor/torrc
-
 # Create non-root user for security (but allow Docker access)
 RUN groupadd -f docker && \
     groupadd -r redamon && \
@@ -137,31 +131,39 @@ RUN mkdir -p /app/recon/output \
 # Copy requirements first (for better Docker layer caching)
 COPY recon/requirements.txt /app/recon/requirements.txt
 
-# Install Python dependencies
-RUN pip install --no-cache-dir --upgrade pip && \
+# Install Python dependencies. The `git config` is not incidental: two
+# requirements are `git+https://` VCS installs, and pip shells out to
+# bookworm's git 2.39, whose HTTP/2 git-upload-pack POST GitHub answers with
+# 401 (surfacing as a credential prompt in a TTY-less build).
+RUN git config --system http.version HTTP/1.1 && \
+    pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/recon/requirements.txt
 
 # Copy Go binaries from build stages
 COPY --from=jsluice-builder /go/bin/jsluice /usr/local/bin/jsluice
 COPY --from=ffuf-builder /go/bin/ffuf /usr/local/bin/ffuf
 COPY --from=subjack-builder /go/bin/subjack /usr/local/bin/subjack
+# osv-scanner for Supply-Chain recon (L2); reads the mounted redamon-osv-db.
+COPY --from=osv-builder /out/osv-scanner /usr/local/bin/osv-scanner
 
 # Install SecLists wordlists for FFuf directory fuzzing
+# T17: pinned to an immutable SecLists commit (was mutable master).
 RUN mkdir -p /usr/share/seclists/Discovery/Web-Content && \
-    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/common.txt \
+    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Discovery/Web-Content/common.txt \
         -o /usr/share/seclists/Discovery/Web-Content/common.txt && \
-    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/raft-medium-directories.txt \
+    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Discovery/Web-Content/raft-medium-directories.txt \
         -o /usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt && \
-    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/big.txt \
+    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Discovery/Web-Content/big.txt \
         -o /usr/share/seclists/Discovery/Web-Content/big.txt
 
 # Download jhaddix all.txt wordlist for Amass brute-force subdomain enumeration
+# T17: pinned to an immutable gist revision (was the mutable /raw/ HEAD).
 RUN mkdir -p /app/recon/wordlists && \
-    retry curl -sL "https://gist.githubusercontent.com/jhaddix/86a06c5dc309d08580a018c66354a056/raw/all.txt" \
+    retry curl -sL "https://gist.githubusercontent.com/jhaddix/86a06c5dc309d08580a018c66354a056/raw/96f4e51d96b2203f19f6381c8c545b278eaa0837/all.txt" \
         -o /app/recon/wordlists/jhaddix-all.txt
 
 # Copy the application code
-# Copy recon module (includes recon/params.py and helpers/anonymity.py)
+# Copy recon module (includes recon/params.py)
 COPY recon/ /app/recon/
 
 # Copy graph_db module (for Neo4j integration)
@@ -176,14 +178,10 @@ RUN chmod +x /app/entrypoint.sh
 # Create volume mount points (NOT /app/recon/output - that's bind-mounted by the orchestrator)
 VOLUME ["/var/run/docker.sock", "/data"]
 
-# Expose Tor SOCKS port (if using container's Tor)
-EXPOSE 9050
-
 # Set default environment variables (can be overridden)
 ENV TARGET_DOMAIN=""
 ENV SUBDOMAIN_LIST=""
 ENV SCAN_MODULES="domain_discovery,port_scan,http_probe,resource_enum,vuln_scan"
-ENV USE_TOR_FOR_RECON="false"
 ENV USE_BRUTEFORCE_FOR_SUBDOMAINS="false"
 ENV UPDATE_GRAPH_DB="false"
 ENV USER_ID="default_user"

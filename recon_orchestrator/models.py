@@ -4,7 +4,7 @@ Pydantic models for Recon Orchestrator API
 from datetime import datetime
 from enum import Enum
 from typing import Optional, Union
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ReconStatus(str, Enum):
@@ -23,6 +23,43 @@ class ReconStartRequest(BaseModel):
     project_id: str
     user_id: str
     webapp_api_url: str
+    # Scan Timeline: "new" (the webapp already froze the outgoing graph as a saved
+    # version) or "overwrite" (it was discarded). Telemetry/history ONLY — the
+    # pipeline behaves identically either way, because a full recon always wipes
+    # and rebuilds the live graph. Forwarded to the container as SCAN_MODE.
+    mode: Optional[str] = None
+
+
+class CaptureProxyConfig(BaseModel):
+    """Optional runtime knobs for the capture proxy, from the Global Settings
+    toggle. The image is deliberately NOT here — it stays the trusted orchestrator
+    env so the operator toggle can never spawn an arbitrary container image."""
+    port: Optional[int] = None
+    maxBodyKb: Optional[int] = None
+    storeBodies: Optional[bool] = None
+    redactSecrets: Optional[bool] = None
+    scope: Optional[str] = None
+    blockedIps: Optional[str] = None
+    # Granular body-storage policy (Global Settings > TrafficMind > Body storage).
+    # storeReqBodies/storeRespBodies gate direction; maxStoreMb is a hard drop
+    # ceiling; bodyRules is a JSON family->policy map (auto|inline|disk|meta).
+    storeReqBodies: Optional[bool] = None
+    storeRespBodies: Optional[bool] = None
+    maxStoreMb: Optional[int] = None
+    bodyRules: Optional[str] = None
+    # Egress-guard toggles (Global Settings > TrafficMind). Each defaults to block
+    # (True) both here and in the proxy, so omitting any keeps the always-on guard.
+    egressBlockEmptyHost: Optional[bool] = None
+    egressBlockHardGuardrail: Optional[bool] = None
+    egressFailClosed: Optional[bool] = None
+    egressBlockUnresolvable: Optional[bool] = None
+    egressBlockPrivate: Optional[bool] = None
+    egressBlockLoopback: Optional[bool] = None
+    egressBlockLinkLocal: Optional[bool] = None
+    egressBlockCgnat: Optional[bool] = None
+    egressBlockReserved: Optional[bool] = None
+    egressBlockMulticast: Optional[bool] = None
+    egressBlockUnspecified: Optional[bool] = None
 
 
 class ReconState(BaseModel):
@@ -32,6 +69,12 @@ class ReconState(BaseModel):
     current_phase: Optional[str] = None
     phase_number: Optional[Union[int, float]] = None
     total_phases: int = 6
+    # Domain batch: the phases above cycle 1..6 once PER GROUP, so a UI showing
+    # only "Phase 3 of 6" looks like it is going backwards. These carry the outer
+    # progress so it can read "Group 2/3, Phase 3/6". None outside batch mode.
+    current_group: Optional[str] = None
+    group_number: Optional[int] = None
+    total_groups: Optional[int] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     error: Optional[str] = None
@@ -47,6 +90,11 @@ class ReconLogEvent(BaseModel):
     is_phase_start: bool = False
     is_phase_end: bool = False
     level: str = "info"  # info, warning, error, success, action
+    # Set only on the line that starts a new Domain-batch group.
+    group_number: Optional[int] = None
+    total_groups: Optional[int] = None
+    current_group: Optional[str] = None
+    is_group_start: bool = False
 
 
 class HealthResponse(BaseModel):
@@ -142,6 +190,11 @@ class GithubHuntState(BaseModel):
     completed_at: Optional[datetime] = None
     error: Optional[str] = None
     container_id: Optional[str] = None
+    #: Needed by the orchestrator-side ingest backstop, which writes the graph
+    #: when the container died before it could (SIGKILL, OOM, crash).
+    user_id: Optional[str] = None
+    ingested: bool = False
+    ingest_attempts: int = 0
 
 
 class GithubHuntLogEvent(BaseModel):
@@ -172,16 +225,37 @@ class TrufflehogStatus(str, Enum):
 
 
 class TrufflehogStartRequest(BaseModel):
-    """Request to start a TruffleHog scan"""
+    """Request to start ONE TruffleHog source.
+
+    `source` is the run key (C3): two runs of the same source are refused, any
+    number of distinct sources run in parallel, gated only by the memory
+    governor. `config` is the source-specific field set from the scan profile and
+    `common` the shared per-project options; neither ever carries a credential —
+    those are resolved from UserSettings by the start route and injected as env.
+    """
     project_id: str
     user_id: str
     webapp_api_url: str
+    source: str
+    config: dict = Field(default_factory=dict)
+    common: dict = Field(default_factory=dict)
+    #: Resolved credential values keyed by UserSettings column name. Server-side
+    #: only: the webapp start route reads them, the orchestrator injects the ones
+    #: this source needs, and they are never persisted or logged.
+    secrets: dict = Field(default_factory=dict)
 
 
 class TrufflehogState(BaseModel):
-    """Current state of a TruffleHog scan process"""
+    """Current state of ONE TruffleHog source run"""
     project_id: str
     status: TrufflehogStatus
+    #: Carried so the clean ingest step knows which tenant to write the findings
+    #: under; the dirty container never learns it.
+    user_id: str = ""
+    #: The source id, which is also the run key. Empty only on a synthetic IDLE.
+    source: str = ""
+    run_id: str = ""
+    target: str = ""
     current_phase: Optional[str] = None
     phase_number: Optional[Union[int, float]] = None
     total_phases: int = 3
@@ -189,6 +263,22 @@ class TrufflehogState(BaseModel):
     completed_at: Optional[datetime] = None
     error: Optional[str] = None
     container_id: Optional[str] = None
+    #: Set once the clean ingest step has written this run's findings to Neo4j.
+    ingested: bool = False
+    #: Bounded so a permanently-failing ingest is not retried on every 30 s sweep.
+    ingest_attempts: int = 0
+    #: True once the finished container has been removed — after which there is
+    #: nothing left to ask Docker about this run.
+    container_removed: bool = False
+    findings_count: int = 0
+
+
+class TrufflehogListResponse(BaseModel):
+    """Every TruffleHog run for a project. The webapp reconcile and the
+    activation guard both read this instead of a project-level status, which
+    would only ever show one of N parallel runs."""
+    project_id: str
+    runs: list[TrufflehogState] = Field(default_factory=list)
 
 
 class TrufflehogLogEvent(BaseModel):
@@ -199,6 +289,72 @@ class TrufflehogLogEvent(BaseModel):
     phase_number: Optional[Union[int, float]] = None
     is_phase_start: bool = False
     is_phase_end: bool = False
+    level: str = "info"
+
+
+# =============================================================================
+# Supply-Chain Scan Models (L1 "Other Scans")
+# =============================================================================
+class SupplyChainStatus(str, Enum):
+    """Status of a Supply-Chain scan process"""
+    IDLE = "idle"
+    STARTING = "starting"
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    ERROR = "error"
+    STOPPING = "stopping"
+
+
+class SupplyChainStartRequest(BaseModel):
+    """Request to start a Supply-Chain scan"""
+    project_id: str
+    user_id: str
+    webapp_api_url: str
+    # Scan Queue Phase 6: a supply_chain_repo (org-batch) item targets ONE repo,
+    # overriding the project's supply-chain config. Optional; absent for a normal
+    # single supply-chain scan.
+    repo_override_url: Optional[str] = None
+    # Empty/absent = github.com. A GitHub Enterprise host, already allowlisted by
+    # the webapp against the operator's configured host.
+    repo_override_host: Optional[str] = None
+    repo_override_ref: Optional[str] = None
+    repo_override_scope: Optional[str] = None
+    repo_override_deep: Optional[bool] = None
+
+
+class GuarddogRequest(BaseModel):
+    """Request for a one-shot GuardDog behavioural analysis of one package (L3)."""
+    ecosystem: str
+    name: str
+    version: str = ""
+
+
+class GuarddogResult(BaseModel):
+    """Outcome of a one-shot GuardDog run. `error` set only on dispatch failure."""
+    issues: int = 0
+    rules_fired: list[str] = []
+    errors: list[str] = []
+    error: Optional[str] = None
+
+
+class SupplyChainState(BaseModel):
+    """Current state of a Supply-Chain scan process"""
+    project_id: str
+    status: SupplyChainStatus
+    current_phase: Optional[str] = None
+    phase_number: Optional[Union[int, float]] = None
+    total_phases: int = 1
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    error: Optional[str] = None
+    container_id: Optional[str] = None
+
+
+class SupplyChainLogEvent(BaseModel):
+    """A single log line from the Supply-Chain scanner container"""
+    log: str
+    timestamp: datetime
     level: str = "info"
 
 

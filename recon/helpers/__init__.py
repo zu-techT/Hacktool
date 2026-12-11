@@ -7,7 +7,6 @@ This package contains helper functions organized by category:
 - docker_helpers: Docker utilities (container management, image pulls, permissions)
 - target_helpers: Target extraction and URL building from recon data
 - nuclei_helpers: Nuclei command building, output parsing, false positive detection
-- katana_helpers: Katana web crawler for URL discovery
 - cve_helpers: CVE lookup from NVD and Vulners APIs
 - security_checks: Custom security checks (direct IP access, TLS, headers, etc.)
 """
@@ -27,7 +26,6 @@ from .docker_helpers import (
     pull_nuclei_docker_image,
     pull_katana_docker_image,
     ensure_templates_volume,
-    is_tor_running,
     NUCLEI_TEMPLATES_VOLUME,
 )
 
@@ -45,11 +43,6 @@ from .nuclei_helpers import (
     parse_nuclei_finding,
     is_false_positive,
     set_fp_ai_ctx,
-)
-
-# Katana web crawler
-from .katana_helpers import (
-    run_katana_crawler,
 )
 
 # CVE lookup
@@ -90,22 +83,6 @@ from .takeover_helpers import (
     BADDNS_DEFAULT_MODULES,
 )
 
-# Anonymity/Tor utilities
-from .anonymity import (
-    is_tor_running as is_tor_running_anonymity,
-    is_proxychains_available,
-    get_proxychains_cmd,
-    get_tor_session,
-    get_tor_exit_ip,
-    check_tor_connection,
-    print_anonymity_status,
-    run_through_tor,
-    run_command_anonymous,
-    get_real_ip,
-    require_tor,
-    TorProxy,
-)
-
 __all__ = [
     # Docker
     "is_docker_installed",
@@ -115,7 +92,6 @@ __all__ = [
     "pull_nuclei_docker_image",
     "pull_katana_docker_image",
     "ensure_templates_volume",
-    "is_tor_running",
     "NUCLEI_TEMPLATES_VOLUME",
     # Targets
     "extract_targets_from_recon",
@@ -128,7 +104,6 @@ __all__ = [
     "is_false_positive",
     "set_fp_ai_ctx",
     # Katana
-    "run_katana_crawler",
     # CVE
     "split_server_header",
     "parse_technology_string",
@@ -158,18 +133,5 @@ __all__ = [
     "PROVIDER_FROM_SIGNAL",
     "BADDNS_MODULES",
     "BADDNS_DEFAULT_MODULES",
-    # Anonymity/Tor
-    "is_tor_running_anonymity",
-    "is_proxychains_available",
-    "get_proxychains_cmd",
-    "get_tor_session",
-    "get_tor_exit_ip",
-    "check_tor_connection",
-    "print_anonymity_status",
-    "run_through_tor",
-    "run_command_anonymous",
-    "get_real_ip",
-    "require_tor",
-    "TorProxy",
 ]
 

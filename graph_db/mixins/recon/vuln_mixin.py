@@ -8,6 +8,28 @@ from datetime import datetime
 from urllib.parse import urlparse, parse_qs
 
 from graph_db.cpe_resolver import _is_ip_address
+from graph_db.mixins.recon.scope import build_host_scope, host_in_scope
+
+
+def stable_vuln_id(finding_type: str, url: str, ip_or_host: str = "",
+                   user_id: str = "", project_id: str = "") -> str:
+    """Deterministic, TENANT-SCOPED Vulnerability node id.
+
+    One (type, url, ip/host) exposure within one tenant hashes to a single id
+    regardless of which producer emits it (security_check or origin_discovery) or
+    the run order, so the Vulnerability MERGE converges instead of duplicating on
+    re-run. sha1 is used because builtin hash() is per-process randomized
+    (PYTHONHASHSEED), which spawned a fresh node on every re-run.
+
+    The tenant (user_id, project_id) MUST be part of the key: the Vulnerability
+    node carries a GLOBAL uniqueness constraint on `id` (schema.py) and the MERGE
+    keys on `{id}` alone. Without the tenant salt, two projects that discover the
+    same (type, url, ip) would collide into one node and the second writer's
+    `SET v += {user_id, project_id}` would silently steal the first tenant's node.
+    """
+    unique_key = f"{finding_type or ''}|{url or ''}|{ip_or_host or ''}|{user_id or ''}|{project_id or ''}"
+    return hashlib.sha1(unique_key.encode("utf-8", "replace")).hexdigest()[:12]
+
 
 class VulnMixin:
     def _find_cwes_with_capec(self, cwe_node: dict, results: list):
@@ -54,10 +76,12 @@ class VulnMixin:
         mitre_id = f"{cve_id}-{cwe_id}"
 
         # Create MitreData node with CWE properties
+        # GLOBAL reference node: keyed on its natural id alone, one node per
+        # CWE for the whole database. It carries NO tenant property - a stamp
+        # made the last project to touch it the owner, and every project-scoped
+        # delete then took the shared node down with it.
         mitre_props = {
             "id": mitre_id,
-            "user_id": user_id,
-            "project_id": project_id,
             "cve_id": cve_id,
             "cwe_id": cwe_id,
             "cwe_name": cwe_node.get("name"),
@@ -121,10 +145,9 @@ class VulnMixin:
                 numeric_id = capec_id_raw if isinstance(capec_id_raw, int) else None
 
             # Create Capec node with all properties
+            # Global reference node — see the MitreData note above.
             capec_props = {
                 "capec_id": capec_node_id,
-                "user_id": user_id,
-                "project_id": project_id,
                 "numeric_id": numeric_id,
                 "name": capec.get("name"),
                 "description": capec.get("description"),
@@ -202,21 +225,14 @@ class VulnMixin:
             stats["errors"].append("No vuln_scan data found in recon_data")
             return stats
 
-        # Get target subdomains from scan scope - only create nodes for these
-        target_subdomains = set(recon_data.get("subdomains", []))
-        target_domain = recon_data.get("domain", "")
-
-        # Also include the main domain if no subdomains specified
-        if target_domain and not target_subdomains:
-            target_subdomains.add(target_domain)
+        # Only create nodes for hosts inside the scan scope. In IP mode the
+        # scope is the IP literals, not the dashed placeholder names that end
+        # up in recon_data["subdomains"] -- see build_host_scope.
+        target_hosts = build_host_scope(recon_data)
 
         def is_in_scope(hostname: str) -> bool:
-            """Check if a hostname is within the scan scope (target subdomains)."""
-            if not target_subdomains:
-                return True  # No filter if no subdomains defined
-            # Remove port if present
-            host_only = hostname.split(":")[0] if ":" in hostname else hostname
-            return host_only in target_subdomains
+            """Check if a hostname is within the scan scope."""
+            return host_in_scope(hostname, target_hosts)
 
         with self.driver.session() as session:
             # Ensure schema is initialized
@@ -584,12 +600,11 @@ class VulnMixin:
                             continue
 
                         # Create CVE node with all properties
+                        # Global reference node — see the MitreData note above.
                         cve_props = {
                             "id": cve_id,
                             "cve_id": cve_id,
                             "name": cve_id,
-                            "user_id": user_id,
-                            "project_id": project_id,
                             "cvss": cve.get("cvss"),
                             "severity": cve.get("severity"),
                             "description": cve.get("description"),
@@ -736,8 +751,10 @@ class VulnMixin:
                         status_code = check.get("status_code")
                         content_length = check.get("content_length")
 
-                        # Generate unique vulnerability ID
-                        vuln_id = f"sec_{check_type}_{ip_address}_{hash(url) % 10000}"
+                        # Deterministic, tenant-scoped id: converges with
+                        # origin_discovery on the same (type, url, ip) exposure
+                        # within this tenant and survives re-runs.
+                        vuln_id = stable_vuln_id(check_type, url, ip_address, user_id, project_id)
 
                         # Human-readable names for check types
                         check_names = {
@@ -858,9 +875,10 @@ class VulnMixin:
                     missing_header = finding.get("missing_header")
                     port = finding.get("port")
 
-                    # Generate unique vulnerability ID
-                    unique_key = f"{finding_type}_{url}_{matched_ip or hostname or ''}"
-                    vuln_id = f"seccheck_{finding_type}_{hash(unique_key) % 100000}"
+                    # Deterministic, tenant-scoped id: converges with
+                    # origin_discovery on the same (type, url, ip/host) exposure
+                    # within this tenant and survives re-runs.
+                    vuln_id = stable_vuln_id(finding_type, url, matched_ip or hostname or "", user_id, project_id)
 
                     # Create Vulnerability node
                     vuln_props = {

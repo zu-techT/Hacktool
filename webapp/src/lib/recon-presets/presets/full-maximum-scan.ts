@@ -37,7 +37,6 @@ Pentesters running a final comprehensive sweep on a target they have full author
 ### What it disables
 - Nothing. Every tool is enabled.
 - Stealth mode is OFF (contradicts maximum scanning)
-- Tor routing is OFF (would throttle throughput)
 
 ### How it works
 1. All subdomain discovery tools run in parallel with Amass active brute forcing
@@ -52,13 +51,14 @@ Pentesters running a final comprehensive sweep on a target they have full author
 10. Nuclei runs all templates in DAST mode with headless browser and OOB detection
 11. All OSINT providers enrich IPs with threat intelligence
 12. CVE lookup + MITRE enrichment map everything to known vulnerabilities and attack patterns`,
+  targetProfile: 'both',
+  environment: 'either',
   parameters: {
     // All 6 scan modules
     scanModules: ['domain_discovery', 'port_scan', 'http_probe', 'resource_enum', 'vuln_scan', 'js_recon'],
 
-    // No stealth, no Tor
+    // No stealth
     stealthMode: false,
-    useTorForRecon: false,
 
     // --- Subdomain Discovery: everything maxed ---
     subdomainDiscoveryEnabled: true,
@@ -214,6 +214,11 @@ Pentesters running a final comprehensive sweep on a target they have full author
 
     // --- JS Recon: everything enabled, max files ---
     jsReconEnabled: true,
+    // Supply Chain: harvest the served package set and verdict it against the
+    // OFFLINE OSV database (passive, no extra target traffic).
+    supplyChainReconEnabled: true,
+    supplyChainReconEcosystems: 'npm',
+    supplyChainReconDeepAnalysisEnabled: false,   // GuardDog downloads tarballs; opt-in only
     jsReconMaxFiles: 2000,
     jsReconTimeout: 3600,
     jsReconConcurrency: 15,

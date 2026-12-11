@@ -55,6 +55,10 @@ describe('PARTIAL_RECON_SUPPORTED_TOOLS', () => {
     expect(PARTIAL_RECON_SUPPORTED_TOOLS.has('JsRecon')).toBe(true)
   })
 
+  test('contains SupplyChainRecon', () => {
+    expect(PARTIAL_RECON_SUPPORTED_TOOLS.has('SupplyChainRecon')).toBe(true)
+  })
+
   test('contains Shodan', () => {
     expect(PARTIAL_RECON_SUPPORTED_TOOLS.has('Shodan')).toBe(true)
   })
@@ -65,6 +69,10 @@ describe('PARTIAL_RECON_SUPPORTED_TOOLS', () => {
 
   test('contains SecurityChecks', () => {
     expect(PARTIAL_RECON_SUPPORTED_TOOLS.has('SecurityChecks')).toBe(true)
+  })
+
+  test('contains OriginDiscovery', () => {
+    expect(PARTIAL_RECON_SUPPORTED_TOOLS.has('OriginDiscovery')).toBe(true)
   })
 
   test('contains Urlscan', () => {
@@ -125,6 +133,11 @@ describe('PARTIAL_RECON_PHASE_MAP', () => {
     expect(PARTIAL_RECON_PHASE_MAP['Naabu'][0]).toBe('Port Scanning')
   })
 
+  test('maps OriginDiscovery to Origin Discovery', () => {
+    expect(PARTIAL_RECON_PHASE_MAP['OriginDiscovery']).toHaveLength(1)
+    expect(PARTIAL_RECON_PHASE_MAP['OriginDiscovery'][0]).toBe('Origin Discovery')
+  })
+
   test('has Masscan phases', () => {
     expect(PARTIAL_RECON_PHASE_MAP['Masscan']).toHaveLength(1)
     expect(PARTIAL_RECON_PHASE_MAP['Masscan'][0]).toBe('Port Scanning')
@@ -163,6 +176,18 @@ describe('PARTIAL_RECON_PHASE_MAP', () => {
   test('has JsRecon phases', () => {
     expect(PARTIAL_RECON_PHASE_MAP['JsRecon']).toHaveLength(1)
     expect(PARTIAL_RECON_PHASE_MAP['JsRecon'][0]).toBe('JS Recon')
+  })
+
+  test('has SupplyChainRecon phases', () => {
+    expect(PARTIAL_RECON_PHASE_MAP['SupplyChainRecon']).toHaveLength(2)
+    expect(PARTIAL_RECON_PHASE_MAP['SupplyChainRecon'][0]).toBe('Package Harvest')
+    expect(PARTIAL_RECON_PHASE_MAP['SupplyChainRecon'][1]).toBe('Offline OSV Verdict')
+  })
+
+  test('every supported tool has a phase map entry', () => {
+    for (const tool of PARTIAL_RECON_SUPPORTED_TOOLS) {
+      expect(PARTIAL_RECON_PHASE_MAP[tool], `${tool} missing from PARTIAL_RECON_PHASE_MAP`).toBeDefined()
+    }
   })
 
   test('has Shodan phases', () => {

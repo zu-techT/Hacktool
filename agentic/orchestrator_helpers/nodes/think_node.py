@@ -1,7 +1,9 @@
 """Think node — core ReAct reasoning with LLM decision, output analysis, and chain memory."""
 
 import asyncio
+import hashlib
 import logging
+import time
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -20,6 +22,8 @@ from state import (
     format_todo_list,
     format_qa_history,
     format_objective_history,
+    evaluate_skill_switch,
+    should_auto_transition_on_skill,
     utc_now,
 )
 import orchestrator_helpers.chain_graph_writer as chain_graph
@@ -35,6 +39,7 @@ from orchestrator_helpers.productivity import (
     build_productivity_audit_section,
     compute_productivity_score,
     detect_state_growth,
+    detect_chain_advance,
     detect_diagnostic_progress,
     update_stall_counters,
     extract_axis,
@@ -45,12 +50,13 @@ from orchestrator_helpers.productivity import (
     downgrade_verdict_to_no_progress,
     is_unproductive,
 )
-from project_settings import get_setting, get_allowed_tools_for_phase, DANGEROUS_TOOLS
+from project_settings import get_setting, get_allowed_tools_for_phase, DANGEROUS_TOOLS, get_enabled_builtin_skills, get_enabled_user_skills
 
 from prompts import (
     REACT_SYSTEM_PROMPT,
     PENDING_OUTPUT_ANALYSIS_SECTION,
     PENDING_PLAN_OUTPUTS_SECTION,
+    RESPONSE_CLASS_TAXONOMY_BLOCK,
     DEEP_THINK_PROMPT,
     DEEP_THINK_SECTION,
     DEEP_THINK_SELF_REQUEST_INSTRUCTION,
@@ -62,11 +68,93 @@ from prompts import (
     build_tool_args_section,
 )
 from prompts.base import build_fireteam_prompt_fragments, CACHE_PREFIX_END_MARKER
+from prompts.classification import build_skill_menu
 from prompt_safety import wrap_untrusted
 from utils import get_session_config_prompt
 from tools import set_tenant_context, set_phase_context, set_graph_view_context
 
 logger = logging.getLogger(__name__)
+
+
+def _complete_transition_todos(todo_list, to_phase):
+    """Mark any open "request transition to <phase>" todo as completed.
+
+    A leftover in-progress transition todo is one of the anchors that keeps the
+    model re-requesting a phase change it already completed (the think prompt is
+    rebuilt stateless each turn and renders the todo list, so an open transition
+    task reads as unfinished work). Scoped narrowly: only todos that clearly
+    describe a phase transition are touched.
+    """
+    out = []
+    for item in (todo_list or []):
+        d = dict(item) if isinstance(item, dict) else item
+        try:
+            if isinstance(d, dict):
+                desc = (d.get("description", "") or "").lower()
+                if (d.get("status") != "completed"
+                        and "transition" in desc
+                        and ("phase" in desc or str(to_phase) in desc)):
+                    d = {**d, "status": "completed"}
+        except Exception:
+            pass
+        out.append(d)
+    return out
+
+
+def _phase_breadcrumb_trace(state, updates, iteration, phase, *, redundant, count=0):
+    """Append a phase-change note into execution_trace and return the new list.
+
+    execution_trace is the ONLY channel that reaches the think LLM next turn: the
+    node rebuilds a stateless prompt and never replays state["messages"], so the
+    AIMessage/HumanMessage nudges elsewhere are invisible to the reasoning model.
+    The correction has to live in the trace (rendered as chain_context) to work.
+    `count` escalates the wording on repeated no-op requests.
+    """
+    if redundant:
+        if count >= 2:
+            analysis = (
+                f"STOP RE-REQUESTING THE PHASE. You have asked to transition to "
+                f"{phase} {count} times in a row while already in {phase} — this is a "
+                f"no-op loop that makes no progress. Your NEXT output MUST be a "
+                f"concrete tool call executing the first action from your plan. Do "
+                f"NOT emit transition_phase again."
+            )
+        else:
+            analysis = (
+                f"You are already in {phase} phase; that transition request was a "
+                f"no-op. Do NOT request transition_phase to {phase} again — proceed "
+                f"directly to your next concrete step (probe/build/submit your payload)."
+            )
+        step = ExecutionStep(
+            iteration=iteration,
+            phase=phase,
+            thought=f"Redundant transition_phase to {phase} ignored (already in {phase}).",
+            reasoning="Agent re-requested a phase it is already in; no state change.",
+            tool_name="phase_transition",
+            tool_args={"to_phase": phase, "redundant": True},
+            tool_output=f"NO-OP: already in {phase} phase (redundant request #{count}).",
+            success=True,
+            output_analysis=analysis,
+        )
+    else:
+        step = ExecutionStep(
+            iteration=iteration,
+            phase=phase,
+            thought=f"Phase auto-approved; now operating in {phase} phase.",
+            reasoning=f"Transition to {phase} required no approval and was applied.",
+            tool_name="phase_transition",
+            tool_args={"to_phase": phase},
+            tool_output=f"PHASE TRANSITION AUTO-APPROVED. Now operating in {phase} phase.",
+            success=True,
+            output_analysis=(
+                f"You are now in {phase} phase and may use {phase}-specific tools. DO "
+                f"NOT request another transition to {phase} - you are already there. "
+                f"Proceed directly to the next concrete step (probe/build/submit your "
+                f"payload)."
+            ),
+        )
+    base = updates["execution_trace"] if "execution_trace" in updates else state.get("execution_trace", [])
+    return base + [step.model_dump()]
 
 
 async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_creds, streaming_callbacks=None, graph_view_cyphers=None) -> dict:
@@ -136,6 +224,9 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     # Think branch ran or which sub-path it took.
     _score_obj = None
     dt_parsed = None
+    # Deep Think's hypotheses + attack vectors, exposed to the LATS seed as
+    # branching material (NOT its recommended plan). None unless Deep Think fires.
+    _lats_dt_hints = None
 
     trigger_reason = None
 
@@ -150,6 +241,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     _tier = "green"
     if _score_enabled and _exec_trace:
         try:
+            # Churn-aware score (Proposal 3): pass the chain-advance depth counter so
+            # pure map-growth enumeration cannot pin the score to green. When the
+            # toggle is off, pass 0 (=> novelty_scale 1.0 => legacy behavior).
+            _churn_aware = bool(get_setting('PRODUCTIVITY_CHURN_AWARE', True))
+            _isca = int(state.get("_iterations_since_chain_advance", 0) or 0) if _churn_aware else 0
             _score_obj = compute_productivity_score(
                 execution_trace=_exec_trace,
                 tested_axes=state.get("tested_axes", {}),
@@ -158,6 +254,8 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 max_iterations=state.get("max_iterations", get_setting('MAX_ITERATIONS', 100)),
                 phase=phase,
                 window=_window,
+                iterations_since_chain_advance=_isca,
+                novelty_saturation_grace=int(get_setting('PRODUCTIVITY_NOVELTY_SATURATION_GRACE', 3)),
             )
             _tier = tier_for_score(
                 _score_obj["score"],
@@ -226,6 +324,23 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     # — ALWAYS bypasses cooldown (agent should be able to ask for help)
     if not trigger_reason and state.get("_need_deep_think", False):
         trigger_reason = "Agent self-assessed stagnation — strategic re-evaluation requested"
+
+    # Fix C: while a LATS tree is live AND driving (non-shadow), LATS owns
+    # strategy for these turns — its own tree search IS the re-planning Deep
+    # Think would do. Suppress Deep Think so the failing probes it issues cannot
+    # pin productivity 'critical' and bypass the cooldown into a Deep-Think-
+    # every-turn loop (double meta-reasoning whose output LATS overrides anyway).
+    # Deep Think resumes once LATS archives — now informed by the tree summary
+    # LATS carries into execution_trace. Shadow mode never drives, so it is
+    # unaffected here.
+    from orchestrator_helpers.lats import lats_is_driving
+    _lats_driving = lats_is_driving(state)
+    if _lats_driving and trigger_reason:
+        logger.info(
+            f"[{user_id}/{project_id}/{session_id}] Deep Think suppressed "
+            f"(LATS driving a live tree): '{trigger_reason}'"
+        )
+        trigger_reason = None
 
     if trigger_reason:
         try:
@@ -345,6 +460,19 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 f"{_novelty_warning}"
             )
             deep_think_triggered = True
+            # Expose the hypotheses + attack vectors (NOT the recommended plan) so
+            # the LATS seed can turn them into concrete probe branches this turn.
+            try:
+                _lats_dt_hints = {
+                    "hypotheses": [
+                        {"hypothesis": getattr(h, "hypothesis", ""),
+                         "probe": getattr(h, "disambiguating_probe", "")}
+                        for h in (dt_parsed.competing_hypotheses or [])
+                    ],
+                    "attack_vectors": list(dt_parsed.attack_vectors_identified or []),
+                }
+            except Exception:
+                _lats_dt_hints = None
             logger.info(f"[{user_id}/{project_id}/{session_id}] Deep Think triggered: {trigger_reason}")
 
             # Stream to frontend
@@ -392,6 +520,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         informational_guidance=build_informational_guidance(phase),
         attack_path_type=attack_path_type,
         attack_path_behavior=build_attack_path_behavior(attack_path_type),
+        skill_selection_guide=build_skill_menu(get_enabled_builtin_skills(), get_enabled_user_skills()),
         available_tools=available_tools,
         tool_name_enum=build_tool_name_enum(allowed_tools),
         tool_args_section=build_tool_args_section(allowed_tools),
@@ -505,6 +634,13 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 "(e.g. fingerprint the real server/engine before assuming a modern stack); or\n"
                 "  (c) state plainly, in your `thought`, an assumption you have ACTUALLY TESTED "
                 "this run that rules the current approach out.\n"
+                "If you are stuck on a reflected/injected input (a filter keeps rejecting "
+                "payloads, or a grader keeps returning the same message), the validation step "
+                "MUST be: (i) re-read WHERE your marker lands in the RAW response body -- never "
+                "infer a sink or an execution context from an error/status string, which is an "
+                "outcome, not a location; and (ii) re-probe the filter's accepted alphabet at the "
+                "injection character (single-character accept/reject diff) rather than trying more "
+                "variants of the same rejected form.\n"
                 "Only AFTER one of (a)/(b)/(c) may you pivot (switch tool family / vulnerability "
                 "hypothesis, `web_search` for alternatives, or action='ask_user'). Do NOT pivot on "
                 "an untested guess, and do NOT blindly re-send the identical call.\n"
@@ -641,6 +777,8 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             n_tools=len(plan_steps),
             tool_outputs_section="\n\n".join(tool_outputs_parts),
         )
+        # W4: always ask for per_step response_class (LATS classifies every probe).
+        plan_section = plan_section + RESPONSE_CLASS_TAXONOMY_BLOCK
         system_prompt = system_prompt + "\n" + plan_section
         logger.info(f"[{user_id}/{project_id}/{session_id}] Injected plan output analysis section for {len(plan_steps)} tools")
 
@@ -667,20 +805,67 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         system_prompt += guidance_section
         logger.info(f"[{user_id}/{project_id}/{session_id}] Injected {len(guidance_messages)} guidance messages into prompt")
 
-    # Log the full prompt for debugging
-    logger.info(f"\n{'#'*80}")
+    # SKILL FIT CHECK — appended LAST (highest recency, uncached suffix) so the
+    # model re-evaluates its active attack skill on EVERY turn, in either
+    # direction (generic -> concrete, or a wrong concrete class -> the right
+    # one). Not gated to unclassified: the initial classification can be wrong,
+    # so the agent must be able to correct it mid-run without a phase change.
+    # The "do NOT switch to the skill you already have" line plus the code-level
+    # noop guard in evaluate_skill_switch prevent turn-wasting re-affirmations,
+    # and "no new contradicting evidence" discourages A<->B flip-flop.
+    _skill_label = attack_path_type or "unclassified"
+    # The switchable classes MUST reflect the actually-enabled built-in skills so
+    # the agent can name any of them as a `to_skill` (a class the agent never sees
+    # listed here is one it cannot switch to). Built dynamically from the enabled
+    # set so new built-in skills become selectable without editing this string.
+    try:
+        _switchable = sorted(get_enabled_builtin_skills()) + [
+            f'user_skill:{s["id"]}' for s in get_enabled_user_skills()
+        ]
+    except Exception:
+        _switchable = []
+    _switchable_str = ", ".join(_switchable) if _switchable else "xss, sql_injection, ssrf, rce, path_traversal"
+    system_prompt += (
+        f"\n\n## SKILL FIT CHECK — re-evaluate EVERY turn\n"
+        f"Active attack skill: `{_skill_label}`.\n"
+        f"Before choosing your action, match the STRONGEST current evidence from the live target "
+        f"against the **ATTACK SKILL SELECTION** catalog above (each class lists its description + "
+        f"selection criteria — the same used to classify at session start):\n"
+        f"- If the evidence fits the criteria of a DIFFERENT enabled class better than "
+        f"`{_skill_label}` (switchable: {_switchable_str}) — or you are still on a generic "
+        f"`*-unclassified` skill and the class has become clear — your action THIS TURN MUST be "
+        f"`switch_skill` to that class, before any further probing or exploitation.\n"
+        f"- If the active skill still best fits the evidence, or the class is not yet determined, "
+        f"continue — do NOT switch to the skill you already have (that wastes a turn), and do NOT "
+        f"switch without new, contradicting evidence.\n"
+        f"Naming the right class in your thought but not switching is the mistake to avoid. "
+        f"Switching is a first-class action and needs no phase change."
+    )
+
+    # Prompt logging. The system prompt is ~100 KB and largely static across
+    # iterations, so dumping it every turn is ~90% of the log's volume. Emit it
+    # in full only on the first iteration (or when LOG_LLM_VERBOSE is set); on
+    # later turns log a one-line fingerprint (length + hash) so a change is still
+    # visible. The small, dynamic context (chain / todo / target / Q&A) is always
+    # logged since it is what actually changes turn to turn.
+    _prompt_hash = hashlib.sha1(system_prompt.encode("utf-8", "replace")).hexdigest()[:12]
+    _verbose_prompt = bool(get_setting('LOG_LLM_VERBOSE', False))
     logger.info(f"# THINK NODE PROMPT - Iteration {iteration} - Phase: {phase}")
-    logger.info(f"{'#'*80}")
-    logger.info(f"\n--- CHAIN CONTEXT ---\n{chain_context_formatted}")
-    logger.info(f"\n--- TODO LIST ---\n{todo_list_formatted}")
-    logger.info(f"\n--- TARGET INFO ---\n{target_info_formatted}")
-    logger.info(f"\n--- Q&A HISTORY ---\n{qa_history_formatted}")
-    logger.info(f"\n--- FULL SYSTEM PROMPT ({len(system_prompt)} chars) ---")
-    chunk_size = 4000
-    for i in range(0, len(system_prompt), chunk_size):
-        chunk = system_prompt[i:i+chunk_size]
-        logger.info(f"PROMPT[{i}:{i+len(chunk)}]:\n{chunk}")
-    logger.info(f"{'#'*80}\n")
+    logger.info(f"--- CHAIN CONTEXT ---\n{chain_context_formatted}")
+    logger.info(f"--- TODO LIST ---\n{todo_list_formatted}")
+    logger.info(f"--- TARGET INFO ---\n{target_info_formatted}")
+    logger.info(f"--- Q&A HISTORY ---\n{qa_history_formatted}")
+    if _verbose_prompt or iteration <= 1:
+        logger.info(f"--- FULL SYSTEM PROMPT ({len(system_prompt)} chars, sha1={_prompt_hash}) ---")
+        chunk_size = 4000
+        for i in range(0, len(system_prompt), chunk_size):
+            chunk = system_prompt[i:i+chunk_size]
+            logger.info(f"PROMPT[{i}:{i+len(chunk)}]:\n{chunk}")
+    else:
+        logger.info(
+            f"--- SYSTEM PROMPT: {len(system_prompt)} chars, sha1={_prompt_hash} "
+            f"(full dump suppressed; set LOG_LLM_VERBOSE=true to emit) ---"
+        )
 
     # Anthropic prompt caching: when the LLM is ChatAnthropic, split the
     # assembled system prompt at CACHE_PREFIX_END_MARKER and emit two content
@@ -719,6 +904,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     response_text = ""
     input_tokens_this_turn = _dt_in
     output_tokens_this_turn = _dt_out
+    _think_t0 = time.monotonic()
 
     for attempt in range(max_retries):
         if attempt > 0:
@@ -768,11 +954,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             f"provider={type(llm).__name__} (iter {iteration})"
         )
 
-        logger.info(f"\n{'='*60}")
-        logger.info(f"LLM RAW RESPONSE - Iteration {iteration} (attempt {attempt+1}/{max_retries})")
-        logger.info(f"{'='*60}")
-        logger.info(f"{response_text}")
-        logger.info(f"{'='*60}\n")
+        # Raw response is redundant with the structured THOUGHT/REASONING/ACTION
+        # block below; emit it only under LOG_LLM_VERBOSE.
+        if _verbose_prompt:
+            logger.info(f"LLM RAW RESPONSE - Iteration {iteration} (attempt {attempt+1}/{max_retries})")
+            logger.info(f"{response_text}")
 
         decision, last_error = try_parse_llm_decision(response_text)
         if decision:
@@ -789,7 +975,25 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             updated_todo_list=[],
         )
 
-    logger.info(f"[{user_id}/{project_id}/{session_id}] Decision: action={decision.action}, tool={decision.tool_name}")
+    _think_ms = int((time.monotonic() - _think_t0) * 1000)
+    logger.info(
+        f"[{user_id}/{project_id}/{session_id}] Decision: action={decision.action}, "
+        f"tool={decision.tool_name} think_ms={_think_ms} provider={type(llm).__name__} "
+        f"tokens_turn(in={input_tokens_this_turn},out={output_tokens_this_turn})"
+    )
+    # Structured decision event for the machine-readable stream.
+    try:
+        from session_log import log_event
+        log_event(
+            "decision",
+            session=session_id, iteration=iteration, phase=phase,
+            action=str(decision.action), tool=decision.tool_name,
+            think_ms=_think_ms, provider=type(llm).__name__,
+            tokens_in=input_tokens_this_turn, tokens_out=output_tokens_this_turn,
+            prompt_sha1=_prompt_hash,
+        )
+    except Exception:
+        pass
 
     # Detailed logging for debugging
     logger.info(f"\n{'='*60}")
@@ -866,6 +1070,34 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
 
     logger.info(f"{'='*60}\n")
 
+    # LATS (exploit-path tree search) hook. Strict no-op unless LATS_ENABLED.
+    # Runs AFTER the fireteam gate and BEFORE the ExecutionStep build so the
+    # router, the confirmation gate, and the RoE gates all inherit any LATS
+    # override automatically. In shadow mode it builds/streams the tree but
+    # returns the decision unchanged. See internal/LATS_integration.md §5.3/§19.
+    if get_setting("LATS_ENABLED", False):
+        from orchestrator_helpers.lats import lats_hook
+        # Expose Deep Think's FIRING (not its output, §20.16), guidance-drain,
+        # and this turn's productivity score as intra-turn signals the hook reads
+        # via state. The score lets lats_active re-engage as the cheaper first
+        # responder just BELOW the Deep Think threshold (Fix B2 score trigger).
+        state["deep_think_ran_this_turn"] = deep_think_triggered
+        state["guidance_drained_this_turn"] = bool(guidance_messages)
+        state["_last_productivity_score"] = _score_obj
+        # Deep Think's hypotheses/vectors for the LATS seed (turn-local; the seed
+        # runs the same turn Deep Think fires, so no cross-turn persistence needed).
+        state["_lats_deep_think_hints"] = _lats_dt_hints
+        decision = await lats_hook(
+            state, decision, llm=llm,
+            streaming_callbacks=streaming_callbacks, session_id=session_id,
+        )
+        # Fold LATS's own expand-call tokens into this turn's counters (and thus
+        # the cumulative total + the streamed KPI), so a LATS-active turn is not
+        # undercounted. Turn-local: cleared after reading, never persisted.
+        _lats_tok = state.pop("_lats_expand_tokens", None) or {}
+        input_tokens_this_turn += int(_lats_tok.get("in", 0) or 0)
+        output_tokens_this_turn += int(_lats_tok.get("out", 0) or 0)
+
     # Create execution step
     step = ExecutionStep(
         iteration=iteration,
@@ -890,6 +1122,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         "todo_list": todo_list,
         "_decision": decision.model_dump(),
         "_just_transitioned_to": None,  # Clear the marker
+        "_redundant_transition_count": 0,  # Reset no-op transition loop counter (redundant branches override)
         "_reject_tool": False,  # Clear tool rejection marker from previous iteration
         "_tool_confirmation_mode": None,  # Clear mode from previous confirmation
         "_completed_step": None,  # Will be set if we process pending output
@@ -899,6 +1132,22 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         "_input_tokens_this_turn": input_tokens_this_turn,
         "_output_tokens_this_turn": output_tokens_this_turn,
     }
+
+    # LATS state pass-through (declared keys, or LangGraph strips them, §20.1).
+    # Only written when LATS_ENABLED so the disabled path is a strict no-op.
+    if get_setting("LATS_ENABLED", False):
+        updates["deep_think_ran_this_turn"] = deep_think_triggered
+        updates["guidance_drained_this_turn"] = bool(guidance_messages)
+        updates["_exploit_tree"] = state.get("_exploit_tree")
+        # Persist the archive stamp so the re-activation cooldown (Fix B2)
+        # survives across turns (else it resets to None and never applies).
+        updates["_lats_last_archive_iter"] = state.get("_lats_last_archive_iter")
+        # Persist the accumulated tree digest + the merged cross-tree leads/dead
+        # knowledge so prior-tree knowledge survives across turns and feeds every
+        # subsequent LATS tree.
+        updates["_lats_tree_digest"] = state.get("_lats_tree_digest")
+        updates["_lats_leads"] = state.get("_lats_leads")
+        updates["_lats_dead"] = state.get("_lats_dead")
 
     logger.info(
         f"[{user_id}/{project_id}/{session_id}] Tokens this turn: "
@@ -1202,6 +1451,13 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             )
             updates["_iterations_since_state_grew"] = _new_its
             updates["_diagnostic_progress_streak"] = _new_ds
+            # Proposal 3: DEPTH counter — iterations since the chain last advanced
+            # (a confirmed finding / foothold, NOT mere map-growth). Feeds the
+            # churn-aware novelty saturation next think turn.
+            _chain_grew = detect_chain_advance(_before_growth_snapshot, _after_growth_snapshot)
+            updates["_iterations_since_chain_advance"] = (
+                0 if _chain_grew else int(state.get("_iterations_since_chain_advance", 0) or 0) + 1
+            )
 
             # Productivity v2: record the completed step on the axis ledger.
             # `extract_axis` returns None for tool calls that aren't expensive
@@ -1544,6 +1800,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         )
         updates["_iterations_since_state_grew"] = _w_its
         updates["_diagnostic_progress_streak"] = _w_ds
+        # Proposal 3: DEPTH counter for the wave path (mirror of the single-tool path).
+        _wave_chain_grew = detect_chain_advance(_before_growth_snapshot, _after_growth_snapshot)
+        updates["_iterations_since_chain_advance"] = (
+            0 if _wave_chain_grew else int(state.get("_iterations_since_chain_advance", 0) or 0) + 1
+        )
 
         # Record an axis attempt per wave step that has an extractable axis.
         # Use the wave-level productivity verdict (all wave steps share it).
@@ -1595,8 +1856,27 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             logger.warning(f"[{user_id}/{project_id}/{session_id}] Ignoring transition to same phase: {phase}")
             if decision.tool_name:
                 updates["_decision"]["action"] = "use_tool"
+                updates["_redundant_transition_count"] = 0
             else:
-                logger.info(f"[{user_id}/{project_id}/{session_id}] No tool specified, looping back to think")
+                _rc = int(state.get("_redundant_transition_count", 0) or 0) + 1
+                updates["_redundant_transition_count"] = _rc
+                logger.info(f"[{user_id}/{project_id}/{session_id}] No tool specified, looping back to think (redundant same-phase transition #{_rc})")
+                # Deliver the correction on the channel the model actually re-reads
+                # (execution_trace -> chain_context), clear the leftover transition
+                # todo, and escalate wording after repeats. The messages nudge below
+                # never reaches the think LLM (state["messages"] is not replayed).
+                updates["todo_list"] = _complete_transition_todos(
+                    updates.get("todo_list") or state.get("todo_list", []), phase
+                )
+                updates["execution_trace"] = _phase_breadcrumb_trace(
+                    state, updates, iteration, phase, redundant=True, count=_rc
+                )
+                updates["messages"] = [HumanMessage(
+                    content=f"[system] You are ALREADY in the {phase} phase — that transition was a "
+                            f"no-op and did NOT end anything. Do NOT request transition_phase to "
+                            f"{phase} again. Proceed with the next concrete step of your workflow "
+                            f"(probe/build/submit your payload)."
+                )]
             return updates
 
         # Also ignore if we JUST transitioned to this phase
@@ -1604,8 +1884,21 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             logger.warning(f"[{user_id}/{project_id}/{session_id}] Ignoring re-request for recent transition to: {to_phase}")
             if decision.tool_name:
                 updates["_decision"]["action"] = "use_tool"
+                updates["_redundant_transition_count"] = 0
             else:
-                logger.info(f"[{user_id}/{project_id}/{session_id}] No tool specified, looping back to think")
+                _rc = int(state.get("_redundant_transition_count", 0) or 0) + 1
+                updates["_redundant_transition_count"] = _rc
+                logger.info(f"[{user_id}/{project_id}/{session_id}] No tool specified, looping back to think (redundant re-request #{_rc})")
+                updates["todo_list"] = _complete_transition_todos(
+                    updates.get("todo_list") or state.get("todo_list", []), to_phase
+                )
+                updates["execution_trace"] = _phase_breadcrumb_trace(
+                    state, updates, iteration, to_phase, redundant=True, count=_rc
+                )
+                updates["messages"] = [HumanMessage(
+                    content=f"[system] You just transitioned to {to_phase} and are already there. "
+                            f"Do NOT request that transition again. Proceed with your workflow's next step."
+                )]
             return updates
 
         # AUTO-APPROVE: Downgrade to informational (safe, no approval needed)
@@ -1643,9 +1936,130 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 PhaseHistoryEntry(phase=to_phase).model_dump()
             ]
             updates["_just_transitioned_to"] = to_phase
+            updates["_redundant_transition_count"] = 0
+            # Record the transition in execution_trace so the think LLM actually
+            # sees it next turn (it never replays state["messages"]), and check off
+            # any leftover "request transition" todo so it stops reading as open
+            # work. Mirrors the approval-node path, which the manual-approval flow
+            # already does; the auto-approve path previously skipped both, which is
+            # what let the model loop re-requesting a transition it already had.
+            updates["execution_trace"] = _phase_breadcrumb_trace(
+                state, updates, iteration, to_phase, redundant=False
+            )
+            updates["todo_list"] = _complete_transition_todos(
+                updates.get("todo_list") or state.get("todo_list", []), to_phase
+            )
             updates["messages"] = [
                 AIMessage(content=f"Phase transition from {phase} to {to_phase} auto-approved (approval not required in settings). Now operating in {to_phase} phase. Proceed with the objective.")
             ]
+
+    elif decision.action == "switch_skill":
+        # Rebind attack_path_type mid-run WITHOUT a phase change. The next think
+        # iteration re-reads attack_path_type and injects the matching skill
+        # workflow (gated only on the skill being enabled + its tool being in the
+        # current phase's allowed_tools — phase itself is never tested). Routing:
+        # _route_after_think sends action=switch_skill straight back to `think`
+        # in every case below, so the agent always keeps working.
+        skill_switch = decision.skill_switch
+        new_skill = skill_switch.to_skill if skill_switch else None
+        current_skill = state.get("attack_path_type", "")
+
+        # Validate against the SAME contract the classifier uses (enabled builtin,
+        # enabled user_skill:<id>, or *-unclassified). Pure decision lives in
+        # state.evaluate_skill_switch so it is unit-testable in isolation.
+        enabled_builtins = get_enabled_builtin_skills()
+        enabled_user_ids = {s.get("id") for s in get_enabled_user_skills()}
+        outcome, resolved = evaluate_skill_switch(
+            new_skill, current_skill, enabled_builtins, enabled_user_ids
+        )
+
+        if outcome == "rejected":
+            logger.warning(
+                f"[{user_id}/{project_id}/{session_id}] switch_skill rejected: "
+                f"'{new_skill}' is not an enabled/valid skill"
+            )
+            # Same root cause as the redundant phase-transition churn: state["messages"]
+            # is never replayed into the stateless think prompt, so a messages-only
+            # rejection is invisible to the model and it can re-request the same invalid
+            # skill in a loop. Put the correction into execution_trace (chain_context),
+            # the channel the think LLM actually re-reads.
+            _rej_step = ExecutionStep(
+                iteration=iteration,
+                phase=phase,
+                thought=f"switch_skill to '{new_skill}' rejected (not an enabled skill).",
+                reasoning="Requested attack skill is not enabled/valid.",
+                tool_name="switch_skill",
+                tool_args={"to_skill": new_skill, "rejected": True},
+                tool_output=f"REJECTED: '{new_skill}' is not an enabled attack skill.",
+                success=False,
+                output_analysis=(
+                    f"Do NOT request switch_skill to '{new_skill}' again — it is not "
+                    f"enabled. Enabled skills: {sorted(enabled_builtins)}. Keep working "
+                    f"with your current skill, or switch to one of the enabled skills."
+                ),
+            )
+            _rej_base = updates["execution_trace"] if "execution_trace" in updates else state.get("execution_trace", [])
+            updates["execution_trace"] = _rej_base + [_rej_step.model_dump()]
+            updates["messages"] = [HumanMessage(
+                content=f"[system] switch_skill rejected: '{new_skill}' is not an enabled attack "
+                        f"skill. Enabled skills: {sorted(enabled_builtins)}. Keep working with your "
+                        f"current skill, or emit switch_skill again with an enabled to_skill."
+            )]
+        elif outcome == "noop":
+            logger.info(
+                f"[{user_id}/{project_id}/{session_id}] switch_skill to current skill "
+                f"'{resolved}' — no-op, continuing"
+            )
+        else:  # "switched"
+            logger.info(
+                f"[{user_id}/{project_id}/{session_id}] Attack skill switched: "
+                f"'{current_skill or 'unclassified'}' -> '{resolved}'"
+            )
+            updates["attack_path_type"] = resolved
+            reason = (skill_switch.reason if skill_switch else "") or ""
+            _switch_msg = (
+                f"Attack skill switched from '{current_skill or 'unclassified'}' to "
+                f"'{resolved}'" + (f": {reason}" if reason else "") +
+                ". The specialized workflow for this skill is now active."
+            )
+            # Proposal 1: behavior-triggered phase switch. Switching to an offensive
+            # attack skill while still in recon signals intent to exploit, so move to
+            # the exploitation phase automatically instead of waiting for a manual
+            # transition_phase action the agent tends to neglect. Only auto-FLIP when
+            # approval is not required (the unattended/CTF path); when approval IS
+            # required we leave the phase as-is so the agent's own transition_phase
+            # drives the proper approval routing (switch_skill routes straight back to
+            # think and would otherwise bypass the approval gate).
+            if (get_setting('AUTO_TRANSITION_ON_ATTACK_SKILL', True)
+                    and should_auto_transition_on_skill(resolved, phase)
+                    and not get_setting('REQUIRE_APPROVAL_FOR_EXPLOITATION', True)):
+                logger.info(
+                    f"[{user_id}/{project_id}/{session_id}] Auto-transition to "
+                    f"exploitation on attack skill '{resolved}' (was informational)"
+                )
+                updates["current_phase"] = "exploitation"
+                updates["phase_history"] = state.get("phase_history", []) + [
+                    PhaseHistoryEntry(phase="exploitation").model_dump()
+                ]
+                updates["_just_transitioned_to"] = "exploitation"
+                updates["_redundant_transition_count"] = 0
+                updates["execution_trace"] = _phase_breadcrumb_trace(
+                    state, updates, iteration, "exploitation", redundant=False
+                )
+                updates["todo_list"] = _complete_transition_todos(
+                    updates.get("todo_list") or state.get("todo_list", []), "exploitation"
+                )
+                _switch_msg += (
+                    " Auto-transitioned to the exploitation phase (an offensive skill "
+                    "is now active) — proceed with exploitation."
+                )
+            updates["messages"] = [AIMessage(content=_switch_msg)]
+            # Persist the switch to the attack-chain graph (fire-and-forget) so the
+            # UI/graph reflect the new class; core behavior does not depend on this.
+            chain_graph.fire_update_chain_attack_path(
+                neo4j_uri, neo4j_user, neo4j_password,
+                chain_id=session_id, attack_path_type=resolved,
+            )
 
     elif decision.action == "ask_user":
         user_q = decision.user_question

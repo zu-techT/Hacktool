@@ -17,9 +17,8 @@ Provides methods to ingest OSINT enrichment data:
 
 import re
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse as _urlparse
-
 
 
 class OsintMixin:
@@ -96,6 +95,7 @@ class OsintMixin:
                             ON CREATE SET p.state = 'open', p.source = 'shodan', p.updated_at = datetime()
                             ON MATCH SET p.updated_at = datetime()
                             MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                            SET i.updated_at = datetime()
                             MERGE (i)-[:HAS_PORT]->(p)
                             """,
                             port=port_num, protocol=protocol, ip=ip,
@@ -145,6 +145,7 @@ class OsintMixin:
                                 ON CREATE SET p.state = 'open', p.source = 'shodan', p.updated_at = datetime()
                                 ON MATCH SET p.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                SET i.updated_at = datetime()
                                 MERGE (i)-[:HAS_PORT]->(p)
                                 """,
                                 port=port_num, protocol="tcp", ip=ip,
@@ -174,6 +175,7 @@ class OsintMixin:
                                 ON CREATE SET s.source = 'shodan_rdns', s.status = 'resolved',
                                               s.discovered_at = datetime(), s.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                SET i.updated_at = datetime()
                                 MERGE (s)-[:RESOLVES_TO {record_type: 'A', timestamp: datetime()}]->(i)
                                 """,
                                 name=hostname, ip=ip, user_id=user_id, project_id=project_id
@@ -293,6 +295,7 @@ class OsintMixin:
                             """
                             MATCH (s:Subdomain {name: $subdomain, user_id: $user_id, project_id: $project_id})
                             MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                            SET i.updated_at = datetime()
                             MERGE (s)-[:RESOLVES_TO {record_type: $type, timestamp: datetime()}]->(i)
                             """,
                             subdomain=fqdn, ip=rec_value, type=rec_type,
@@ -326,12 +329,13 @@ class OsintMixin:
 
                     session.run(
                         """
+                        // Global reference node: no tenant stamp, or a project
+                        // wipe deletes it for every other project too.
                         MERGE (c:CVE {id: $cve_id})
-                        ON CREATE SET c.source = $source, c.user_id = $user_id,
-                                      c.project_id = $project_id, c.updated_at = datetime()
+                        ON CREATE SET c.source = $source
+                        SET c.updated_at = datetime()
                         """,
-                        cve_id=cve_id, source=cve_source,
-                        user_id=user_id, project_id=project_id
+                        cve_id=cve_id, source=cve_source
                     )
                     stats["cves_created"] += 1
 
@@ -421,10 +425,12 @@ class OsintMixin:
                             session.run(
                                 """
                                 MERGE (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
+                                SET d.updated_at = datetime()
                                 MERGE (s:Subdomain {name: $subdomain, user_id: $uid, project_id: $pid})
                                 ON CREATE SET s.discovered_by = 'urlscan', s.status = 'resolved',
                                               s.updated_at = datetime()
                                 MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                                MERGE (s)-[:BELONGS_TO]->(d)
                                 """,
                                 domain=domain, subdomain=subdomain,
                                 uid=user_id, pid=project_id
@@ -480,6 +486,7 @@ class OsintMixin:
                                 """
                                 MATCH (s:Subdomain {name: $subdomain, user_id: $uid, project_id: $pid})
                                 MERGE (i:IP {address: $ip, user_id: $uid, project_id: $pid})
+                                SET i.updated_at = datetime()
                                 MERGE (s)-[:RESOLVES_TO]->(i)
                                 """,
                                 subdomain=subdomain, ip=ip,
@@ -808,6 +815,7 @@ class OsintMixin:
                                     ON CREATE SET p.state = 'open', p.updated_at = datetime()
                                     SET p.source = 'censys', p.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_PORT]->(p)
                                     """,
                                     port=int(port_num), protocol=protocol, ip=ip,
@@ -907,6 +915,7 @@ class OsintMixin:
                                         SET s.source = 'censys_rdns', s.status = 'unverified',
                                             s.updated_at = datetime()
                                         MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                        SET i.updated_at = datetime()
                                         MERGE (s)-[:RESOLVES_TO {record_type: 'A', timestamp: datetime()}]->(i)
                                         """,
                                         name=hostname, ip=ip, user_id=user_id, project_id=project_id,
@@ -998,6 +1007,7 @@ class OsintMixin:
                                 ON CREATE SET p.state = 'open', p.updated_at = datetime()
                                 SET p.source = 'fofa', p.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                SET i.updated_at = datetime()
                                 MERGE (i)-[:HAS_PORT]->(p)
                                 """,
                                 port=pnum, ip=ip, user_id=user_id, project_id=project_id,
@@ -1053,6 +1063,7 @@ class OsintMixin:
                                         c.is_valid     = CASE WHEN $cert_valid <> '' THEN ($cert_valid = 'true') ELSE c.is_valid END,
                                         c.updated_at   = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_CERTIFICATE]->(c)
                                     """,
                                     cn=cert_cn,
@@ -1078,6 +1089,7 @@ class OsintMixin:
                                     ON CREATE SET s.status = 'unverified', s.discovered_at = datetime(), s.updated_at = datetime()
                                     SET s.source = 'fofa', s.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    SET i.updated_at = datetime()
                                     MERGE (s)-[:RESOLVES_TO {record_type: 'A', timestamp: datetime()}]->(i)
                                     """,
                                     name=host, ip=ip, user_id=user_id, project_id=project_id,
@@ -1192,6 +1204,7 @@ class OsintMixin:
                                         SET s.source = 'otx_passive_dns', s.status = 'unverified', s.updated_at = datetime()
                                         WITH s
                                         MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                        SET i.updated_at = datetime()
                                         MERGE (s)-[r:RESOLVES_TO {record_type: $record_type}]->(i)
                                         ON CREATE SET r.first_seen = $first_seen, r.last_seen = $last_seen, r.timestamp = datetime()
                                         SET r.last_seen = CASE WHEN $last_seen <> '' THEN $last_seen ELSE r.last_seen END
@@ -1255,6 +1268,7 @@ class OsintMixin:
                                         m.updated_at = datetime()
                                     WITH m
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    SET i.updated_at = datetime()
                                     MERGE (i)-[:ASSOCIATED_WITH_MALWARE]->(m)
                                     """,
                                     hash=h, user_id=user_id, project_id=project_id,
@@ -1292,6 +1306,7 @@ class OsintMixin:
                                         tp.updated_at = datetime()
                                     WITH tp
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    SET i.updated_at = datetime()
                                     MERGE (i)-[:APPEARS_IN_PULSE]->(tp)
                                     """,
                                     pulse_id=pulse_id, user_id=user_id, project_id=project_id,
@@ -1528,6 +1543,7 @@ class OsintMixin:
                                 ON CREATE SET p.state = 'open', p.updated_at = datetime()
                                 SET p.source = 'netlas', p.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                SET i.updated_at = datetime()
                                 MERGE (i)-[:HAS_PORT]->(p)
                                 """,
                                 port=pnum, protocol=protocol, ip=ip, user_id=user_id, project_id=project_id,
@@ -1795,6 +1811,7 @@ class OsintMixin:
                                     ON CREATE SET p.state = 'open', p.updated_at = datetime()
                                     SET p.source = 'zoomeye', p.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_PORT]->(p)
                                     """,
                                     port=pnum, protocol=protocol, ip=ip,
@@ -1860,6 +1877,7 @@ class OsintMixin:
                                                       s.updated_at = datetime()
                                         MERGE (i:IP {address: $ip, user_id: $user_id,
                                                      project_id: $project_id})
+                                        SET i.updated_at = datetime()
                                         MERGE (s)-[:RESOLVES_TO {record_type: 'A',
                                                                   timestamp: datetime()}]->(i)
                                         """,
@@ -2011,6 +2029,7 @@ class OsintMixin:
                                     ON CREATE SET p.state = 'open', p.updated_at = datetime()
                                     SET p.source = 'criminalip', p.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_PORT]->(p)
                                     """,
                                     port=pnum, protocol=proto, ip=ip,
@@ -2069,15 +2088,14 @@ class OsintMixin:
 
                                     session.run(
                                         """
+                                        // Global reference node: no tenant stamp.
                                         MERGE (c:CVE {id: $cve_id})
-                                        ON CREATE SET c.source = 'criminalip',
-                                                      c.user_id = $user_id, c.project_id = $project_id,
-                                                      c.updated_at = datetime()
-                                        SET c.cvss = $cvss, c.description = $description
+                                        ON CREATE SET c.source = 'criminalip'
+                                        SET c.cvss = $cvss, c.description = $description,
+                                            c.updated_at = datetime()
                                         """,
                                         cve_id=cve_id, cvss=cvss,
                                         description=vuln.get("description"),
-                                        user_id=user_id, project_id=project_id,
                                     )
                                     stats["cves_created"] += 1
 
@@ -2213,6 +2231,7 @@ class OsintMixin:
                                 ON CREATE SET p.state = 'open', p.source = 'uncover',
                                               p.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                SET i.updated_at = datetime()
                                 MERGE (i)-[:HAS_PORT]->(p)
                                 """,
                                 port=int(port_num), ip=ip,
@@ -2259,4 +2278,164 @@ class OsintMixin:
               f"{stats['urls_created']} URLs, "
               f"{stats['relationships_created']} relationships")
         print(f"[graph-db] update_graph_from_uncover complete")
+        return stats
+
+    def update_graph_from_origin_discovery(self, recon_data: dict, user_id: str, project_id: str) -> dict:
+        """Persist confirmed origin-IP discoveries (behind CDN/WAF).
+
+        Reuses the existing IP and Vulnerability labels (no new node type):
+        - MERGE the origin IP on the tenant key + origin provenance props.
+        - MERGE (Subdomain)-[:HAS_ORIGIN]->(IP) and the existing WAF_BYPASS_VIA edge.
+        - Emit the exposure as a Vulnerability(type='waf_bypass', source='origin_discovery')
+          whose id is the shared stable_vuln_id, so it MERGEs to the SAME node the
+          security-check producer writes for the same (type, url, ip) exposure (G1).
+        first_seen/last_seen/created_at are stamped like the sibling recon mixins so
+        Recon Delta (identity-key based) diffs it correctly (G8).
+        """
+        # Lazy import: tests that load this file with `graph_db` stubbed as a
+        # MagicMock (not a package) would fail a top-level graph_db.mixins.* import.
+        from graph_db.mixins.recon.vuln_mixin import stable_vuln_id
+
+        stats = {"ips": 0, "vulns": 0, "has_origin_rels": 0, "waf_bypass_rels": 0, "errors": []}
+        data = recon_data.get("origin_discovery") or {}
+        confirmed = data.get("confirmed") or []
+        if not confirmed:
+            print("[graph-db] update_graph_from_origin_discovery complete (no confirmed origins)")
+            return stats
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        with self.driver.session() as session:
+            for finding in confirmed:
+                try:
+                    host = finding.get("subdomain")
+                    ip = finding.get("matched_ip")
+                    probe_url = finding.get("url") or (f"https://{ip}" if ip else "")
+                    if not ip or not host:
+                        continue
+                    # Canonical, port-less url for the Vulnerability identity so
+                    # this exposure MERGEs onto the SAME node the security-check
+                    # producer writes (check_waf_bypass uses https://{ip}); the
+                    # specific discovered port lives in v.port + v.probe_url. Without
+                    # this, url=https://{ip}:443 vs https://{ip} would double-count.
+                    # IPv6 is bracketed so the url is well-formed.
+                    url = f"https://[{ip}]" if ":" in ip else f"https://{ip}"
+
+                    method = finding.get("origin_discovery_method") or "unknown"
+                    origin_source = finding.get("origin_source") or "unknown"
+                    confidence = finding.get("confidence_score")
+                    cdn = finding.get("cdn_fronting")
+
+                    # --- origin IP node (+ provenance) ---
+                    ip_props = {
+                        "origin_discovery_enriched": True,
+                        "is_origin_candidate": True,
+                        "origin_confirmed": True,
+                        "origin_discovery_method": method,
+                        "origin_source": origin_source,
+                        "origin_for": host,
+                        "last_seen": now_iso,
+                    }
+                    if confidence is not None:
+                        ip_props["origin_confidence"] = confidence
+                    if cdn:
+                        ip_props["cdn_fronting"] = cdn
+                    session.run(
+                        """
+                        MERGE (i:IP {address: $address, user_id: $user_id, project_id: $project_id})
+                        ON CREATE SET i.source = 'origin_discovery',
+                                      i.first_seen = $now, i.created_at = $now
+                        SET i += $props, i.updated_at = datetime()
+                        """,
+                        address=ip, user_id=user_id, project_id=project_id,
+                        now=now_iso, props=ip_props,
+                    )
+                    stats["ips"] += 1
+
+                    # --- Subdomain -[:HAS_ORIGIN]-> IP ---
+                    session.run(
+                        """
+                        MERGE (s:Subdomain {name: $host, user_id: $user_id, project_id: $project_id})
+                        ON CREATE SET s.source = 'origin_discovery', s.first_seen = $now
+                        SET s.updated_at = datetime()
+                        WITH s
+                        MATCH (i:IP {address: $address, user_id: $user_id, project_id: $project_id})
+                        MERGE (s)-[r:HAS_ORIGIN]->(i)
+                        ON CREATE SET r.discovered_at = datetime(), r.method = $method
+                        SET r.confidence = $confidence, r.origin_source = $origin_source
+                        """,
+                        host=host, address=ip, user_id=user_id, project_id=project_id,
+                        now=now_iso, method=method, confidence=confidence, origin_source=origin_source,
+                    )
+                    stats["has_origin_rels"] += 1
+
+                    # --- Vulnerability (shared, tenant-scoped id → converges
+                    #     with security_check for this tenant, never across tenants) ---
+                    vuln_id = stable_vuln_id("waf_bypass", url, ip, user_id, project_id)
+                    vuln_props = {
+                        "id": vuln_id,
+                        "user_id": user_id,
+                        "project_id": project_id,
+                        "type": "waf_bypass",
+                        "severity": finding.get("severity", "high"),
+                        "name": finding.get("name", "Origin Server Exposed (CDN Bypass)"),
+                        "url": url,
+                        "matched_at": url,          # Recon Delta identity field (G8)
+                        "matched_ip": ip,
+                        "hostname": host,
+                        "origin_discovery_method": method,
+                        "origin_source": origin_source,
+                        "is_dast_finding": False,
+                        "probe_url": probe_url,     # the actual scheme://ip:port probed
+                        "last_seen": now_iso,
+                    }
+                    for k in ("confidence_score", "port", "match_method", "html_similarity",
+                              "cert_match", "header_match", "status_code", "evidence"):
+                        if finding.get(k) is not None:
+                            vuln_props[k] = finding[k]
+                    if cdn:
+                        vuln_props["cdn_fronting"] = cdn
+                    vuln_props = {k: v for k, v in vuln_props.items() if v is not None}
+
+                    session.run(
+                        """
+                        MERGE (v:Vulnerability {id: $id})
+                        ON CREATE SET v.source = 'origin_discovery',
+                                      v.first_seen = $now, v.created_at = $now
+                        SET v += $props, v.updated_at = datetime()
+                        """,
+                        id=vuln_id, props=vuln_props, now=now_iso,
+                    )
+                    stats["vulns"] += 1
+
+                    # IP -[:HAS_VULNERABILITY]-> Vulnerability
+                    session.run(
+                        """
+                        MATCH (i:IP {address: $address, user_id: $user_id, project_id: $project_id})
+                        MATCH (v:Vulnerability {id: $id})
+                        MERGE (i)-[:HAS_VULNERABILITY]->(v)
+                        """,
+                        address=ip, id=vuln_id, user_id=user_id, project_id=project_id,
+                    )
+
+                    # Subdomain -[:WAF_BYPASS_VIA]-> IP (existing security-check edge)
+                    session.run(
+                        """
+                        MATCH (s:Subdomain {name: $host, user_id: $user_id, project_id: $project_id})
+                        MATCH (i:IP {address: $address, user_id: $user_id, project_id: $project_id})
+                        MERGE (s)-[r:WAF_BYPASS_VIA]->(i)
+                        ON CREATE SET r.discovered_at = datetime()
+                        SET r.evidence = $evidence, r.source = 'origin_discovery'
+                        """,
+                        host=host, address=ip, user_id=user_id, project_id=project_id,
+                        evidence=finding.get("evidence") or "",
+                    )
+                    stats["waf_bypass_rels"] += 1
+                except Exception as e:
+                    stats["errors"].append(f"origin_discovery finding {finding.get('matched_ip')}: {e}")
+
+        print(f"[+][graph-db] Origin Discovery Graph Update: {stats['ips']} IPs, "
+              f"{stats['vulns']} vulnerabilities, {stats['has_origin_rels']} HAS_ORIGIN, "
+              f"{stats['waf_bypass_rels']} WAF_BYPASS_VIA")
+        print("[graph-db] update_graph_from_origin_discovery complete")
         return stats

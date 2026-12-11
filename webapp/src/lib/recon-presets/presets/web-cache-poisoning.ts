@@ -46,12 +46,13 @@ Use \`Web App Pentester\` or \`Full Active Scan\` if you want WCP as one tool am
 - **Critical/High**: Stored XSS via poisoned cache, open redirect via unkeyed Host/scheme headers, cache-poisoned DoS (research profile only)
 - **High**: Web cache deception (private-page caching), persisted redirect poisoning
 - **Medium**: Reflected unkeyed-input poisoning without high-impact sink`,
+  targetProfile: 'domain',
+  environment: 'external',
   parameters: {
     // Modules: discovery -> probe -> crawl -> vuln_scan (where the WCP module lives).
     scanModules: ['domain_discovery', 'http_probe', 'resource_enum', 'vuln_scan'],
 
     stealthMode: false,
-    useTorForRecon: false,
 
     // --- Subdomain discovery: passive (surface CDN-fronted hosts; no brute force) ---
     subdomainDiscoveryEnabled: true,
@@ -158,7 +159,7 @@ Use \`Web App Pentester\` or \`Full Active Scan\` if you want WCP as one tool am
     //     disable them explicitly or they leak in. None are needed for WCP and they
     //     each spend LLM calls. (AI Surface Recon targets LLM/MCP apps; the Endpoint
     //     AI Classifier + resource-enum AI flags classify endpoints; the httpx AI
-    //     sub-probes enrich fingerprinting — basic Wappalyzer/tech-detect suffices.) ---
+    //     sub-probes enrich fingerprinting - basic Wappalyzer/tech-detect suffices.) ---
     aiSurfaceReconEnabled: false,
     resourceEnumAiClassifierEnabled: false,
     resourceEnumAiPathClassifierEnabled: false,

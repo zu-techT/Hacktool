@@ -1,13 +1,49 @@
+/* Well past the shared `large` width (768px): three cards in two columns need
+   the room, and the extra width is what keeps each source row on ONE line.
+   The class is DOUBLED on purpose. Modal puts `modalLarge` (max-width: 768px)
+   on the same element, and two single-class selectors are equally specific, so
+   the winner is whichever stylesheet the bundler happens to emit last - which
+   was Modal's, silently pinning this modal at 768px whatever value was set
+   here. `.wideModal.wideModal` outranks it and cannot be re-ordered away. */
+.wideModal.wideModal {
+  max-width: 1092px;
+}
+
 .content {
   display: flex;
+  flex-direction: column;
   gap: var(--space-4);
   min-width: 640px;
 }
 
+/* Two columns, two rows. GitHub Hunt and Supply Chain take one slot each on the
+   left; the Secret Multiscanner spans both rows on the right, because it is the
+   only card whose height is driven by content the operator adds (one row per
+   configured source). */
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-4);
+  align-items: stretch;
+}
+
+.cardTall {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
 @media (max-width: 768px) {
   .content {
-    flex-direction: column;
     min-width: auto;
+  }
+
+  .grid {
+    grid-template-columns: 1fr;
+  }
+
+  .cardTall {
+    grid-column: 1;
+    grid-row: auto;
   }
 }
 
@@ -37,6 +73,20 @@
   font-size: var(--text-sm);
   font-weight: var(--font-semibold);
   color: var(--text-primary);
+}
+
+.newBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--status-success, #16a34a);
+  color: #fff;
+  font-size: 8px;
+  font-weight: var(--font-bold, 700);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1;
 }
 
 .statusBadge {
@@ -178,6 +228,15 @@
   composes: actionButton;
 }
 
+/* Leaves the modal for the project's settings form instead of acting on the
+   scan, so it is pushed to the far right and kept out of the run/stop rhythm. */
+.settingsButton {
+  composes: actionButton;
+  margin-left: auto;
+  text-decoration: none;
+  padding: var(--space-1-5);
+}
+
 .spinner {
   animation: spin 1s linear infinite;
 }
@@ -189,4 +248,112 @@
   to {
     transform: rotate(360deg);
   }
+}
+
+/* Inline Global Settings credential shortcuts under a scan row. */
+.credentialStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 6px 0 10px;
+}
+
+/* ---------------------------------------------------------------------------
+   Secret Multiscanner source rows. Any number of sources can be configured, so
+   the list scrolls inside the card instead of growing the modal past the
+   viewport.
+   --------------------------------------------------------------------------- */
+
+.sourceList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 320px;
+  overflow-y: auto;
+  /* Room for the scrollbar so it never sits on top of the Logs button. */
+  padding-right: var(--space-1);
+}
+
+/* Status, Start, Stop and Logs belong on the SAME line as the source name.
+   Wrapping is off for that reason; the name is the part that gives way. */
+.sourceRow {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.sourceRow > button {
+  flex: 0 0 auto;
+}
+
+.sourceName {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sourceLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-weight: var(--font-medium);
+  color: var(--text-primary);
+}
+
+.sourceTarget {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.missingKeyNote {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  font-size: 11px;
+  color: #f59e0b;
+}
+
+/* The warning triangle stays whole and on the line: a shrunk or wrapped icon is
+   the failure this row's whole meaning rests on. */
+.missingKeyNote svg {
+  flex: 0 0 auto;
+}
+
+/* ---------------------------------------------------------------------------
+   Supply Chain Scanner: the card states WHAT it would scan; the input itself is
+   configured in project settings.
+   --------------------------------------------------------------------------- */
+
+.targetLine {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0;
+  min-width: 0;
+}
+
+.targetKind {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: var(--font-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  color: var(--text-tertiary);
+}
+
+.targetValue {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-family: var(--font-mono, monospace);
+  color: var(--text-primary);
 }

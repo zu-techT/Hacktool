@@ -1,3 +1,10 @@
+# Supply-chain L3 (plan Phase 1): build the osv-scanner binary in a Go stage.
+# Kali's bundled Go (1.25.x) is older than osv-scanner v2.4.0 requires (>=1.26.4),
+# so we build it here on golang:1-bookworm (glibc, ABI-compatible with Kali) and
+# COPY the static binary into the sandbox below.
+FROM golang:1-bookworm AS osv-builder
+RUN GOBIN=/out go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.4.0
+
 FROM kalilinux/kali-rolling:latest
 
 LABEL maintainer="RedAmon Project"
@@ -36,8 +43,12 @@ RUN apt-get update && apt-get install -y --fix-missing \
     nmap \
     # Metasploit framework
     metasploit-framework \
-    # Network utilities
+    # Network utilities. iproute2 supplies `ip` (net-tools only ships the
+    # deprecated ifconfig/route); the agent reaches for `ip addr` to read its
+    # own interfaces during exploitation, so its absence surfaced as a hard
+    # "ip: command not found" (issue #180).
     net-tools \
+    iproute2 \
     iputils-ping \
     dnsutils \
     netcat-traditional \
@@ -79,6 +90,20 @@ RUN apt-get update && apt-get install -y --fix-missing \
     gcc \
     g++ \
     make \
+    # Toolchain for source-built Python wheels. The Kali base ships an
+    # ever-newer python3 (FROM ...:latest), so any pinned dependency can lose
+    # its pre-built wheel on the next base bump and fall back to compiling from
+    # source. Keeping the full build toolchain here makes that fallback succeed
+    # regardless of Python version, instead of failing on a missing tool:
+    #   - cmake / ninja-build: unicorn (via pwntools)
+    #   - libgit2-dev / pkg-config: pygit2 (via guarddog)
+    #   - python3-dev: C-extension headers (Python.h)
+    cmake \
+    ninja-build \
+    build-essential \
+    libgit2-dev \
+    pkg-config \
+    python3-dev \
     # Scripting (for execute_code perl support)
     perl \
     # Build dependencies for naabu (requires libpcap)
@@ -147,10 +172,11 @@ RUN retry go install -v github.com/ffuf/ffuf/v2@latest \
 # Requires CGO for tree-sitter bindings; gcc already installed above
 RUN CGO_ENABLED=1 retry go install -v github.com/BishopFox/jsluice/cmd/jsluice@latest
 
-# Install gitleaks -- git repository secret scanner (API keys, passwords, tokens)
-# Source: https://github.com/gitleaks/gitleaks (MIT)
-# Note: Go module path uses old org (zricethezav), not new org (gitleaks) -- known issue #1839
-RUN retry go install -v github.com/zricethezav/gitleaks/v8@latest
+# Install betterleaks -- git repository secret scanner (API keys, passwords, tokens).
+# Gitleaks successor from the same author (Zach Rice); drop-in CLI, reads .gitleaks.toml,
+# gitleaks-compatible JSON, and parallelises the git-log walk via --git-workers.
+# Source: https://github.com/betterleaks/betterleaks (MIT)
+RUN retry go install -v github.com/betterleaks/betterleaks@latest
 
 # Install OWASP Amass (subdomain enumeration & network mapping)
 # Source: https://github.com/owasp-amass/amass (Apache-2.0)
@@ -182,6 +208,13 @@ RUN nuclei -update-templates || true
 RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
+# Global pip constraints bind every `pip install` below (issue #181): a later
+# isolated install (e.g. semgrep) can otherwise silently downgrade a pinned dep
+# in this shared venv and the build still exits 0. With PIP_CONSTRAINT set, such
+# a version skew becomes a hard build failure instead of a runtime crash-loop.
+COPY kali-sandbox/pip-constraints.txt /etc/pip-constraints.txt
+ENV PIP_CONSTRAINT=/etc/pip-constraints.txt
+
 # Install Python MCP dependencies
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
@@ -189,17 +222,29 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 # Neo4j driver for the redagraph CLI (tenant-scoped graph queries from the shell)
 RUN pip install --no-cache-dir neo4j
 
+# Supply-chain L3 tools (plan Phase 1):
+#  - osv-scanner: offline verdict engine (binary from the builder stage above).
+#    Reads the redamon-osv-db volume (mounted read-only in docker-compose); the
+#    execute_osv_scanner MCP tool sets OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY.
+#  - guarddog: behavioural analysis. execute_guarddog dispatches the actual
+#    tarball unpack to the hardened analyzer image, but guarddog is installed
+#    here too for local metadata checks / fallback. no-install-ok: our tool.
+COPY --from=osv-builder /out/osv-scanner /usr/local/bin/osv-scanner
+RUN pip install --no-cache-dir guarddog==3.0.1   # no-install-ok
+
 # Install API security testing tools (Python-based)
 # jwt_tool - JWT exploitation toolkit (alg:none, key confusion, cracking)
 # Source: https://github.com/ticarpi/jwt_tool (GPL-3.0)
 RUN pip install --no-cache-dir pycryptodomex termcolor ratelimit \
-    && retry git clone --depth 1 https://github.com/ticarpi/jwt_tool.git /opt/jwt_tool \
+    && retry git clone https://github.com/ticarpi/jwt_tool.git /opt/jwt_tool \
+    && git -C /opt/jwt_tool -c advice.detachedHead=false checkout 3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b \
     && chmod +x /opt/jwt_tool/jwt_tool.py \
     && ln -s /opt/jwt_tool/jwt_tool.py /usr/local/bin/jwt_tool
 
 # graphql-cop - GraphQL security auditor
 # Source: https://github.com/dolevf/graphql-cop (BSD-3-Clause)
-RUN retry git clone --depth 1 https://github.com/dolevf/graphql-cop.git /opt/graphql-cop \
+RUN retry git clone https://github.com/dolevf/graphql-cop.git /opt/graphql-cop \
+    && git -C /opt/graphql-cop -c advice.detachedHead=false checkout 2b7e086efae672f28b419c7fcdfe6b48d846c9dc \
     && pip install --no-cache-dir -r /opt/graphql-cop/requirements.txt \
     && chmod +x /opt/graphql-cop/graphql-cop.py \
     && ln -s /opt/graphql-cop/graphql-cop.py /usr/local/bin/graphql-cop
@@ -208,7 +253,8 @@ RUN retry git clone --depth 1 https://github.com/dolevf/graphql-cop.git /opt/gra
 # Source: https://github.com/swisskyrepo/GraphQLmap (MIT)
 # Note: Install via setup.py to get the 'graphqlmap' command. Skip readline
 # from requirements.txt as it fails on Python 3.13 (Linux Python has readline built-in)
-RUN retry git clone --depth 1 https://github.com/swisskyrepo/GraphQLmap.git /opt/graphqlmap \
+RUN retry git clone https://github.com/swisskyrepo/GraphQLmap.git /opt/graphqlmap \
+    && git -C /opt/graphqlmap -c advice.detachedHead=false checkout 59305d7570c8fbbb04a324e869ec9a196c150936 \
     && cd /opt/graphqlmap \
     && pip install --no-cache-dir requests \
     && pip install --no-cache-dir -e .
@@ -221,11 +267,11 @@ RUN pip install --no-cache-dir playwright \
 
 # Install SecLists wordlists for ffuf/gobuster directory fuzzing
 RUN mkdir -p /usr/share/seclists/Discovery/Web-Content && \
-    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/common.txt \
+    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Discovery/Web-Content/common.txt \
         -o /usr/share/seclists/Discovery/Web-Content/common.txt && \
-    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/raft-medium-directories.txt \
+    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Discovery/Web-Content/raft-medium-directories.txt \
         -o /usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt && \
-    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/big.txt \
+    retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Discovery/Web-Content/big.txt \
         -o /usr/share/seclists/Discovery/Web-Content/big.txt
 
 # ParamSpider — passive URL parameter discovery from Wayback Machine
@@ -273,11 +319,11 @@ RUN pip install --no-cache-dir \
 # - deepce.sh:   stealthcopter/deepce Docker container escape primitive scanner
 RUN mkdir -p /opt/tools/linux \
     && retry curl -fsSL -o /opt/tools/linux/linpeas.sh \
-       https://github.com/peass-ng/PEASS-ng/releases/latest/download/linpeas.sh \
+       https://github.com/peass-ng/PEASS-ng/releases/download/20260708-abaa95f3/linpeas.sh \
     && retry curl -fsSL -o /opt/tools/linux/LinEnum.sh \
        https://raw.githubusercontent.com/rebootuser/LinEnum/master/LinEnum.sh \
     && retry curl -fsSL -o /opt/tools/linux/pspy64 \
-       https://github.com/DominicBreuker/pspy/releases/latest/download/pspy64 \
+       https://github.com/DominicBreuker/pspy/releases/download/v1.2.1/pspy64 \
     && retry curl -fsSL -o /opt/tools/linux/deepce.sh \
        https://raw.githubusercontent.com/stealthcopter/deepce/main/deepce.sh \
     && chmod +x /opt/tools/linux/*
@@ -290,11 +336,11 @@ RUN mkdir -p /opt/tools/linux \
 # - PrivescCheck.ps1: itm4n/PrivescCheck audit script
 RUN mkdir -p /opt/tools/windows \
     && retry curl -fsSL -o /opt/tools/windows/winPEASx64.exe \
-       https://github.com/peass-ng/PEASS-ng/releases/latest/download/winPEASx64.exe \
+       https://github.com/peass-ng/PEASS-ng/releases/download/20260708-abaa95f3/winPEASx64.exe \
     && retry curl -fsSL -o /opt/tools/windows/PowerUp.ps1 \
        https://raw.githubusercontent.com/PowerShellMafia/PowerSploit/master/Privesc/PowerUp.ps1 \
     && retry curl -fsSL -o /opt/tools/windows/PrivescCheck.ps1 \
-       https://github.com/itm4n/PrivescCheck/releases/latest/download/PrivescCheck.ps1
+       https://github.com/itm4n/PrivescCheck/releases/download/2026.07.02-1/PrivescCheck.ps1
 
 # AD/post-exploitation Python tools
 # hashID: hash type identification (MD5, NTLM, bcrypt, etc) — unmaintained since 2015 but functional
@@ -309,7 +355,8 @@ RUN pip install --no-cache-dir hashID bloodhound certipy-ad ldapdomaindump \
 # gMSADumper: read gMSA passwords when BloodHound flags ReadGMSAPassword edge.
 # Not on PyPI — install from git. Source: https://github.com/micahvandeusen/gMSADumper
 # (GPL-3.0; invoked as separate-process CLI, mere aggregation)
-RUN retry git clone --depth 1 https://github.com/micahvandeusen/gMSADumper.git /opt/gMSADumper \
+RUN retry git clone https://github.com/micahvandeusen/gMSADumper.git /opt/gMSADumper \
+    && git -C /opt/gMSADumper -c advice.detachedHead=false checkout e03187ca5c2b38b8742a20b919ebe38633c0b084 \
     && pip install --no-cache-dir ldap3 pyasn1 \
     && chmod +x /opt/gMSADumper/gMSADumper.py \
     && ln -sf /opt/gMSADumper/gMSADumper.py /usr/local/bin/gMSADumper.py \
@@ -362,14 +409,15 @@ RUN apt-get update \
          ln -sf /usr/share/wordlists/rockyou.txt \
                 /usr/share/seclists/Passwords/Leaked-Databases/rockyou.txt; \
        fi \
-    && retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Passwords/Common-Credentials/10k-most-common.txt \
+    && retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Passwords/Common-Credentials/10k-most-common.txt \
         -o /usr/share/seclists/Passwords/Common-Credentials/10k-most-common.txt \
-    && retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Usernames/xato-net-10-million-usernames.txt \
+    && retry curl -sL https://raw.githubusercontent.com/danielmiessler/SecLists/47c02ddb16744a80c79fe19880096868c4c90cee/Usernames/xato-net-10-million-usernames.txt \
         -o /usr/share/seclists/Usernames/xato-net-10-million-usernames.txt
 
 # SSTImap — Server-Side Template Injection detection & exploitation
 # Source: https://github.com/vladko312/SSTImap (GPL-3.0; invoked as separate-process CLI, mere aggregation)
-RUN retry git clone --depth 1 https://github.com/vladko312/SSTImap.git /opt/sstimap \
+RUN retry git clone https://github.com/vladko312/SSTImap.git /opt/sstimap \
+    && git -C /opt/sstimap -c advice.detachedHead=false checkout d4f09055b15967b0e2265f20eb348a7ec2f25a2c \
     && pip install --no-cache-dir -r /opt/sstimap/requirements.txt \
     && chmod +x /opt/sstimap/sstimap.py \
     && ln -s /opt/sstimap/sstimap.py /usr/local/bin/sstimap
@@ -381,7 +429,8 @@ RUN retry git clone --depth 1 https://github.com/vladko312/SSTImap.git /opt/ssti
 # venv to avoid clashes with /opt/venv. Failures during the pinned-requirements
 # install are non-fatal: the wrapper still launches the tool with relaxed deps,
 # and the SSTI community skill documents an SSTImap-only fallback.
-RUN retry git clone --depth 1 https://github.com/epinna/tplmap.git /opt/tplmap \
+RUN retry git clone https://github.com/epinna/tplmap.git /opt/tplmap \
+    && git -C /opt/tplmap -c advice.detachedHead=false checkout 616b0e527f62dd0930e6346ede6bef79e9bcf717 \
     && python3 -m venv /opt/tplmap/venv \
     && /opt/tplmap/venv/bin/pip install --no-cache-dir requests pysocks \
        || echo "WARNING: tplmap base deps install hit issues; tplmap may be degraded" \
@@ -398,7 +447,8 @@ RUN retry git clone --depth 1 https://github.com/epinna/tplmap.git /opt/tplmap \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends php-cli \
     && rm -rf /var/lib/apt/lists/* \
-    && retry git clone --depth 1 https://github.com/ambionics/phpggc.git /opt/phpggc \
+    && retry git clone https://github.com/ambionics/phpggc.git /opt/phpggc \
+    && git -C /opt/phpggc -c advice.detachedHead=false checkout f8aebde3a1abb88b02042fd12a71b4c61d6cfe2c \
     && chmod +x /opt/phpggc/phpggc \
     && ln -s /opt/phpggc/phpggc /usr/local/bin/phpggc
 
@@ -425,6 +475,18 @@ COPY kali-sandbox/entrypoint.sh /opt/entrypoint.sh
 RUN chmod +x /opt/entrypoint.sh
 
 WORKDIR /opt/mcp_servers
+
+# Build-time smoke test (issue #181): fail the build if the MCP server libraries
+# are skewed instead of shipping an image whose servers crash-loop at startup.
+# Runs after every pip install, so it sees the mcp/fastmcp that actually survived
+# (semgrep's later install included). `from fastmcp import FastMCP` is what
+# triggered the original ImportError; importing each server module is stricter.
+RUN python3 -c "from fastmcp import FastMCP" \
+    && for s in network_recon_server nuclei_server metasploit_server nmap_server playwright_server; do \
+         echo "[smoke] importing $s" ; \
+         python3 -c "import importlib; importlib.import_module('$s')" || exit 1 ; \
+       done \
+    && echo "[smoke] all MCP server modules import cleanly"
 
 # Install ngrok (for optional single-port TCP tunneling of reverse shells)
 RUN ARCH=$(dpkg --print-architecture) && \

@@ -4,6 +4,13 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import {
   Mono,
   Truncated,
@@ -24,9 +31,26 @@ interface BlastRadiusRow {
   ipCount: number
   severities: string[]
   topCveIds: string[]
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 100
+
+/** Module-level: the filter profiles are keyed off these, and a fresh array
+ *  literal per render would re-profile every row. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'techName', header: 'Technology' },
+  { key: 'techVersion', header: 'Version' },
+  { key: 'cveCount', header: 'CVE Count' },
+  { key: 'maxCvss', header: 'Max CVSS' },
+  { key: 'kevCount', header: 'KEV Count' },
+  { key: 'baseUrlCount', header: 'BaseURLs' },
+  { key: 'ipCount', header: 'IPs' },
+  { key: 'severities', header: 'Severities' },
+  { key: 'topCveIds', header: 'Top CVE IDs' },
+  UPDATED_AT_COLUMN,
+]
 
 interface Props { projectId: string | null }
 
@@ -36,29 +60,23 @@ export const BlastRadiusTable = memo(function BlastRadiusTable({ projectId }: Pr
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'blastRadius',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: filtered,
+          rows: sortedRows,
           sheetName: 'Blast-Radius',
           fileSlug: 'redzone-blast-radius',
-          columns: [
-            { key: 'techName', header: 'Technology' },
-            { key: 'techVersion', header: 'Version' },
-            { key: 'cveCount', header: 'CVE Count' },
-            { key: 'maxCvss', header: 'Max CVSS' },
-            { key: 'kevCount', header: 'KEV Count' },
-            { key: 'baseUrlCount', header: 'BaseURLs' },
-            { key: 'ipCount', header: 'IPs' },
-            { key: 'severities', header: 'Severities' },
-            { key: 'topCveIds', header: 'Top CVE IDs' },
-          ],
+          columns: COLUMNS,
         }
       : undefined,
-    [filtered, rows.length],
+    [sortedRows, rows.length],
   )
 
   return (
@@ -69,6 +87,7 @@ export const BlastRadiusTable = memo(function BlastRadiusTable({ projectId }: Pr
       onSearchChange={setSearch}
       searchPlaceholder="Search tech name, CVE, version..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
@@ -87,6 +106,7 @@ export const BlastRadiusTable = memo(function BlastRadiusTable({ projectId }: Pr
             <th>BaseURLs</th>
             <th>IPs</th>
             <th>Top CVEs</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -106,6 +126,7 @@ export const BlastRadiusTable = memo(function BlastRadiusTable({ projectId }: Pr
               <td><NumCell value={r.baseUrlCount} /></td>
               <td><NumCell value={r.ipCount} /></td>
               <td><ListCell items={r.topCveIds} max={3} /></td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -113,7 +134,7 @@ export const BlastRadiusTable = memo(function BlastRadiusTable({ projectId }: Pr
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

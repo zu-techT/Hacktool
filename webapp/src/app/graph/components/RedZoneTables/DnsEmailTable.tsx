@@ -4,6 +4,13 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import {
   Truncated,
   ListCell,
@@ -43,6 +50,8 @@ interface DnsEmailRow {
   spfMissing: boolean
   dmarcMissing: boolean
   dnssecMissing: boolean
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 50
@@ -56,6 +65,37 @@ function PolicyChip({ policy }: { policy: string | null }) {
   return <span className={`${rowStyles.sevBadge} ${cls}`}>{policy}</span>
 }
 
+/** Module-level: the filter profiles are keyed off these, and a fresh array
+ *  literal per render would re-profile every row. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'domain', header: 'Domain' },
+  { key: 'spfPresent', header: 'SPF Present' },
+  { key: 'spfStrict', header: 'SPF Strict' },
+  { key: 'spfRecord', header: 'SPF Record' },
+  { key: 'dmarcPresent', header: 'DMARC Present' },
+  { key: 'dmarcPolicy', header: 'DMARC Policy' },
+  { key: 'dnssec', header: 'DNSSEC' },
+  { key: 'dnssecEnabled', header: 'DNSSEC Enabled' },
+  { key: 'zoneTransferOpen', header: 'Zone Transfer Open' },
+  { key: 'mxRecords', header: 'MX Records' },
+  { key: 'mxCount', header: 'MX Count' },
+  { key: 'nameServers', header: 'Name Servers' },
+  { key: 'nameServerCount', header: 'NS Count' },
+  { key: 'nsDistinctProviders', header: 'NS Providers' },
+  { key: 'whoisEmails', header: 'WHOIS Emails' },
+  { key: 'registrar', header: 'Registrar' },
+  { key: 'organization', header: 'Organization' },
+  { key: 'country', header: 'Country' },
+  { key: 'expirationDate', header: 'Expiration' },
+  { key: 'daysToExpiry', header: 'Days To Expiry' },
+  { key: 'registrarStatus', header: 'Registrar Status' },
+  { key: 'vtMaliciousCount', header: 'VT Malicious' },
+  { key: 'vtReputation', header: 'VT Reputation' },
+  { key: 'otxPulseCount', header: 'OTX Pulses' },
+  { key: 'vulnTags', header: 'Vuln Tags' },
+  UPDATED_AT_COLUMN,
+]
+
 interface Props { projectId: string | null }
 
 export const DnsEmailTable = memo(function DnsEmailTable({ projectId }: Props) {
@@ -64,45 +104,23 @@ export const DnsEmailTable = memo(function DnsEmailTable({ projectId }: Props) {
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'dnsEmail',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: filtered,
+          rows: sortedRows,
           sheetName: 'DNS-Email',
           fileSlug: 'redzone-dns-email',
-          columns: [
-            { key: 'domain', header: 'Domain' },
-            { key: 'spfPresent', header: 'SPF Present' },
-            { key: 'spfStrict', header: 'SPF Strict' },
-            { key: 'spfRecord', header: 'SPF Record' },
-            { key: 'dmarcPresent', header: 'DMARC Present' },
-            { key: 'dmarcPolicy', header: 'DMARC Policy' },
-            { key: 'dnssec', header: 'DNSSEC' },
-            { key: 'dnssecEnabled', header: 'DNSSEC Enabled' },
-            { key: 'zoneTransferOpen', header: 'Zone Transfer Open' },
-            { key: 'mxRecords', header: 'MX Records' },
-            { key: 'mxCount', header: 'MX Count' },
-            { key: 'nameServers', header: 'Name Servers' },
-            { key: 'nameServerCount', header: 'NS Count' },
-            { key: 'nsDistinctProviders', header: 'NS Providers' },
-            { key: 'whoisEmails', header: 'WHOIS Emails' },
-            { key: 'registrar', header: 'Registrar' },
-            { key: 'organization', header: 'Organization' },
-            { key: 'country', header: 'Country' },
-            { key: 'expirationDate', header: 'Expiration' },
-            { key: 'daysToExpiry', header: 'Days To Expiry' },
-            { key: 'registrarStatus', header: 'Registrar Status' },
-            { key: 'vtMaliciousCount', header: 'VT Malicious' },
-            { key: 'vtReputation', header: 'VT Reputation' },
-            { key: 'otxPulseCount', header: 'OTX Pulses' },
-            { key: 'vulnTags', header: 'Vuln Tags' },
-          ],
+          columns: COLUMNS,
         }
       : undefined,
-    [filtered, rows.length],
+    [sortedRows, rows.length],
   )
 
   return (
@@ -113,6 +131,7 @@ export const DnsEmailTable = memo(function DnsEmailTable({ projectId }: Props) {
       onSearchChange={setSearch}
       searchPlaceholder="Search domain, NS, registrar..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
@@ -136,6 +155,7 @@ export const DnsEmailTable = memo(function DnsEmailTable({ projectId }: Props) {
             <th>VT mal.</th>
             <th>OTX</th>
             <th>Registrar</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -162,6 +182,7 @@ export const DnsEmailTable = memo(function DnsEmailTable({ projectId }: Props) {
               <td><NumCell value={r.vtMaliciousCount} /></td>
               <td><NumCell value={r.otxPulseCount} /></td>
               <td><Truncated text={r.registrar} max={160} /></td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -169,7 +190,7 @@ export const DnsEmailTable = memo(function DnsEmailTable({ projectId }: Props) {
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

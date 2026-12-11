@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { guardProject } from '@/lib/access'
+import { getEffectiveUser } from '@/lib/session'
+import { recordScanStart } from '@/lib/scanTimeline'
 import prisma from '@/lib/prisma'
 import { orchestratorFetch } from '@/lib/orchestrator'
+import { normalizeOrchestratorStartError } from '@/lib/orchestratorError'
 
 const RECON_ORCHESTRATOR_URL = process.env.RECON_ORCHESTRATOR_URL || 'http://localhost:8010'
 const WEBAPP_URL = process.env.WEBAPP_URL || 'http://localhost:3000'
@@ -14,6 +18,8 @@ interface RouteParams {
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
+    const __denied = await guardProject(projectId)
+    if (__denied) return __denied
     const body = await request.json()
 
     const project = await prisma.project.findUnique({
@@ -49,13 +55,28 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}))
+      // Governor rejections carry a structured object detail; normalize to a
+      // string message (+ limit) so it is never rendered as a raw React child.
+      const { error, limit } = normalizeOrchestratorStartError(errorData, 'Failed to start AI Gauntlet scan')
       return NextResponse.json(
-        { error: errorData.detail || 'Failed to start AI Gauntlet scan' },
+        { error, ...(limit ? { limit } : {}) },
         { status: response.status },
       )
     }
 
-    return NextResponse.json(await response.json())
+    const data = await response.json()
+    // Run-keyed like partial recon: the run id is what tells two concurrent
+    // AI-attack jobs on the same project apart in history.
+    // The scan is already running: recording who started it must never be able
+    // to turn a successful start into an error response.
+    const __eff = await getEffectiveUser().catch(() => null)
+    await recordScanStart({
+      projectId,
+      kind: 'ai_attack',
+      runId: typeof data?.run_id === 'string' ? data.run_id : '',
+      initiatedByUserId: __eff?.userId ?? null,
+    })
+    return NextResponse.json(data)
   } catch (error) {
     console.error('Error starting AI Attack Surface scan:', error)
     return NextResponse.json(

@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import type { ChatItem, FireteamItem } from '../types'
-import type { PlanWaveItem } from '../AgentTimeline'
-import type { TodoItem } from '@/lib/websocket-types'
+import type { PlanWaveItem, LatsSearchItem } from '../AgentTimeline'
+import type { TodoItem, LatsNodeView } from '@/lib/websocket-types'
 import { PHASE_CONFIG, formatModelDisplay } from '../phaseConfig'
 import type { Phase } from '../types'
 import { downloadStreaming } from '../../../utils/exportHelpers'
@@ -12,10 +12,24 @@ interface DownloadMarkdownDeps {
   iterationCount: number
   modelName: string
   todoList: TodoItem[]
+  sessionId: string
+}
+
+// Human-readable wall time from a duration in seconds (e.g. 1960 -> "32m 40s").
+function formatWallClock(totalSeconds: number): string {
+  const s = Math.max(0, Math.round(totalSeconds))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = s % 60
+  const parts: string[] = []
+  if (h > 0) parts.push(`${h}h`)
+  if (h > 0 || m > 0) parts.push(`${m}m`)
+  parts.push(`${sec}s`)
+  return parts.join(' ')
 }
 
 export function useDownloadMarkdown(deps: DownloadMarkdownDeps) {
-  const { chatItems, currentPhase, iterationCount, modelName, todoList } = deps
+  const { chatItems, currentPhase, iterationCount, modelName, todoList, sessionId } = deps
 
   const handleDownloadMarkdown = useCallback(async () => {
     if (chatItems.length === 0) return
@@ -23,13 +37,47 @@ export function useDownloadMarkdown(deps: DownloadMarkdownDeps) {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
     const lines: string[] = []
 
+    // ─── Session-wide metrics for the header (XBEN evaluation fields) ──────────
+    // Token totals: root ThinkingItems carry per-turn deltas; fireteam members
+    // track cumulative totals. Summing both matches the on-screen drawer header.
+    let totalInput = 0
+    let totalOutput = 0
+    let firstTs: number | null = null
+    let lastTs: number | null = null
+    for (const item of chatItems) {
+      const ts = 'timestamp' in item && item.timestamp ? item.timestamp.getTime() : null
+      if (ts !== null && !Number.isNaN(ts)) {
+        if (firstTs === null || ts < firstTs) firstTs = ts
+        if (lastTs === null || ts > lastTs) lastTs = ts
+      }
+      if (!('type' in item)) continue
+      if (item.type === 'thinking') {
+        totalInput += item.input_tokens ?? 0
+        totalOutput += item.output_tokens ?? 0
+      } else if (item.type === 'fireteam') {
+        for (const m of item.members) {
+          totalInput += m.input_tokens_used ?? 0
+          totalOutput += m.output_tokens_used ?? 0
+        }
+      }
+    }
+    const hasTokenTotal = totalInput > 0 || totalOutput > 0
+    const wallSeconds = firstTs !== null && lastTs !== null ? (lastTs - firstTs) / 1000 : null
+
     // Header
     lines.push('# AI Agent Session Report')
     lines.push('')
     lines.push(`**Date:** ${new Date().toLocaleString()}  `)
+    if (sessionId) lines.push(`**Session:** ${sessionId}  `)
     lines.push(`**Phase:** ${PHASE_CONFIG[currentPhase].label}  `)
     if (iterationCount > 0) lines.push(`**Step:** ${iterationCount}  `)
     if (modelName) lines.push(`**Model:** ${formatModelDisplay(modelName)}  `)
+    if (wallSeconds !== null) {
+      lines.push(`**Wall time:** ${formatWallClock(wallSeconds)} (${Math.round(wallSeconds)}s)  `)
+    }
+    if (hasTokenTotal) {
+      lines.push(`**Tokens:** in ${totalInput.toLocaleString()} · out ${totalOutput.toLocaleString()} · total ${(totalInput + totalOutput).toLocaleString()}  `)
+    }
     lines.push('')
     lines.push('---')
     lines.push('')
@@ -117,6 +165,51 @@ export function useDownloadMarkdown(deps: DownloadMarkdownDeps) {
         }
         lines.push('---')
         lines.push('')
+      } else if (item.type === 'lats_search') {
+        const lats = item as LatsSearchItem
+        const time = lats.timestamp.toLocaleTimeString()
+        const snap = lats.latest
+        const outcome = lats.outcome ? ` - ${lats.outcome}` : ''
+        const statusTag = lats.status === 'complete' ? 'COMPLETE' : 'RUNNING'
+        lines.push(`### LATS Exploit-Path Search  \`${time}\`  [${statusTag}${outcome}]`)
+        lines.push('')
+        lines.push(`> **Objective:** ${lats.objective || '(none)'}`)
+        lines.push(`> **Phase:** ${lats.phase}${lats.shadow_mode ? ' · shadow (observe-only)' : ''}`)
+        lines.push('')
+        if (snap) {
+          const nodes = snap.nodes || []
+          const probes = nodes.filter((n: LatsNodeView) => n.depth >= 1)
+          lines.push(
+            `**Search:** ${snap.rollouts} rollouts (max ${snap.budget?.max_rollouts ?? '?'}) · ` +
+            `${nodes.length} nodes · depth cap ${snap.budget?.max_depth ?? '?'} · ${probes.length} probes`
+          )
+          lines.push('')
+          if (probes.length > 0) {
+            lines.push('**Probes (tree nodes)**')
+            lines.push('')
+            probes
+              .slice()
+              .sort((a: LatsNodeView, b: LatsNodeView) => a.depth - b.depth || b.value - a.value)
+              .forEach((n: LatsNodeView) => {
+                const args =
+                  n.tool_args && Object.keys(n.tool_args).length ? ' ' + JSON.stringify(n.tool_args) : ''
+                const tag = n.exploit_succeeded
+                  ? 'EXPLOIT ✓'
+                  : n.verdict || n.error_class || n.status || ''
+                lines.push(
+                  `- \`d${n.depth}\` **${n.tool_name || '(root)'}**${args} - value ${n.value.toFixed(2)}` +
+                    (tag ? `, ${tag}` : '')
+                )
+              })
+            lines.push('')
+          }
+          if (snap.best_trajectory && snap.best_trajectory.length > 0) {
+            lines.push(`**Best trajectory:** ${snap.best_trajectory.join(' → ')}`)
+            lines.push('')
+          }
+        }
+        lines.push('---')
+        lines.push('')
       } else if (item.type === 'tool_execution') {
         const time = item.timestamp.toLocaleTimeString()
         const statusIcon = item.status === 'success' ? 'OK' : item.status === 'error' ? 'FAIL' : 'RUNNING'
@@ -177,7 +270,7 @@ export function useDownloadMarkdown(deps: DownloadMarkdownDeps) {
         const waveItem = item as PlanWaveItem
         const time = waveItem.timestamp.toLocaleTimeString()
         const statusIcon = waveItem.status === 'success' ? 'OK' : waveItem.status === 'error' ? 'FAIL' : waveItem.status === 'partial' ? 'PARTIAL' : 'RUNNING'
-        lines.push(`### Wave — ${waveItem.tool_count} tools  \`${time}\`  [${statusIcon}]`)
+        lines.push(`### Wave - ${waveItem.tool_count} tools  \`${time}\`  [${statusIcon}]`)
         lines.push('')
         if (waveItem.plan_rationale) {
           lines.push(`> ${waveItem.plan_rationale}`)
@@ -252,7 +345,7 @@ export function useDownloadMarkdown(deps: DownloadMarkdownDeps) {
         const ft = item as FireteamItem
         const time = ft.timestamp.toLocaleTimeString()
         const wall = ft.wall_clock_seconds !== undefined ? ` · ${ft.wall_clock_seconds.toFixed(1)}s` : ''
-        lines.push(`### Fireteam — ${ft.members.length} members  \`${time}\`  [${ft.status.toUpperCase()}${wall}]`)
+        lines.push(`### Fireteam - ${ft.members.length} members  \`${time}\`  [${ft.status.toUpperCase()}${wall}]`)
         lines.push('')
         if (ft.plan_rationale) {
           lines.push(`> ${ft.plan_rationale}`)
@@ -325,7 +418,7 @@ export function useDownloadMarkdown(deps: DownloadMarkdownDeps) {
           // Render member's nested plan waves
           m.planWaves?.forEach(wave => {
             const waveStatus = wave.status === 'success' ? 'OK' : wave.status === 'error' ? 'FAIL' : wave.status === 'partial' ? 'PARTIAL' : 'RUNNING'
-            lines.push(`##### Plan Wave — ${wave.tool_count} tools  [${waveStatus}]`)
+            lines.push(`##### Plan Wave - ${wave.tool_count} tools  [${waveStatus}]`)
             lines.push('')
             if (wave.plan_rationale) {
               lines.push(`> ${wave.plan_rationale}`)
@@ -369,7 +462,7 @@ export function useDownloadMarkdown(deps: DownloadMarkdownDeps) {
       'text/markdown;charset=utf-8',
       () => sessionChunks(),
     )
-  }, [chatItems, currentPhase, iterationCount, modelName, todoList])
+  }, [chatItems, currentPhase, iterationCount, modelName, todoList, sessionId])
 
   return { handleDownloadMarkdown }
 }

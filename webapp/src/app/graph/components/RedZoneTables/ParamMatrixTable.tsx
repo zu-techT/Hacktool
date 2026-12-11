@@ -4,6 +4,13 @@ import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
 import { useRedZoneTable } from './useRedZoneTable'
 import type { RedZoneExportConfig } from './exportCsv'
+import { useRedZoneFilters, type RedZoneFilterColumn } from './useRedZoneFilters'
+import {
+  UPDATED_AT_COLUMN,
+  UpdatedAtCell,
+  UpdatedAtTh,
+  useUpdatedAtSort,
+} from './updatedAt'
 import { ExternalLink } from '@/components/ui'
 import {
   SeverityBadge,
@@ -43,6 +50,8 @@ interface ParamRow {
   fuzzingPosition: string | null
   matchedAt: string | null
   cvssScore: number | null
+  /** Graph `updated_at` of the node this row is built from. */
+  updatedAt: unknown
 }
 
 const PAGE_SIZE = 100
@@ -61,6 +70,34 @@ function PositionChip({ position }: { position: string }) {
   return <span className={cls}>{position}</span>
 }
 
+/** Module-level: the filter profiles are keyed off these, and a fresh array
+ *  literal per render would re-profile every row. */
+const COLUMNS: RedZoneFilterColumn[] = [
+  { key: 'paramName', header: 'Parameter' },
+  { key: 'position', header: 'Position' },
+  { key: 'endpointMethod', header: 'Method' },
+  { key: 'endpointPath', header: 'Endpoint Path' },
+  { key: 'endpointFullUrl', header: 'Full URL' },
+  { key: 'baseUrl', header: 'BaseURL' },
+  { key: 'subdomain', header: 'Subdomain' },
+  { key: 'paramType', header: 'Param Type' },
+  { key: 'paramCategory', header: 'Param Category' },
+  { key: 'isInjectable', header: 'Injectable' },
+  { key: 'sampleValue', header: 'Sample Value' },
+  { key: 'vulnId', header: 'Vuln ID' },
+  { key: 'vulnName', header: 'Vuln Name' },
+  { key: 'vulnSeverity', header: 'Severity' },
+  { key: 'vulnSource', header: 'Source' },
+  { key: 'templateId', header: 'Template ID' },
+  { key: 'matcherName', header: 'Matcher' },
+  { key: 'extractorName', header: 'Extractor' },
+  { key: 'fuzzingMethod', header: 'Fuzz Method' },
+  { key: 'fuzzingPosition', header: 'Fuzz Position' },
+  { key: 'matchedAt', header: 'Matched At' },
+  { key: 'cvssScore', header: 'CVSS' },
+  UPDATED_AT_COLUMN,
+]
+
 interface Props { projectId: string | null }
 
 export const ParamMatrixTable = memo(function ParamMatrixTable({ projectId }: Props) {
@@ -69,42 +106,23 @@ export const ParamMatrixTable = memo(function ParamMatrixTable({ projectId }: Pr
   const [limit, setLimit] = useState(PAGE_SIZE)
 
   const rows = useMemo(() => data?.rows ?? [], [data])
-  const filtered = useMemo(() => filterRowsByText(rows, search), [rows, search])
-  const sliced = useMemo(() => filtered.slice(0, limit), [filtered, limit])
+  const searched = useMemo(() => filterRowsByText(rows, search), [rows, search])
+  const { filteredRows: filtered, filterUi } = useRedZoneFilters({
+    rows: searched, columns: COLUMNS, projectId, slug: 'paramMatrix',
+  })
+  const { sortedRows, sortDir, toggleSort } = useUpdatedAtSort(filtered)
+  const sliced = useMemo(() => sortedRows.slice(0, limit), [sortedRows, limit])
 
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: filtered,
+          rows: sortedRows,
           sheetName: 'Param-Matrix',
           fileSlug: 'redzone-param-matrix',
-          columns: [
-            { key: 'paramName', header: 'Parameter' },
-            { key: 'position', header: 'Position' },
-            { key: 'endpointMethod', header: 'Method' },
-            { key: 'endpointPath', header: 'Endpoint Path' },
-            { key: 'endpointFullUrl', header: 'Full URL' },
-            { key: 'baseUrl', header: 'BaseURL' },
-            { key: 'subdomain', header: 'Subdomain' },
-            { key: 'paramType', header: 'Param Type' },
-            { key: 'paramCategory', header: 'Param Category' },
-            { key: 'isInjectable', header: 'Injectable' },
-            { key: 'sampleValue', header: 'Sample Value' },
-            { key: 'vulnId', header: 'Vuln ID' },
-            { key: 'vulnName', header: 'Vuln Name' },
-            { key: 'vulnSeverity', header: 'Severity' },
-            { key: 'vulnSource', header: 'Source' },
-            { key: 'templateId', header: 'Template ID' },
-            { key: 'matcherName', header: 'Matcher' },
-            { key: 'extractorName', header: 'Extractor' },
-            { key: 'fuzzingMethod', header: 'Fuzz Method' },
-            { key: 'fuzzingPosition', header: 'Fuzz Position' },
-            { key: 'matchedAt', header: 'Matched At' },
-            { key: 'cvssScore', header: 'CVSS' },
-          ],
+          columns: COLUMNS,
         }
       : undefined,
-    [filtered, rows.length],
+    [sortedRows, rows.length],
   )
 
   const injectableCount = (data?.meta?.injectableCount as number | undefined) ?? 0
@@ -119,6 +137,7 @@ export const ParamMatrixTable = memo(function ParamMatrixTable({ projectId }: Pr
       onSearchChange={setSearch}
       searchPlaceholder="Search parameter, endpoint, vuln type..."
       exportConfig={exportConfig}
+      filterUi={filterUi}
       onRefresh={refetch}
       isLoading={isLoading}
       error={error}
@@ -139,6 +158,7 @@ export const ParamMatrixTable = memo(function ParamMatrixTable({ projectId }: Pr
             <th>CVSS</th>
             <th>Matched At</th>
             <th>Subdomain</th>
+            <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
           </tr>
         </thead>
         <tbody>
@@ -162,6 +182,7 @@ export const ParamMatrixTable = memo(function ParamMatrixTable({ projectId }: Pr
               <td><CvssCell score={r.cvssScore} /></td>
               <td><UrlCell url={r.matchedAt} max={240} /></td>
               <td>{r.subdomain ? <HostCell host={r.subdomain} /> : <Truncated text={r.subdomain} max={160} />}</td>
+              <td><UpdatedAtCell value={r.updatedAt} /></td>
             </tr>
           ))}
         </tbody>
@@ -169,7 +190,7 @@ export const ParamMatrixTable = memo(function ParamMatrixTable({ projectId }: Pr
       {limit < filtered.length && (
         <div className={rowStyles.loadMoreBar}>
           <button className={rowStyles.loadMoreBtn} onClick={() => setLimit(l => l + PAGE_SIZE)}>
-            Showing {sliced.length} of {filtered.length} — Load more
+            Showing {sliced.length} of {filtered.length} - Load more
           </button>
         </div>
       )}

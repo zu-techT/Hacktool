@@ -1,10 +1,15 @@
 'use client'
 
-import { useState, useCallback } from 'react'
-import { Loader2, CheckCircle, XCircle, Plus, Trash2, Eye, EyeOff, ExternalLink } from 'lucide-react'
+import { useState, useCallback, useEffect } from 'react'
+import { Loader2, CheckCircle, XCircle, Plus, Trash2, Eye, EyeOff, ExternalLink, AlertTriangle, RefreshCw } from 'lucide-react'
 import { useToast } from '@/components/ui'
+import { useAgentHealth } from '@/hooks/useAgentHealth'
+import { useDirtyState } from '@/hooks/useDirtyState'
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard'
 import { PROVIDER_TYPES, OPENAI_COMPAT_PRESETS } from '@/lib/llmProviderPresets'
 import type { ProviderType } from '@/lib/llmProviderPresets'
+import { REASONING_EFFORTS } from '@/lib/llmReasoning'
+import type { ReasoningEffort } from '@/lib/llmReasoning'
 import styles from './Settings.module.css'
 
 interface LlmProviderFormProps {
@@ -13,6 +18,8 @@ interface LlmProviderFormProps {
   existingProviderTypes?: string[]
   onSave: () => void
   onCancel: () => void
+  /** Reports unsaved-changes state to the parent (drives the tab-switch guard). */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 export interface ProviderData {
@@ -27,6 +34,8 @@ export interface ProviderData {
   temperature: number
   maxTokens: number
   sslVerify: boolean
+  reasoningEnabled: boolean
+  reasoningEffort: ReasoningEffort
   awsRegion: string
   awsAccessKeyId: string
   awsSecretKey: string
@@ -46,20 +55,42 @@ const EMPTY_PROVIDER: ProviderData = {
   temperature: 0,
   maxTokens: 16384,
   sslVerify: true,
+  reasoningEnabled: false,
+  reasoningEffort: 'high',
   awsRegion: 'us-east-1',
   awsAccessKeyId: '',
   awsSecretKey: '',
   awsBearerToken: '',
 }
 
-export function LlmProviderForm({ userId, provider, existingProviderTypes = [], onSave, onCancel }: LlmProviderFormProps) {
+export function LlmProviderForm({ userId, provider, existingProviderTypes = [], onSave, onCancel, onDirtyChange }: LlmProviderFormProps) {
   const isEditing = !!provider?.id
   const toast = useToast()
-  const [form, setForm] = useState<ProviderData>(() => provider || { ...EMPTY_PROVIDER })
+  const [form, setForm] = useState<ProviderData>(() => ({
+    ...EMPTY_PROVIDER,
+    ...(provider || {}),
+    defaultHeaders: provider?.defaultHeaders || {},
+    reasoningEnabled: provider?.reasoningEnabled ?? false,
+    reasoningEffort: provider?.reasoningEffort || 'high',
+  }))
+
+  // Dirty tracking vs the initial form (create = EMPTY_PROVIDER, edit = provider
+  // incl. masked secrets). Gates the Save button and the unsaved-changes guard.
+  const { isDirty, setBaseline } = useDirtyState(form)
+  // Local-only: the parent /settings page aggregates dirtiness (onDirtyChange)
+  // and owns the global sidebar/beforeunload guard, so this instance only wraps
+  // the Cancel button.
+  const { guardedNavigate } = useUnsavedChangesGuard(isDirty, { trackGlobal: false })
+  useEffect(() => { onDirtyChange?.(isDirty) }, [isDirty, onDirtyChange])
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
   const [step, setStep] = useState<'type' | 'config'>(isEditing || form.providerType ? 'config' : 'type')
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<{ success: boolean; text?: string; error?: string } | null>(null)
+  // The Test button proxies through the agent container, so a dead agent makes
+  // every provider look broken. Surface that here instead of letting the click
+  // fail with an error the operator will read as "my Base URL is wrong" (#184).
+  const agentHealth = useAgentHealth()
   const [showApiKey, setShowApiKey] = useState(false)
   const [headerKey, setHeaderKey] = useState('')
   const [headerValue, setHeaderValue] = useState('')
@@ -145,19 +176,23 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
       })
 
       if (!resp.ok) {
-        const err = await resp.json()
-        throw new Error(err.error || 'Failed to save')
+        const err = await resp.json().catch(() => null)
+        throw new Error(err?.error || `Failed to save provider (HTTP ${resp.status})`)
       }
 
       toast.success(isEditing ? 'Provider updated' : 'Provider added')
+      setBaseline(form)
       onSave()
     } catch (err) {
       console.error('Failed to save provider:', err)
-      toast.error('Failed to save provider')
+      // Show what the server actually said. The blanket message hid the real
+      // cause of issue #173 (a write against a user id that no longer exists)
+      // behind an unactionable "Failed to save provider".
+      toast.error(err instanceof Error && err.message ? err.message : 'Failed to save provider')
     } finally {
       setSaving(false)
     }
-  }, [isEditing, userId, provider, form, onSave])
+  }, [isEditing, userId, provider, form, onSave, setBaseline])
 
   // Step 1: Choose provider type
   if (step === 'type') {
@@ -188,7 +223,7 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
           })}
         </div>
         <div className={styles.formActions}>
-          <button className="secondaryButton" onClick={onCancel}>Cancel</button>
+          <button className="secondaryButton" onClick={() => guardedNavigate(onCancel)}>Cancel</button>
         </div>
       </div>
     )
@@ -358,7 +393,7 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
               }}
             >
               {OPENAI_COMPAT_PRESETS.map(p => (
-                <option key={p.name} value={p.name}>{p.name} — {p.description}</option>
+                <option key={p.name} value={p.name}>{p.name} - {p.description}</option>
               ))}
             </select>
           </div>
@@ -393,6 +428,35 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
               placeholder="Optional (leave empty for Ollama)"
             />
             <span className="formHint">Leave empty for local servers that don&apos;t require auth</span>
+          </div>
+
+          <div className={styles.reasoningControl}>
+            <label className={styles.checkboxLabel}>
+              <input
+                type="checkbox"
+                checked={form.reasoningEnabled}
+                onChange={e => updateForm('reasoningEnabled', e.target.checked)}
+              />
+              <span>Enable reasoning effort</span>
+            </label>
+            <select
+              className="select"
+              aria-label="Reasoning effort"
+              value={form.reasoningEffort}
+              disabled={!form.reasoningEnabled}
+              onChange={e => updateForm('reasoningEffort', e.target.value as ReasoningEffort)}
+            >
+              {REASONING_EFFORTS.map(effort => (
+                <option key={effort} value={effort}>
+                  {effort.charAt(0).toUpperCase() + effort.slice(1)}
+                </option>
+              ))}
+            </select>
+            <span className="formHint">
+              Sends <code>reasoning_effort</code> to the endpoint. When disabled, nothing
+              is sent and the model&apos;s default is used. Enable only for thinking-capable
+              models; others reject a level (the agent auto-retries without it).
+            </span>
           </div>
 
           {/* Extra headers */}
@@ -478,11 +542,27 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
       )}
 
       {/* Test connection */}
+      {agentHealth.status === 'offline' && (
+        <div className={styles.agentOfflineBanner} role="status">
+          <AlertTriangle size={14} />
+          <span>
+            {agentHealth.error
+              || 'The RedAmon agent service is offline, so connections cannot be tested right now.'}
+          </span>
+          <button className={styles.agentOfflineRetry} onClick={agentHealth.refresh} type="button">
+            <RefreshCw size={12} /> Re-check
+          </button>
+        </div>
+      )}
       <div className={styles.testSection}>
         <button
           className="secondaryButton"
           onClick={handleTest}
-          disabled={testing}
+          // Never gate on 'unknown': a slow probe must not block a working setup.
+          disabled={testing || agentHealth.status === 'offline'}
+          title={agentHealth.status === 'offline'
+            ? 'Unavailable while the RedAmon agent service is offline'
+            : undefined}
         >
           {testing ? <Loader2 size={14} className={styles.spin} /> : null}
           {testing ? 'Testing...' : 'Test Connection'}
@@ -497,12 +577,13 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
 
       {/* Actions */}
       <div className={styles.formActions}>
-        <button className="secondaryButton" onClick={onCancel}>Cancel</button>
+        <button className="secondaryButton" onClick={() => guardedNavigate(onCancel)}>Cancel</button>
         <button
           className="primaryButton"
           onClick={handleSave}
           disabled={
             saving ||
+            !isDirty ||
             !form.name ||
             (!isCompat && !form.apiKey && !isBedrock) ||
             (isBedrock && bedrockAuth === 'iam' && (!form.awsAccessKeyId || !form.awsSecretKey)) ||

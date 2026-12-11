@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useRef, useCallback, useState } from 'react'
+import { buildAgentWsUrl } from './agentWsUrl'
 import {
   MessageType,
   ConnectionStatus,
@@ -81,23 +82,13 @@ export function useAgentWebSocket({
   const isIntentionalDisconnect = useRef(false)
   const isAuthenticatedRef = useRef(false)
   const pingIntervalRef = useRef<NodeJS.Timeout | null>(null)
+  // Set when the ticket mint came back empty, so the agent's 1008 rejection can
+  // name the actual cause instead of a generic auth error.
+  const ticketMissingRef = useRef(false)
 
-  // Get WebSocket URL - auto-detect from browser location so it works on any machine
-  const getWebSocketUrl = useCallback(() => {
-    // 1. Explicit build-time env var (if set during next build)
-    if (process.env.NEXT_PUBLIC_AGENT_WS_URL) {
-      return process.env.NEXT_PUBLIC_AGENT_WS_URL
-    }
-    // 2. Auto-detect from current browser location
-    // Agent runs on the same host as the webapp, mapped to port 8090
-    if (typeof window !== 'undefined') {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const host = window.location.hostname
-      return `${protocol}//${host}:8090/ws/agent`
-    }
-    // 3. Fallback for SSR
-    return 'ws://localhost:8090/ws/agent'
-  }, [])
+  // Get WebSocket URL - auto-detect from browser location so it works on any
+  // machine. The chat socket authenticates via the init frame (not a URL ticket).
+  const getWebSocketUrl = useCallback(() => buildAgentWsUrl('/ws/agent'), [])
 
   // Send a message to the server
   const sendMessage = useCallback(<T = any>(type: MessageType, payload: T) => {
@@ -111,14 +102,35 @@ export function useAgentWebSocket({
     wsRef.current.send(messageStr)
   }, [])
 
-  // Send initialization message
-  const sendInit = useCallback(() => {
+  // Send initialization message.
+  // STRIDE S6: fetch a short-lived ticket (JWT cookie sent automatically) and
+  // include it so the agent can authenticate the socket. A ticketless init is
+  // still sent, but the agent FAILS CLOSED and rejects it with close code 1008
+  // (see handleClose) - it does not fail open, whatever the mint side says.
+  const sendInit = useCallback(async () => {
     if (!wsRef.current || isAuthenticatedRef.current) return
+
+    let ticket: string | undefined
+    try {
+      const resp = await fetch('/api/agent/ws-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId, sessionId }),
+      })
+      if (resp.ok) {
+        const data = await resp.json()
+        if (data?.ticket) ticket = data.ticket as string
+      }
+    } catch {
+      // Non-fatal here: the rejection below is what the user is told about.
+    }
+    ticketMissingRef.current = !ticket
 
     const initPayload: InitPayload = {
       user_id: userId,
       project_id: projectId,
       session_id: sessionId,
+      ...(ticket && { ticket }),
       ...(graphViewCypher && { graph_view_cypher: graphViewCypher }),
     }
 
@@ -157,7 +169,7 @@ export function useAgentWebSocket({
   }, [sendMessage])
 
   // Public API: Send a single fireteam member's dangerous-tool decision.
-  // Unlike sendToolConfirmation, this does NOT pause the parent graph —
+  // Unlike sendToolConfirmation, this does NOT pause the parent graph -
   // other members keep running while this one resumes on approve/reject.
   const sendFireteamMemberConfirmation = useCallback((
     wave_id: string,
@@ -287,6 +299,22 @@ export function useAgentWebSocket({
     setStatus(ConnectionStatus.DISCONNECTED)
     onDisconnect?.()
 
+    // 1008 = the agent refused the init frame (ws_ticket verification). It is a
+    // configuration failure, not a blip: retrying just parks the UI on
+    // "Connecting..." forever, which is how a missing AGENT_WS_TICKET_SECRET
+    // reached users as a silent hang. Stop and say what is wrong.
+    if (event.code === 1008) {
+      const authError = new Error(
+        ticketMissingRef.current
+          ? 'Agent WebSocket authentication failed: no session ticket was issued. Run ./redamon.sh update to generate AGENT_WS_TICKET_SECRET, then restart the webapp and agent.'
+          : 'Agent WebSocket authentication failed: the agent rejected the session ticket. Check that AGENT_WS_TICKET_SECRET matches for the webapp and agent containers.'
+      )
+      setStatus(ConnectionStatus.FAILED)
+      setError(authError)
+      onError?.(authError)
+      return
+    }
+
     // Auto-reconnect if not intentional and enabled
     if (!isIntentionalDisconnect.current && enabled && reconnectAttempt < maxReconnectAttempts) {
       setStatus(ConnectionStatus.RECONNECTING)
@@ -305,7 +333,7 @@ export function useAgentWebSocket({
 
   // Connect to WebSocket
   const connect = useCallback(() => {
-    // Close existing connection — detach handlers first to prevent
+    // Close existing connection - detach handlers first to prevent
     // the old close event from clobbering the new connection
     if (wsRef.current) {
       wsRef.current.onopen = null

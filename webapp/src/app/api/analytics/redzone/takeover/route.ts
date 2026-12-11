@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -8,15 +11,18 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // Vulnerabilities with source = takeover_scan (subjack + nuclei + baddns dedup output)
     const result = await session.run(
       `MATCH (v:Vulnerability {project_id: $pid, source: 'takeover_scan'})
+       WHERE ${notMuted('v')}
        OPTIONAL MATCH (parent)-[:HAS_VULNERABILITY]->(v)
        RETURN v.id                   AS id,
               coalesce(v.hostname, v.host, parent.name) AS hostname,
@@ -32,11 +38,12 @@ export async function GET(request: NextRequest) {
               v.evidence            AS evidence,
               v.first_seen          AS firstSeen,
               v.last_seen           AS lastSeen,
-              v.detected_at         AS detectedAt
+              v.detected_at         AS detectedAt,
+              v.updated_at          AS updatedAt
        ORDER BY
          CASE v.verdict WHEN 'confirmed' THEN 0 WHEN 'likely' THEN 1 ELSE 2 END,
          v.confidence DESC
-       LIMIT 500`,
+       LIMIT ${rowCap()}`,
       { pid: projectId }
     )
 
@@ -56,6 +63,7 @@ export async function GET(request: NextRequest) {
       firstSeen: r.get('firstSeen') as string | null,
       lastSeen: r.get('lastSeen') as string | null,
       detectedAt: r.get('detectedAt') as string | null,
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     const summary = {

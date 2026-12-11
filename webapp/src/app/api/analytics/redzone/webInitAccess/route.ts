@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 import { deriveWebInitGrade, WEB_INIT_HEADER_CHECKS } from '@/app/graph/components/RedZoneTables/webInitGrade'
 
 function toNum(val: unknown): number {
@@ -34,11 +37,13 @@ const AUTH_CATEGORIES = ['auth', 'login', 'admin', 'authentication']
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // Row = one BaseURL that either
     //   (a) hosts an Endpoint classified as auth/login/admin, OR
@@ -53,7 +58,8 @@ export async function GET(request: NextRequest) {
          )
        OPTIONAL MATCH (bu)-[:HAS_ENDPOINT]->(anyEp:Endpoint)
        OPTIONAL MATCH (bu)-[:HAS_VULNERABILITY]->(v:Vulnerability)
-         WHERE v.type IN $allTypes OR v.vulnerability_type IN $allTypes OR v.name IN $allTypes
+         WHERE (v.type IN $allTypes OR v.vulnerability_type IN $allTypes OR v.name IN $allTypes)
+           AND ${notMuted('v')}
        OPTIONAL MATCH (bu)-[:HAS_HEADER]->(h:Header)
          WHERE h.is_security_header = true
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
@@ -74,9 +80,10 @@ export async function GET(request: NextRequest) {
               size(allEps)                           AS totalEndpointCount,
               size(authEps)                          AS authEndpointCount,
               [x IN vulnTags WHERE x IS NOT NULL]    AS vulnTags,
-              [h IN secHeaders WHERE h IS NOT NULL]  AS securityHeadersPresent
+              [h IN secHeaders WHERE h IS NOT NULL]  AS securityHeadersPresent,
+              bu.updated_at                          AS updatedAt
        ORDER BY size([x IN vulnTags WHERE x IS NOT NULL]) DESC, size(authEps) DESC
-       LIMIT 500`,
+       LIMIT ${rowCap()}`,
       {
         pid: projectId,
         authCategories: AUTH_CATEGORIES,
@@ -107,6 +114,7 @@ export async function GET(request: NextRequest) {
         vulnTags,
         headerGrid,
         grade,
+        updatedAt: (r.get('updatedAt') ?? null) as unknown,
       }
     })
 

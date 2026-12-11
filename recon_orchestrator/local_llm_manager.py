@@ -52,6 +52,34 @@ LLM_IMAGE = os.environ.get("LOCAL_LLM_IMAGE", "ollama/ollama:latest")
 LLM_MODEL = os.environ.get("LOCAL_LLM_MODEL", "qwen2.5:7b")
 LLM_CONTAINER_NAME = os.environ.get("LOCAL_LLM_CONTAINER_NAME", "redamon-local-llm")
 LLM_MODELS_VOLUME = os.environ.get("LOCAL_LLM_VOLUME", "redamon_llm_models")
+# Phase 7: the Ollama judge ran with NO mem_limit, so a model load could balloon
+# past what the governor assumed was free and OOM the host. Cap it (Docker mem_limit
+# string, e.g. "8g"). Empty/"0"/"none" disables the cap (GPU or a very large judge
+# model). Must comfortably hold the LOCAL_LLM_MODEL in CPU mode; raise for bigger.
+def _default_llm_mem() -> str:
+    """Ollama's ceiling, sized from the host rather than a flat 8g.
+
+    8g was right for a 16-32 GB workstation and wrong everywhere else: on an 8 GB
+    host it promised the entire machine, and on a 128 GB one it needlessly capped
+    a judge model that had room to spare. Take a share of the SCAN POOL, since
+    the judge is on-demand work like a scan, not an always-on service. Floors at
+    4g so a small model still loads; falls back to 8g when /proc is unreadable
+    (same fail-open contract as the rest of the governor).
+    """
+    try:
+        import resource_governor as _rg
+        mem = _rg.read_mem()
+        if not mem or mem[0] <= 0:
+            return "8g"
+        # scan pool ~= 32% of host (redamon.sh: (1 - OS_RESERVE_PCT) x (1 - SERVICES_PCT));
+        # the judge may claim half of it.
+        gb = max(4, (mem[0] * 16 // 100) // (1024 ** 3))
+        return f"{gb}g"
+    except Exception:
+        return "8g"
+
+
+LLM_MEM_LIMIT = (os.environ.get("LOCAL_LLM_MEM") or _default_llm_mem()).strip()
 LLM_PORT = int(os.environ.get("LOCAL_LLM_PORT", "11434"))
 # Ollama is spawned on the shared bridge network and publishes its port to the
 # host. Two consumers reach it two different ways:
@@ -257,6 +285,10 @@ class LocalLlmManager:
             volumes={LLM_MODELS_VOLUME: {"bind": "/root/.ollama", "mode": "rw"}},
             restart_policy={"Name": "no"},
         )
+        # Phase 7: cap the judge's RAM unless explicitly disabled. GPU mode loads
+        # into VRAM, so the RAM cap does not apply there.
+        if LLM_MEM_LIMIT and LLM_MEM_LIMIT.lower() not in ("0", "none", "off") and not LLM_USE_GPU:
+            run_kwargs["mem_limit"] = LLM_MEM_LIMIT
         if LLM_USE_GPU:
             # Request all GPUs (equivalent to `--gpus all`).
             run_kwargs["device_requests"] = [

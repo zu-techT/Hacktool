@@ -185,6 +185,11 @@ class TestDangerousTools(unittest.TestCase):
             'execute_hydra', 'execute_playwright', 'execute_wpscan',
             'execute_ffuf', 'execute_arjun', 'execute_amass', 'execute_httpx',
             'execute_gau', 'execute_katana',
+            # proxy_brain runs agent code that can emit live traffic (the single
+            # traffic tool; replaced proxy_replay/proxy_fuzz).
+            'proxy_brain',
+            # Supply-chain L3: downloads attacker-authored tarballs.
+            'execute_guarddog',
         }
         self.assertEqual(DANGEROUS_TOOLS, expected)
 

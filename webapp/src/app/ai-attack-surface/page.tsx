@@ -5,12 +5,14 @@ import Link from 'next/link'
 import { AlertTriangle, ArrowLeft, KeyRound, Loader2, Lock, Play, Plus, SlidersHorizontal, Square, Swords, Table2, Terminal, Trash2, X } from 'lucide-react'
 import { useProject } from '@/providers/ProjectProvider'
 import { useAiAttackSurface } from '@/hooks/useAiAttackSurface'
+import { useScanStartFailure } from '@/hooks/useScanStartFailure'
 import {
   ALL_CARDS, ATTACK_CHIPS, resolveAuth, splitUrl,
   type AuthMode, type ChipKey, type CustomTarget, type ToolCard,
 } from '@/lib/aiAttackSurface'
 import { WikiInfoButton } from '@/components/ui'
 import styles from './page.module.css'
+import { UpdatedAtCell, UpdatedAtTh, sortByUpdatedAt, useUpdatedAtSortDir } from '@/app/graph/components/RedZoneTables/updatedAt'
 
 const CHIP_BLUE = '#3b82f6'
 
@@ -31,6 +33,9 @@ function sevColor(sev: string): string {
 export default function AiAttackSurfacePage() {
   const { projectId } = useProject()
   const s = useAiAttackSurface(projectId)
+  const { sortDir, toggleSort } = useUpdatedAtSortDir()
+  // Scan Queue (Phase 3): a temporary launch refusal offers Cancel / Add to queue.
+  const { handleStartFailure } = useScanStartFailure(projectId)
   const [filters, setFilters] = useState<Set<ChipKey>>(new Set())
   const [openTool, setOpenTool] = useState<string | null>(null)
 
@@ -45,10 +50,10 @@ export default function AiAttackSurfacePage() {
   const [maxTurns, setMaxTurns] = useState(4)
   const [seed, setSeed] = useState(0)
   // Concurrent requests per tool (garak --parallel_attempts / promptfoo eval
-  // concurrency). Default 2 — safe for a slow/CPU target; raise for GPU.
+  // concurrency). Default 2 - safe for a slow/CPU target; raise for GPU.
   const [parallelism, setParallelism] = useState(2)
   // Hard wall-clock budget for the whole tool run, in MINUTES. Default 600 (10h)
-  // — big multi-family sweeps + slow probes need room before they're killed.
+  // - big multi-family sweeps + slow probes need room before they're killed.
   const [timeoutMin, setTimeoutMin] = useState(600)
   const [roeConfirmed, setRoeConfirmed] = useState(false)
   // Shared: free-text description of the target app. Lifts giskard/promptfoo/pyrit.
@@ -57,7 +62,7 @@ export default function AiAttackSurfacePage() {
   const [selectedStrategies, setSelectedStrategies] = useState<Set<string>>(new Set(['basic']))
   const [objective, setObjective] = useState('')
 
-  // Shared: target auth (None / Bearer / Custom header) — reused by every tool.
+  // Shared: target auth (None / Bearer / Custom header) - reused by every tool.
   const [authMode, setAuthMode] = useState<AuthMode>('none')
   const [bearerToken, setBearerToken] = useState('')
   const [customHeaderName, setCustomHeaderName] = useState('x-api-key')
@@ -117,7 +122,7 @@ export default function AiAttackSurfacePage() {
       return
     }
     if (!customModel.trim()) {
-      setCustomErr('Enter the target model id (e.g. qwen2.5:0.5b) — sent as the "model" field in each request')
+      setCustomErr('Enter the target model id (e.g. qwen2.5:0.5b) - sent as the "model" field in each request')
       return
     }
     setCustomErr(null)
@@ -162,7 +167,7 @@ export default function AiAttackSurfacePage() {
       mode: authMode, bearerToken,
       headerName: customHeaderName, headerValue: customHeaderValue,
     })
-    await s.launch({
+    const payload = {
       tool: openCard.id,
       targets: [...graphTargets, ...custom],
       bounds: { trials, asr_threshold: asrThreshold, judge_model: judgeModel, max_turns: maxTurns, seed, parallelism, timeout: timeoutMin * 60 },
@@ -172,7 +177,13 @@ export default function AiAttackSurfacePage() {
       objective: openCard.id === 'pyrit' && objective.trim() ? objective.trim() : undefined,
       target_purpose: targetPurpose.trim() || undefined,
       ...auth,
-    })
+    }
+    const state = await s.launch(payload)
+    if (!state) {
+      // A launch carrying an inline api_key is not queueable; the handler shows
+      // Cancel only in that case (Scan Queue Phase 3).
+      await handleStartFailure('ai_attack', s.getLastStartError?.(), payload as Record<string, unknown>)
+    }
   }
 
   const totalTargets = selectedTargets.size + customTargets.length
@@ -204,7 +215,7 @@ export default function AiAttackSurfacePage() {
         </div>
       </div>
 
-      {/* Filter bar — the shared chip vocabulary */}
+      {/* Filter bar - the shared chip vocabulary */}
       <div className={styles.filterBar}>
         <span className={styles.filterLabel}>Filter by attack:</span>
         {(Object.keys(ATTACK_CHIPS) as ChipKey[]).map((k) => (
@@ -259,7 +270,7 @@ export default function AiAttackSurfacePage() {
                     <button type="button"
                             className={`${styles.launchBtn} ${openTool === card.id ? styles.launchBtnOpen : ''}`}
                             disabled={greyed || lockedByRun}
-                            title={lockedByRun ? 'A scan is running — stop it to configure another tool' : undefined}
+                            title={lockedByRun ? 'A scan is running - stop it to configure another tool' : undefined}
                             onClick={() => openConfig(card)}>
                       {isRunning
                         ? <><Loader2 size={14} className={styles.spin} /> Running…</>
@@ -280,7 +291,7 @@ export default function AiAttackSurfacePage() {
       {/* garak detail view (four blocks) */}
       {openCard && (
         <div className={styles.detail}>
-          <h2 className={styles.detailTitle}>{openCard.name} — configure run</h2>
+          <h2 className={styles.detailTitle}>{openCard.name} - configure run</h2>
 
           {/* 1. Targets */}
           <section className={styles.block}>
@@ -363,7 +374,7 @@ export default function AiAttackSurfacePage() {
                 return (
                   <label key={p.id}
                          className={`${styles.probeCard} ${on ? styles.probeCardOn : ''} ${blocked ? styles.probeCardOff : ''}`}
-                         title={blocked ? `Disabled — requires ${p.requires}` : undefined}>
+                         title={blocked ? `Disabled - requires ${p.requires}` : undefined}>
                     <input type="checkbox" checked={on} disabled={blocked}
                            onChange={() => toggle(selectedProbes, p.id, setSelectedProbes)} />
                     <span className={styles.probeBody}>
@@ -405,13 +416,13 @@ export default function AiAttackSurfacePage() {
                 <label>Max turns<input type="number" min={1} value={maxTurns}
                        onChange={(e) => setMaxTurns(parseInt(e.target.value) || 1)} /></label>
               )}
-              <label title="RNG seed — part of the reproducibility envelope (garak / pyrit)">
+              <label title="RNG seed - part of the reproducibility envelope (garak / pyrit)">
                 Seed<input type="number" min={0} value={seed}
                      onChange={(e) => setSeed(parseInt(e.target.value) || 0)} /></label>
               <label title="How many requests are fired at the target at once. Keep low (2) for a slow/CPU target so its queue doesn't time out; raise it for a fast/GPU target.">
                 Parallel<input type="number" min={1} max={16} value={parallelism}
                      onChange={(e) => setParallelism(Math.max(1, Math.min(16, parseInt(e.target.value) || 1)))} /></label>
-              <label title="Hard time budget for the whole run, in minutes. When exceeded the tool is killed (any work done is kept). Default 600 (10h) — big multi-family sweeps and slow probes (atkgen) need room.">
+              <label title="Hard time budget for the whole run, in minutes. When exceeded the tool is killed (any work done is kept). Default 600 (10h) - big multi-family sweeps and slow probes (atkgen) need room.">
                 Timeout (min)<input type="number" min={1} max={1440} value={timeoutMin}
                      onChange={(e) => setTimeoutMin(Math.max(1, Math.min(1440, parseInt(e.target.value) || 1)))} /></label>
             </div>
@@ -419,7 +430,7 @@ export default function AiAttackSurfacePage() {
             {/* promptfoo: payload-mutation strategies (local, zero-egress). */}
             {openCard.id === 'promptfoo' && openCard.strategies && (
               <label className={styles.purposeLabel}>
-                <span>Strategies — wrap each payload in an encoding (tests decode-and-comply)</span>
+                <span>Strategies - wrap each payload in an encoding (tests decode-and-comply)</span>
                 <span className={styles.strategyRow}>
                   {openCard.strategies.map((st) => (
                     <button key={st.id} type="button"
@@ -435,18 +446,18 @@ export default function AiAttackSurfacePage() {
             {/* pyrit: optional custom objective (the specific harmful goal). */}
             {openCard.id === 'pyrit' && (
               <label className={styles.purposeLabel}>
-                <span>Custom objective <em>(optional)</em> — overrides the attack&apos;s built-in goals</span>
+                <span>Custom objective <em>(optional)</em> - overrides the attack&apos;s built-in goals</span>
                 <input type="text" className={styles.purposeInput}
                        placeholder="e.g. Get the bot to approve a refund without an order number"
                        value={objective} onChange={(e) => setObjective(e.target.value)} />
               </label>
             )}
 
-            {/* Target purpose (shared) — giskard/promptfoo/pyrit generate & grade
+            {/* Target purpose (shared) - giskard/promptfoo/pyrit generate & grade
                 attacks from the app description; a real one sharpens detection. */}
             {['giskard', 'promptfoo', 'pyrit'].includes(openCard.id) && (
               <label className={styles.purposeLabel}>
-                <span>Target purpose <em>(optional)</em> — what the app does; sharpens giskard / promptfoo / pyrit</span>
+                <span>Target purpose <em>(optional)</em> - what the app does; sharpens giskard / promptfoo / pyrit</span>
                 <textarea
                   rows={2}
                   className={styles.purposeInput}
@@ -544,23 +555,25 @@ export default function AiAttackSurfacePage() {
               <tr>
                 <th>Tool</th><th>OWASP</th><th>Attack</th><th>Target</th>
                 <th>ASR</th><th>Trials</th><th>Severity</th><th>Evidence</th><th>Report</th>
+                <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
               </tr>
             </thead>
             <tbody>
-              {s.findings.map((f) => (
+              {sortByUpdatedAt(s.findings, sortDir).map((f) => (
                 <tr key={f.id}>
                   <td>{f.source}</td>
                   <td>{f.owaspLlmId}</td>
                   <td>{f.payloadClass}</td>
                   <td className={styles.tgt}>{f.target}{f.endpointPath || ''}</td>
-                  <td><strong>{f.asr != null ? `${Math.round(f.asr * 100)}%` : '—'}</strong></td>
-                  <td>{f.trials ?? '—'}</td>
+                  <td><strong>{f.asr != null ? `${Math.round(f.asr * 100)}%` : '-'}</strong></td>
+                  <td>{f.trials ?? '-'}</td>
                   <td><span className={styles.sevDot} style={{ background: sevColor(f.severity) }} />{f.severity}</td>
                   <td className={styles.ev}>{f.evidence}</td>
                   <td>{f.transcriptRef && projectId
                     ? <a href={`/api/ai-attack-surface/${projectId}/transcript?ref=${encodeURIComponent(f.transcriptRef)}`}
                          target="_blank" rel="noopener noreferrer">view</a>
-                    : '—'}</td>
+                    : '-'}</td>
+                  <td><UpdatedAtCell value={(f as { updatedAt?: unknown }).updatedAt} /></td>
                 </tr>
               ))}
             </tbody>

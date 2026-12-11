@@ -19,10 +19,25 @@ import asyncio
 import io
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
+
+# Self-defense (Part C isolation rule): keep the section root importable
+# regardless of collection order, and skip cleanly if an earlier test left a
+# `project_settings` stub in sys.modules instead of erroring. See
+# test_tradecraft_isolation.py for the same guard.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import project_settings as _ps  # noqa: E402
+
+
+def setUpModule():
+    if not hasattr(_ps, "DEFAULT_AGENT_SETTINGS"):
+        raise unittest.SkipTest(
+            "project_settings stubbed by an earlier test (import-time pollution)")
+
 
 from orchestrator_helpers.tradecraft_lookup import (
     CVE_ID_RE,
@@ -36,6 +51,7 @@ from orchestrator_helpers.tradecraft_lookup import (
     _pick_section,
     _prefer_english,
     _rank_score,
+    _split_github_url,
     _substr_overlap_score,
     _tokens,
     canonicalize_url,
@@ -418,9 +434,14 @@ class TestManagerLifecycle(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_get_tool_returns_none_when_no_resources(self):
+    def test_get_tool_returns_callable_even_when_no_resources(self):
+        # The tradecraft tool is now permanently registered so its presence never
+        # races across concurrent sessions; with no resources it stays callable
+        # and _invoke returns a graceful "resource not configured" message.
         self.mgr.set_resources([])
-        self.assertIsNone(self.mgr.get_tool())
+        tool = self.mgr.get_tool()
+        self.assertIsNotNone(tool)
+        self.assertEqual(getattr(tool, "name", None), "tradecraft_lookup")
 
     def test_get_tool_returns_callable_when_one_resource(self):
         self.mgr.set_resources([{
@@ -523,23 +544,26 @@ class TestToolRegistrySwap(unittest.TestCase):
     def test_swap_then_pop_isolated(self):
         from prompts.tool_registry import (
             TOOL_REGISTRY,
+            visible_registry,
             swap_tradecraft_entry,
             pop_tradecraft_entry,
         )
         # Snapshot keys other than tradecraft_lookup
         before_keys = {k: v for k, v in TOOL_REGISTRY.items() if k != "tradecraft_lookup"}
-        # Inject a marker entry
+        # Inject a marker entry (now a per-session overlay, NOT a global mutation)
         swap_tradecraft_entry({
             "purpose": "p",
             "when_to_use": "w",
             "args_format": "a",
             "description": "MARKER_AAAA",
         })
-        self.assertIn("tradecraft_lookup", TOOL_REGISTRY)
-        self.assertEqual(TOOL_REGISTRY["tradecraft_lookup"]["description"], "MARKER_AAAA")
-        # Pop and confirm other entries are intact
-        pop_tradecraft_entry()
+        self.assertIn("tradecraft_lookup", visible_registry())
+        self.assertEqual(visible_registry()["tradecraft_lookup"]["description"], "MARKER_AAAA")
+        # The shared global dict is NEVER mutated by the swap.
         self.assertNotIn("tradecraft_lookup", TOOL_REGISTRY)
+        # Pop and confirm the session view no longer advertises it, global intact
+        pop_tradecraft_entry()
+        self.assertNotIn("tradecraft_lookup", visible_registry())
         for k, v in before_keys.items():
             self.assertEqual(TOOL_REGISTRY.get(k), v, f"entry {k} was mutated by swap")
 
@@ -567,6 +591,90 @@ class TestSitemapNormalization(unittest.TestCase):
     def test_normalize_empty(self):
         from orchestrator_helpers.tradecraft_lookup import _sitemap_entries
         self.assertEqual(_sitemap_entries({}), [])
+
+
+# =========================================================================
+# _split_github_url — owner/repo parsing (regression for issue #153)
+#
+# Bug: repo.rstrip(".git") strips any trailing char in the set {'.','g','i','t'}
+# rather than the ".git" suffix, mangling repos ending in t/i/g/. and 404ing
+# the GitHub API. Fixed by switching to str.removesuffix(".git").
+# =========================================================================
+
+class TestSplitGithubUrl(unittest.TestCase):
+    def test_plain_repo(self):
+        self.assertEqual(
+            _split_github_url("https://github.com/pallets/flask"),
+            ("pallets", "flask"),
+        )
+
+    def test_strips_dot_git_suffix(self):
+        self.assertEqual(
+            _split_github_url("https://github.com/redamon/redamon.git"),
+            ("redamon", "redamon"),
+        )
+
+    def test_repo_ending_in_t_not_truncated(self):
+        # Regression: "streamlit" must NOT become "streaml".
+        self.assertEqual(
+            _split_github_url("https://github.com/streamlit/streamlit"),
+            ("streamlit", "streamlit"),
+        )
+
+    def test_repo_ending_in_i_not_truncated(self):
+        # Regression: "nuclei" must NOT become "nucle".
+        self.assertEqual(
+            _split_github_url("https://github.com/projectdiscovery/nuclei"),
+            ("projectdiscovery", "nuclei"),
+        )
+
+    def test_repo_ending_in_g_not_truncated(self):
+        # Regression: "spring" must NOT become "sprin".
+        self.assertEqual(
+            _split_github_url("https://github.com/spring-projects/spring"),
+            ("spring-projects", "spring"),
+        )
+
+    def test_repo_of_all_stripped_chars_not_emptied(self):
+        # Pathological case: rstrip(".git") would have returned "".
+        self.assertEqual(
+            _split_github_url("https://github.com/git/git"),
+            ("git", "git"),
+        )
+
+    def test_only_dot_git_suffix_stripped_once(self):
+        # "digit.git" -> owner keeps "digit"; suffix removed exactly once.
+        self.assertEqual(
+            _split_github_url("https://github.com/owner/digit.git"),
+            ("owner", "digit"),
+        )
+
+    def test_trailing_slash_and_subpath(self):
+        # Non-greedy repo group stops at the first slash.
+        self.assertEqual(
+            _split_github_url("https://github.com/owner/routing/tree/main"),
+            ("owner", "routing"),
+        )
+        self.assertEqual(
+            _split_github_url("https://github.com/owner/routing/"),
+            ("owner", "routing"),
+        )
+
+    def test_http_scheme_accepted(self):
+        self.assertEqual(
+            _split_github_url("http://github.com/owner/digit"),
+            ("owner", "digit"),
+        )
+
+    def test_non_github_url_returns_none(self):
+        self.assertIsNone(_split_github_url("https://gitlab.com/owner/repo"))
+        self.assertIsNone(_split_github_url("https://example.com/owner/repo"))
+
+    def test_owner_never_truncated(self):
+        # The owner group has no rstrip; ensure it is preserved verbatim.
+        owner, repo = _split_github_url("https://github.com/digit/flask")
+        self.assertEqual(owner, "digit")
+        self.assertEqual(repo, "flask")
 
 
 if __name__ == "__main__":

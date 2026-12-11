@@ -61,6 +61,9 @@ export const TOOL_WIKI: Record<string, { page: string; anchor?: string }> = {
   // JS Recon
   JsRecon:            { page: 'JS-Reconnaissance' },
 
+  // Supply-Chain Recon (GROUP 5.5)
+  SupplyChainRecon:   { page: 'Supply-Chain-Scanning', anchor: 'layer-l2-supply-chain-recon-pipeline' },
+
   // AI Surface Recon (Phase 4.5)
   AiSurfaceRecon:     { page: 'Adversarial-AI-Recon', anchor: 'ai-surface-recon-active-probing' },
 
@@ -77,6 +80,7 @@ export const TOOL_WIKI: Record<string, { page: string; anchor?: string }> = {
 
   // Security Checks
   SecurityChecks:     { page: 'Project-Settings-Reference', anchor: 'security-checks' },
+  OriginDiscovery:    { page: 'Origin-Discovery' },
 
   // Workflow input pseudo-tool
   input:              { page: 'Creating-a-Project' },
@@ -96,9 +100,21 @@ export const SECTION_WIKI: Record<string, { page: string; anchor?: string }> = {
   CypherFixSettings:{ page: 'CypherFix-Automated-Remediation' },
   EndpointAiClassifier: { page: 'Adversarial-AI-Recon', anchor: 'endpoint-ai-classifier' },
   Github:           { page: 'GitHub-Secret-Hunting' },
-  Trufflehog:       { page: 'TruffleHog-Secret-Scanning' },
+  Trufflehog:       { page: 'Secret-Multiscanner' },
+  // Supply-Chain L1 standalone scan (the Other Scans modal card). L2 recon uses SupplyChainRecon.
+  SupplyChainScan:  { page: 'Supply-Chain-Scanning', anchor: 'layer-l1-the-supply-chain-scanner-other-scans' },
   GvmScan:          { page: 'GVM-Vulnerability-Scanning' },
   Fireteam:         { page: 'Fireteam-Parallel-Specialists' },
+  Lats:             { page: 'Exploit-Path-Search-LATS' },
+  // Scan Timeline (versioned recon graphs) - one page, three deep links.
+  ScanTimeline:     { page: 'Scan-Timeline' },
+  ReconDelta:       { page: 'Scan-Timeline', anchor: 'recon-delta-comparing-two-versions' },
+  ScanSchedule:     { page: 'Scan-Timeline', anchor: 'scans' },
+  // Priority Board (finding ranking + mute). One page; the settings section and
+  // the Red Zone tab both point at it, so an operator reaches the same explanation.
+  PriorityBoard:     { page: 'Priority-Board' },
+  PriorityBoardMute: { page: 'Priority-Board', anchor: 'what-muted-actually-means' },
+  VersionManager:   { page: 'Scan-Timeline', anchor: 'version-manager' },
   // Tool sections that have a TOOL_WIKI entry are also exposed here for convenience.
   ...({} as Record<string, { page: string; anchor?: string }>),
 }

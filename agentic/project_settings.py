@@ -9,6 +9,8 @@ Mirrors the pattern from recon/project_settings.py.
 """
 import os
 import logging
+import contextvars
+import re
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -24,6 +26,13 @@ DANGEROUS_TOOLS = frozenset({
     'execute_code', 'execute_hydra', 'execute_playwright', 'execute_wpscan',
     'execute_arjun', 'execute_ffuf', 'execute_amass', 'execute_gau',
     'execute_katana',
+    # proxy_brain runs agent-authored code that can emit live traffic (its
+    # redamon.replay/fuzz path). One confirmation authorizes a bounded campaign;
+    # the per-send budget + host-pin bound the blast radius (plan §10).
+    'proxy_brain',
+    # Supply-chain L3: execute_guarddog downloads attacker-authored tarballs
+    # (registry egress). execute_osv_scanner is passive/offline -> NOT dangerous.
+    'execute_guarddog',
 })
 
 # =============================================================================
@@ -51,6 +60,10 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     # Has no effect on non-Anthropic providers (gated by isinstance check).
     'ANTHROPIC_PROMPT_CACHING_ENABLED': True,
 
+    # HTTP Traffic Capture (mitmproxy, Phase 1) — per-project routing gate for
+    # the agent's target-facing tools (same flag recon reads).
+    'CAPTURE_PROXY_ENABLED': False,
+
     # Stealth Mode
     'STEALTH_MODE': False,
 
@@ -67,6 +80,43 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     'FIRETEAM_ALLOWED_PHASES': ['informational', 'exploitation', 'post_exploitation'],
     'FIRETEAM_CONFIRMATION_TIMEOUT_SEC': 600,    # how long a member waits for operator approval before auto-rejecting
     'FIRETEAM_PROPENSITY': 3,                    # 1-5 scalar: how strongly LLM is pushed to deploy fireteams (3=baseline, 1=reluctant, 5=aggressive)
+
+    # LATS (Language Agent Tree Search) — bounded exploit-path search.
+    # See internal/LATS_integration.md §8 "Settings summary". Ships OFF by
+    # default (new projects run the plain sequential agent); enable per project
+    # in Settings. When enabled it DRIVES by default; flip SHADOW on to
+    # build+stream the tree without letting it drive (observe-only).
+    'LATS_ENABLED': False,                        # master switch (default OFF)
+    'LATS_SHADOW_MODE': False,                    # drive by default; True = observe-only (build the tree, do NOT drive)
+    'LATS_ALLOWED_PHASES': ['exploitation'],     # phases where the tree search runs (post_exploitation experimental, §6.1)
+    'LATS_MIN_HYPOTHESES': 2,                     # min credible probes lats_expand must yield to activate
+    'LATS_BRANCHING': 6,                          # max candidate probes per Expand (tree width)
+    'LATS_MAX_DEPTH': 6,                          # max chain length from root; node at this depth cannot expand further
+    'LATS_MAX_ROLLOUTS': 50,                      # max Select->Backprop cycles = max live probes per objective
+    'LATS_MAX_TREE_NODES': 120,                   # hard tree-size (total node) cap
+    'LATS_UCT_C': 1.4,                            # exploration constant (focus vs breadth)
+    'LATS_PRUNE_FLOOR': 0.15,                     # value below which a cold branch is pruned
+    'LATS_RESPECT_GUIDANCE': True,                # graft operator guidance as a high-prior probe (§21.1)
+    'LATS_VERIFY_TERMINAL': False,               # verify a claimed foothold before declaring success (§20.15)
+    'LATS_REACTIVE_TRIGGERS': False,             # also activate on axis lock-in (deferred, §14)
+    'LATS_SUMMARY_MAX_NODES': 40,                 # Fix A: max nodes rendered in the carried-forward tree summary
+    'LATS_REACTIVATE_COOLDOWN': 4,                # Fix B2: min iterations between an archive and the next activation
+    'LATS_REACTIVATE_STUCK_TURNS': 5,             # Fix B2: no-state-growth turns that re-trigger LATS without Deep Think (halfway to Deep Think's hard stall override of 10; above the reactivate cooldown)
+    'LATS_SCORE_THRESHOLD': 3.0,                  # Fix B2: productivity score that re-triggers LATS. Kept strictly BELOW PRODUCTIVITY_SCORE_DEEPTHINK_THRESHOLD (4.0) so LATS stays the cheaper first responder in the [3.0, 4.0) band; the churn-aware score (Proposal 3) makes the score climb during recon-diffusion, so LATS now engages early with budget to spare.
+    'LATS_DIGEST_MAX': 8,                         # max prior-tree digests accumulated + fed to each new tree's seed
+    'LATS_PROBE_LEDGER_MAX': 400,                 # max executed probe keys retained in the cross-tree dedup ledger (§3): a later tree HARD-drops a byte-identical re-run of any probe a prior tree already ran
+    'LATS_RESET_DEBOUNCE': 2,                      # a live tree is torn down only after a reset condition (phase/skill/target/objective change) holds this many CONSECUTIVE turns; a one-turn jitter blip (transient blank, oscillation) is ignored. task_complete is exempt (immediate).
+    'LATS_STOP_ON_FOOTHOLD': False,               # when True, a mid-chain foothold finding (exploit_success/access_gained/rce/...) stops LATS — both BLOCKS activation and RESETS a live tree ("exploit path found, hand back"). OFF for flag-hunts, where a foothold is a MEANS, not the objective, so stopping early loses the tree before it reaches the flag.
+    'LATS_LOG_EXPAND_PROMPT': False,              # diagnostic: dump the real LATS expand prompt to the log; on-demand only
+    # GROUNDING (full-context parity): when on, LATS's expand receives EVERYTHING the
+    # normal think node receives — the rendered attack-chain context (execution trace →
+    # real discovered endpoints/params/observations), full target_info, RoE/scope, the
+    # full built-in skill WORKFLOW + tool docs, the skill menu, and the Agent/Chat skills
+    # catalog — instead of the old compressed situational block that starved it of the
+    # real surface (empty Recon surface → hallucinated endpoints). LATS_CONTEXT_WINDOW caps
+    # the chain-context history (recent iterations) to bound the per-expand token cost.
+    'LATS_FULL_CONTEXT': True,
+    'LATS_CONTEXT_WINDOW': 12,
 
     # Phase Configuration
     'ACTIVATE_POST_EXPL_PHASE': True,
@@ -110,6 +160,13 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     'REQUIRE_APPROVAL_FOR_EXPLOITATION': True,
     'REQUIRE_APPROVAL_FOR_POST_EXPLOITATION': True,
     'REQUIRE_TOOL_CONFIRMATION': True,
+    # Behavior-triggered phase switch (Proposal 1): when the agent switches to an
+    # OFFENSIVE attack skill (rce/sqli/xss/ssrf/path_traversal/cve/brute_force) while
+    # still in the informational phase, auto-request the exploitation transition —
+    # the phase should follow what the agent is actually doing, not wait for a
+    # separate manual `transition_phase` action it tends to neglect. Still honors
+    # REQUIRE_APPROVAL_FOR_EXPLOITATION (requests approval instead of flipping when on).
+    'AUTO_TRANSITION_ON_ATTACK_SKILL': True,
 
     # Neo4j
     'CYPHER_MAX_RETRIES': 3,
@@ -166,9 +223,16 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     # justification / block) are triggered by configurable score thresholds.
     'PRODUCTIVITY_SCORE_ENABLED': True,      # master switch; if False, falls back to legacy 3/6
     'PRODUCTIVITY_SCORE_HINT_THRESHOLD': 3.0,
-    'PRODUCTIVITY_SCORE_DEEPTHINK_THRESHOLD': 5.0,
+    'PRODUCTIVITY_SCORE_DEEPTHINK_THRESHOLD': 4.0,
     'PRODUCTIVITY_SCORE_REQUIRE_PIVOT_THRESHOLD': 7.0,
     'PRODUCTIVITY_SCORE_BLOCK_THRESHOLD': 9.0,
+    # Churn-aware score (Proposal 3): map-growth (new endpoints/params) is recon
+    # breadth, NOT convergence. Once the run goes NOVELTY_SATURATION_GRACE think
+    # iterations without a CHAIN-advance (a confirmed finding / foothold), the
+    # novelty reward decays so pure enumeration stops pinning the score to green —
+    # letting the tier ladder (hint -> deep think -> pivot) fire on real stall.
+    'PRODUCTIVITY_CHURN_AWARE': True,
+    'PRODUCTIVITY_NOVELTY_SATURATION_GRACE': 3,
     'DEEP_THINK_COOLDOWN_ITERATIONS': 5,     # min iterations between Deep Thinks (override on self-request or critical score)
     'DEEP_THINK_NOVELTY_JACCARD_MAX': 0.6,   # if new priority_order >= this similarity to prior, reject and re-prompt
     'STATE_GROWTH_SOFT_HINT_THRESHOLD': 5,   # iterations since state grew → soft hint
@@ -183,10 +247,28 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     # Logging
     'LOG_MAX_MB': 10,
     'LOG_BACKUP_COUNT': 5,
+    # Process-global, read once at startup by logging_config.setup_logging: when
+    # True, each session's records go to logs/agent.<session_id>.log (with
+    # agent.log kept as the fallback for unscoped records).
+    'LOG_PER_SESSION': True,
+    # Emit the machine-readable per-session event stream (agent.<sid>.events.jsonl).
+    'LOG_EVENT_STREAM': True,
+    # When True, dump the full system prompt EVERY iteration and the raw LLM
+    # response. Off by default: the full prompt is logged once (iteration 1) and
+    # the structured THOUGHT/REASONING/ACTION block already carries the response.
+    'LOG_LLM_VERBOSE': False,
+    # Max chars of a tool's output written to the prose log; the full body still
+    # goes to the offload file + DB. Prose log keeps a bounded head for context.
+    'LOG_TOOL_OUTPUT_MAX_CHARS': 4000,
 
     # Tool Phase Restrictions
     'TOOL_PHASE_MAP': {
         'query_graph': ['informational', 'exploitation', 'post_exploitation'],
+        # proxy_brain is the single traffic tool (replaces proxy_search/get/
+        # sitemap/params/grep/diff/to_curl/query/replay/fuzz). Available in all
+        # phases so read/decode recon stays usable; active sends (redamon.replay/
+        # fuzz) are refused outside exploitation by /traffic/replay itself.
+        'proxy_brain': ['informational', 'exploitation', 'post_exploitation'],
         'execute_curl': ['informational', 'exploitation', 'post_exploitation'],
         'execute_naabu': ['informational', 'exploitation'],
         'execute_httpx': ['informational', 'exploitation'],
@@ -208,6 +290,10 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
         'msf_restart': ['exploitation', 'post_exploitation'],
         'web_search': ['informational', 'exploitation', 'post_exploitation'],
         'cve_intel': ['informational', 'exploitation', 'post_exploitation'],
+        # Supply-chain L3. osv-scanner is passive/offline -> all phases.
+        # guarddog downloads untrusted code -> informational + exploitation only.
+        'execute_osv_scanner': ['informational', 'exploitation', 'post_exploitation'],
+        'execute_guarddog': ['informational', 'exploitation'],
         'shodan': ['informational', 'exploitation', 'post_exploitation'],
         'google_dork': ['informational'],
         'tradecraft_lookup': ['exploitation', 'post_exploitation'],
@@ -293,6 +379,10 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
             'ssrf': True,
             'rce': True,
             'path_traversal': True,
+            'access_control': True,
+            'http_request_smuggling': True,
+            'xxe': True,
+            'crypto_attack': True,
         },
         'user': {},
     },
@@ -410,6 +500,7 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['HYDRA_VERBOSE'] = project.get('hydraVerbose', DEFAULT_AGENT_SETTINGS['HYDRA_VERBOSE'])
     settings['HYDRA_MAX_WORDLIST_ATTEMPTS'] = project.get('hydraMaxWordlistAttempts', DEFAULT_AGENT_SETTINGS['HYDRA_MAX_WORDLIST_ATTEMPTS'])
     settings['SHODAN_ENABLED'] = project.get('shodanEnabled', DEFAULT_AGENT_SETTINGS['SHODAN_ENABLED'])
+    settings['CAPTURE_PROXY_ENABLED'] = project.get('captureProxyEnabled', DEFAULT_AGENT_SETTINGS['CAPTURE_PROXY_ENABLED'])
     settings['STEALTH_MODE'] = project.get('stealthMode', DEFAULT_AGENT_SETTINGS['STEALTH_MODE'])
     settings['AGENT_GUARDRAIL_ENABLED'] = project.get('agentGuardrailEnabled', DEFAULT_AGENT_SETTINGS['AGENT_GUARDRAIL_ENABLED'])
     # Fireteam (multi-agent)
@@ -421,6 +512,24 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['FIRETEAM_ALLOWED_PHASES'] = list(project.get('fireteamAllowedPhases', DEFAULT_AGENT_SETTINGS['FIRETEAM_ALLOWED_PHASES']))
     settings['FIRETEAM_CONFIRMATION_TIMEOUT_SEC'] = int(project.get('fireteamConfirmationTimeoutSec', DEFAULT_AGENT_SETTINGS['FIRETEAM_CONFIRMATION_TIMEOUT_SEC']))
     settings['FIRETEAM_PROPENSITY'] = int(project.get('fireteamPropensity', DEFAULT_AGENT_SETTINGS['FIRETEAM_PROPENSITY']))
+    # LATS (exploit-path tree search). LATS_ALLOWED_PHASES is assembled from the
+    # two phase booleans; the rest map camelCase agentLats* -> LATS_* directly.
+    settings['LATS_ENABLED'] = bool(project.get('agentLatsEnabled', DEFAULT_AGENT_SETTINGS['LATS_ENABLED']))
+    settings['LATS_SHADOW_MODE'] = bool(project.get('agentLatsShadowMode', DEFAULT_AGENT_SETTINGS['LATS_SHADOW_MODE']))
+    _lats_phase_defaults = {'exploitation': True, 'post_exploitation': False}
+    _lats_phases = [
+        p for p, key in (('exploitation', 'agentLatsPhaseExploitation'),
+                         ('post_exploitation', 'agentLatsPhasePostExpl'))
+        if bool(project.get(key, _lats_phase_defaults[p]))
+    ]
+    settings['LATS_ALLOWED_PHASES'] = _lats_phases or list(DEFAULT_AGENT_SETTINGS['LATS_ALLOWED_PHASES'])
+    settings['LATS_MIN_HYPOTHESES'] = int(project.get('agentLatsMinHypotheses', DEFAULT_AGENT_SETTINGS['LATS_MIN_HYPOTHESES']))
+    settings['LATS_BRANCHING'] = int(project.get('agentLatsBranching', DEFAULT_AGENT_SETTINGS['LATS_BRANCHING']))
+    settings['LATS_MAX_DEPTH'] = int(project.get('agentLatsMaxDepth', DEFAULT_AGENT_SETTINGS['LATS_MAX_DEPTH']))
+    settings['LATS_MAX_ROLLOUTS'] = int(project.get('agentLatsMaxRollouts', DEFAULT_AGENT_SETTINGS['LATS_MAX_ROLLOUTS']))
+    settings['LATS_MAX_TREE_NODES'] = int(project.get('agentLatsMaxTreeNodes', DEFAULT_AGENT_SETTINGS['LATS_MAX_TREE_NODES']))
+    settings['LATS_UCT_C'] = float(project.get('agentLatsUctC', DEFAULT_AGENT_SETTINGS['LATS_UCT_C']))
+    settings['LATS_PRUNE_FLOOR'] = float(project.get('agentLatsPruneFloor', DEFAULT_AGENT_SETTINGS['LATS_PRUNE_FLOOR']))
     settings['PHISHING_SMTP_CONFIG'] = project.get('phishingSmtpConfig', DEFAULT_AGENT_SETTINGS['PHISHING_SMTP_CONFIG'])
     settings['DOS_MAX_DURATION'] = project.get('dosMaxDuration', DEFAULT_AGENT_SETTINGS['DOS_MAX_DURATION'])
     settings['DOS_MAX_ATTEMPTS'] = project.get('dosMaxAttempts', DEFAULT_AGENT_SETTINGS['DOS_MAX_ATTEMPTS'])
@@ -456,6 +565,11 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     settings['TARGET_DOMAIN'] = project.get('targetDomain', '')
     settings['IP_MODE'] = project.get('ipMode', False)
     settings['TARGET_IPS'] = project.get('targetIps', [])
+    # Domain batch has an EMPTY targetDomain: its scope is the derived group roots.
+    # Without these two the agent's guardrails see no target at all and skip
+    # themselves, which is the opposite of fail-closed. See target_scope_domains().
+    settings['DOMAIN_BATCH_MODE'] = project.get('domainBatchMode', False)
+    settings['DOMAIN_BATCH_GROUPS'] = project.get('domainBatchGroups') or []
 
     # Rules of Engagement
     settings['ROE_ENABLED'] = project.get('roeEnabled', DEFAULT_AGENT_SETTINGS['ROE_ENABLED'])
@@ -575,12 +689,21 @@ def get_settings() -> dict[str, Any]:
     """
     Get current agent settings.
 
-    Returns cached settings if loaded for a project, otherwise defaults.
-    Use load_project_settings() to fetch settings for a specific project.
+    Resolution order (concurrency-safe):
+      1. The per-task ContextVar `_settings_ctx`, set by load_project_settings()
+         inside each session's own asyncio task. This isolates concurrent
+         sessions for different projects so they never read each other's values.
+      2. The module-global `_settings` (last-loaded snapshot). This is the
+         fallback for readers OUTSIDE a session task - HTTP endpoints
+         (/api/roe/parse, /api/report/summarize), /health, and tests that set
+         `_settings` directly - preserving the pre-ContextVar behavior for them.
+      3. Memory-governed DEFAULT_AGENT_SETTINGS until any project is loaded.
 
-    Returns:
-        Dictionary of settings in SCREAMING_SNAKE_CASE format
+    Use load_project_settings() to fetch settings for a specific project.
     """
+    ctx = _settings_ctx.get()
+    if ctx is not None:
+        return ctx
     global _settings
     if _settings is not None:
         return _settings
@@ -590,7 +713,18 @@ def get_settings() -> dict[str, Any]:
     return apply_memory_governor(DEFAULT_AGENT_SETTINGS.copy())
 
 
-# Singleton settings instance
+# Per-task settings binding: the PRIMARY source. Each concurrent session runs in
+# its own asyncio task; load_project_settings() sets this so a task always reads
+# its OWN project's settings regardless of what other concurrent sessions load.
+# (asyncio copies the context at task creation, so fireteam member sub-tasks
+# spawned after the load inherit the correct snapshot automatically.)
+_settings_ctx: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "agent_settings", default=None
+)
+
+# Module-global FALLBACK (last-loaded snapshot). Used only by readers running
+# outside a session task, and by tests that assign `_settings`/`_current_project_id`
+# directly. Not the primary source while a session task is active.
 _settings: Optional[dict[str, Any]] = None
 _current_project_id: Optional[str] = None
 
@@ -669,20 +803,25 @@ def load_project_settings(project_id: str) -> dict[str, Any]:
 
     if not webapp_url:
         logger.warning("WEBAPP_API_URL not set, using DEFAULT_AGENT_SETTINGS")
-        _settings = DEFAULT_AGENT_SETTINGS.copy()
+        settings = DEFAULT_AGENT_SETTINGS.copy()
     else:
         try:
-            _settings = fetch_agent_settings(project_id, webapp_url)
-            logger.info(f"Loaded {len(_settings)} agent settings from API for project {project_id}")
+            settings = fetch_agent_settings(project_id, webapp_url)
+            logger.info(f"Loaded {len(settings)} agent settings from API for project {project_id}")
         except Exception as e:
             logger.error(f"Failed to fetch agent settings for project {project_id}: {e}")
             logger.warning("Falling back to DEFAULT_AGENT_SETTINGS")
-            _settings = DEFAULT_AGENT_SETTINGS.copy()
+            settings = DEFAULT_AGENT_SETTINGS.copy()
 
-    _current_project_id = project_id
     # Memory governor (Part 3): scale concurrency to RAM available this turn.
-    _settings = apply_memory_governor(_settings)
-    return _settings
+    settings = apply_memory_governor(settings)
+
+    # PRIMARY: bind to this asyncio task so concurrent sessions stay isolated.
+    _settings_ctx.set(settings)
+    # FALLBACK: last-loaded snapshot for out-of-task readers + test compatibility.
+    _settings = settings
+    _current_project_id = project_id
+    return settings
 
 
 def get_setting(key: str, default: Any = None) -> Any:
@@ -699,6 +838,43 @@ def get_setting(key: str, default: Any = None) -> Any:
     return get_settings().get(key, default)
 
 
+_SCOPE_DOMAIN_CHARSET = re.compile(r'^[a-z0-9.-]+$')
+
+
+def target_scope_domains() -> list[str]:
+    """Every domain this project is authorized to touch, whatever its target mode.
+
+    Both agent guardrails used to read TARGET_DOMAIN alone. A Domain-batch project
+    leaves that empty and keeps its scope in DOMAIN_BATCH_GROUPS, so the soft
+    guardrail returned early ("nothing to check") and the hard guardrail's
+    `if not ip_mode and target_domain` was false: BOTH silently disarmed on exactly
+    the projects with the most targets. This is the single source of scope for them.
+
+    Returns [] only for a genuinely unconfigured project or IP mode. Callers must
+    treat an EMPTY list in batch mode as a refusal, never as "nothing to check".
+    """
+    if get_setting('IP_MODE', False):
+        return []
+
+    if get_setting('DOMAIN_BATCH_MODE', False):
+        groups = get_setting('DOMAIN_BATCH_GROUPS', []) or []
+        roots: list[str] = []
+        if isinstance(groups, list):
+            for entry in groups:
+                if not isinstance(entry, dict):
+                    continue
+                root = str(entry.get('rootDomain') or '').strip().lower()
+                # Same charset rule as the recon and orchestrator parsers: drop
+                # rather than repair, so a hand-edited row cannot smuggle a target.
+                if root and _SCOPE_DOMAIN_CHARSET.match(root) and '..' not in root:
+                    if root not in roots:
+                        roots.append(root)
+        return roots
+
+    domain = (get_setting('TARGET_DOMAIN', '') or '').strip()
+    return [domain] if domain else []
+
+
 def reload_settings(project_id: Optional[str] = None) -> dict[str, Any]:
     """Force reload of settings for a project."""
     global _settings, _current_project_id
@@ -707,6 +883,7 @@ def reload_settings(project_id: Optional[str] = None) -> dict[str, Any]:
         return load_project_settings(project_id)
     _settings = None
     _current_project_id = None
+    _settings_ctx.set(None)
     return get_settings()
 
 

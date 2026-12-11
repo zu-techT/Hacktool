@@ -1,14 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserAccess } from '@/lib/session'
 import prisma from '@/lib/prisma'
 
 interface RouteParams {
   params: Promise<{ id: string; skillId: string }>
 }
 
-// GET /api/users/[id]/chat-skills/[skillId] — Full skill with content (for download)
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+// GET /api/users/[id]/chat-skills/[skillId] - Full skill with content (for download)
+export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, skillId } = await params
+    const __denied = await requireUserAccess(request, id)
+    if (__denied) return __denied
 
     const skill = await prisma.userChatSkill.findFirst({
       where: { id: skillId, userId: id },
@@ -28,10 +31,12 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
   }
 }
 
-// PUT /api/users/[id]/chat-skills/[skillId] — Update name, description, category, or content
+// PUT /api/users/[id]/chat-skills/[skillId] - Update name, description, category, or content
 export async function PUT(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, skillId } = await params
+    const __denied = await requireUserAccess(request, id)
+    if (__denied) return __denied
     const body = await request.json()
 
     const existing = await prisma.userChatSkill.findFirst({
@@ -95,10 +100,12 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
   }
 }
 
-// DELETE /api/users/[id]/chat-skills/[skillId] — Delete skill
-export async function DELETE(_request: NextRequest, { params }: RouteParams) {
+// DELETE /api/users/[id]/chat-skills/[skillId] - Delete skill
+export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, skillId } = await params
+    const __denied = await requireUserAccess(request, id)
+    if (__denied) return __denied
 
     const existing = await prisma.userChatSkill.findFirst({
       where: { id: skillId, userId: id },

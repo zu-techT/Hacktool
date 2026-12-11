@@ -74,8 +74,10 @@ from recon.partial_recon_modules.parameter_discovery import (
 from recon.partial_recon_modules.endpoint_ai_classification import run_endpoint_ai_classifier
 from recon.partial_recon_modules.ai_surface_recon import run_ai_surface_recon as run_ai_surface_partial
 from recon.partial_recon_modules.js_analysis import run_jsrecon
+from recon.partial_recon_modules.supply_chain import run_supply_chain
 from recon.partial_recon_modules.graphql_scanning import run_graphqlscan
 from recon.partial_recon_modules.cache_scanning import run_webcachepoison
+from recon.partial_recon_modules.origin_enrichment import run_origin_discovery
 from recon.partial_recon_modules.vulnerability_scanning import (
     run_nuclei,
     run_security_checks_partial,
@@ -108,6 +110,21 @@ def load_config() -> dict:
 def main():
     config = load_config()
     tool_id = config.get("tool_id", "")
+
+    # Every partial-recon tool reads its inputs from the graph and writes results
+    # back, so a broken /app/graph_db bind mount is fatal. Fail here with one
+    # actionable line instead of deep inside a tool with a bare
+    # "cannot import name 'Neo4jClient' from 'graph_db' (unknown location)".
+    from recon.graph_db_preflight import require_graph_db
+    require_graph_db("Partial Recon")
+
+    # HTTP traffic capture (Phase 1): configure capture-proxy routing for partial
+    # recon too (each partial job is a fresh process, so it must configure itself).
+    try:
+        from helpers.proxy_routing import configure as _configure_capture_routing
+        _configure_capture_routing(config)
+    except Exception as _cap_err:
+        print(f"[!][capture] partial-recon routing not configured: {_cap_err}")
 
     print(f"[*][Partial Recon] Starting partial recon for tool: {tool_id}")
     print(f"[*][Partial Recon] Timestamp: {datetime.now().isoformat()}")
@@ -146,6 +163,8 @@ def main():
         run_ai_surface_partial(config)
     elif tool_id == "JsRecon":
         run_jsrecon(config)
+    elif tool_id == "SupplyChainRecon":
+        run_supply_chain(config)
     elif tool_id == "GraphqlScan":
         run_graphqlscan(config)
     elif tool_id == "Nuclei":
@@ -166,6 +185,8 @@ def main():
         run_uncover(config)
     elif tool_id == "OsintEnrichment":
         run_osint_enrichment(config)
+    elif tool_id == "OriginDiscovery":
+        run_origin_discovery(config)
     else:
         print(f"[!][Partial Recon] Unknown tool_id: {tool_id}")
         sys.exit(1)

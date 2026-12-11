@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { Prisma } from '@prisma/client'
 import prisma from '@/lib/prisma'
-import { getSession } from '@/app/api/graph/neo4j'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { clearProjectGraph, restoreGraph } from '@/lib/graphRestore'
+import { requireEffectiveUser } from '@/lib/access'
 import JSZip from 'jszip'
 import { randomUUID } from 'crypto'
 import { writeFileSync, mkdirSync, existsSync } from 'fs'
 import path from 'path'
+import { safeBasename } from '@/lib/safePath'
 import { orchestratorFetch } from '@/lib/orchestrator'
+import { envelopeForKind } from '@/lib/jobQueue'
 
 export const maxDuration = 300
 
@@ -102,16 +107,12 @@ interface ExportedRelationship {
 
 export async function POST(request: NextRequest) {
   try {
-    const userId = request.nextUrl.searchParams.get('userId')
-    if (!userId) {
-      return NextResponse.json({ error: 'userId query parameter is required' }, { status: 400 })
-    }
-
-    // Verify user exists
-    const user = await prisma.user.findUnique({ where: { id: userId } })
-    if (!user) {
-      return NextResponse.json({ error: 'User not found' }, { status: 404 })
-    }
+    // The imported project is created under the caller's EFFECTIVE user; the
+    // client-supplied ?userId is ignored so a caller cannot import a project into
+    // another user's account.
+    const eff = await requireEffectiveUser()
+    if (eff instanceof NextResponse) return eff
+    const userId = eff.userId
 
     // Parse uploaded ZIP
     const formData = await request.formData()
@@ -120,8 +121,46 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'No file uploaded' }, { status: 400 })
     }
 
+    // D10: zip-bomb defense. Cap the upload size, the total DECLARED uncompressed
+    // size, and the entry count BEFORE decompressing any entry, so a small crafted
+    // archive cannot inflate to tens of GB and OOM-kill the webapp (mem_limit 1g).
+    // Caps are sized generously off the real export shape (tens of MB uncompressed)
+    // and env-overridable.
+    const MAX_UPLOAD_BYTES = parseInt(process.env.PROJECT_IMPORT_MAX_UPLOAD_BYTES || '', 10) || 100 * 1024 * 1024
+    const MAX_UNCOMPRESSED_BYTES = parseInt(process.env.PROJECT_IMPORT_MAX_UNCOMPRESSED_BYTES || '', 10) || 500 * 1024 * 1024
+    const MAX_ENTRIES = parseInt(process.env.PROJECT_IMPORT_MAX_ENTRIES || '', 10) || 5000
+
+    if (file.size > MAX_UPLOAD_BYTES) {
+      return NextResponse.json(
+        { error: `Upload too large (${file.size} bytes; max ${MAX_UPLOAD_BYTES})` },
+        { status: 413 }
+      )
+    }
+
     const arrayBuffer = await file.arrayBuffer()
     const zip = await JSZip.loadAsync(arrayBuffer)
+
+    // Enforce entry-count + total declared uncompressed size from the central
+    // directory (available without decompressing).
+    let entryCount = 0
+    let declaredUncompressed = 0
+    zip.forEach((_path, entry) => {
+      entryCount += 1
+      const sz = (entry as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize
+      if (typeof sz === 'number' && sz > 0) declaredUncompressed += sz
+    })
+    if (entryCount > MAX_ENTRIES) {
+      return NextResponse.json(
+        { error: `Archive has too many entries (${entryCount}; max ${MAX_ENTRIES})` },
+        { status: 400 }
+      )
+    }
+    if (declaredUncompressed > MAX_UNCOMPRESSED_BYTES) {
+      return NextResponse.json(
+        { error: `Archive decompresses too large (${declaredUncompressed} bytes; max ${MAX_UNCOMPRESSED_BYTES})` },
+        { status: 400 }
+      )
+    }
 
     // Read and validate manifest
     const manifestFile = zip.file('manifest.json')
@@ -250,18 +289,26 @@ export async function POST(request: NextRequest) {
         }
 
         for (const rm of reportMeta) {
+          // The filename comes from the attacker-controllable import archive.
+          // Reject anything that is not a plain basename so a crafted
+          // `../../../app/evil.html` cannot escape REPORT_OUTPUT_PATH.
+          const safeName = safeBasename(rm.filename)
+          if (!safeName) {
+            console.warn('Skipping report with unsafe filename during import:', rm.filename)
+            continue
+          }
           const htmlFile = zip.file(`reports/${rm.filename}`)
           if (!htmlFile) continue
 
           const htmlContent = await htmlFile.async('nodebuffer')
-          const filePath = path.join(REPORT_OUTPUT_PATH, rm.filename)
+          const filePath = path.join(REPORT_OUTPUT_PATH, safeName)
           writeFileSync(filePath, htmlContent)
 
           await prisma.report.create({
             data: {
               projectId: newProject.id,
               title: rm.title,
-              filename: rm.filename,
+              filename: safeName,
               filePath,
               fileSize: htmlContent.length,
               format: rm.format || 'html',
@@ -288,6 +335,130 @@ export async function POST(request: NextRequest) {
       (stats as Record<string, number>).userPresets = presets.length
     }
 
+    // Import Scan Timeline history (plan Section 9). Ids are regenerated and
+    // everything is re-owned under the effective user + the new project, so an
+    // import can never resurrect another project's rows or ids.
+    const versionIdMap = new Map<string, string>()
+    const scheduleIdMap = new Map<string, string>()
+    const versionsFile = zip.file('timeline/versions.json')
+    if (versionsFile) {
+      const versions: Array<Record<string, unknown>> = JSON.parse(await versionsFile.async('text'))
+      // "exactly one current version per project" is the model's core invariant and
+      // the archive is untrusted input, so it is enforced here rather than trusted:
+      // the highest-seq flagged row wins and every other flag is dropped.
+      const currentSeq = versions
+        .filter(v => v.isCurrent)
+        .reduce<number | null>((top, v) => Math.max(top ?? -Infinity, Number(v.seq ?? 0)), null)
+      let currentTaken = false
+      for (const v of versions) {
+        const isCurrent = !currentTaken && Boolean(v.isCurrent) && Number(v.seq ?? 0) === currentSeq
+        if (isCurrent) currentTaken = true
+        const created = await prisma.scanVersion.create({
+          data: {
+            projectId: newProject.id,
+            seq: Number(v.seq ?? 1),
+            label: String(v.label ?? ''),
+            isCurrent,
+            pinned: Boolean(v.pinned),
+            nodeCount: v.nodeCount === null || v.nodeCount === undefined ? null : Number(v.nodeCount),
+            linkCount: v.linkCount === null || v.linkCount === undefined ? null : Number(v.linkCount),
+            summary: (v.summary ?? undefined) as never,
+            snapshot: typeof v.snapshotBase64 === 'string' && v.snapshotBase64
+              ? new Uint8Array(Buffer.from(v.snapshotBase64, 'base64'))
+              : null,
+          },
+          select: { id: true },
+        })
+        versionIdMap.set(String(v.id), created.id)
+        ;(stats as Record<string, number>).scanVersions =
+          ((stats as Record<string, number>).scanVersions ?? 0) + 1
+      }
+    }
+
+    const schedulesFile = zip.file('timeline/schedules.json')
+    if (schedulesFile) {
+      const schedules: Array<Record<string, unknown>> = JSON.parse(await schedulesFile.async('text'))
+      for (const sc of schedules) {
+        const created = await prisma.scanSchedule.create({
+          data: {
+            projectId: newProject.id,
+            userId,
+            label: String(sc.label ?? ''),
+            mode: String(sc.mode ?? 'once'),
+            runAt: sc.runAt ? new Date(sc.runAt as string) : null,
+            intervalMinutes: sc.intervalMinutes === null || sc.intervalMinutes === undefined
+              ? null : Number(sc.intervalMinutes),
+            cronExpr: sc.cronExpr ? String(sc.cronExpr) : null,
+            scanMode: String(sc.scanMode ?? 'new'),
+            // An imported schedule arrives DISABLED: importing a project must never
+            // silently start scanning someone's target on the old cadence.
+            enabled: false,
+            nextRunAt: null,
+            lastRunAt: sc.lastRunAt ? new Date(sc.lastRunAt as string) : null,
+            estimatedEnvelopeBytes: sc.estimatedEnvelopeBytes
+              ? BigInt(String(sc.estimatedEnvelopeBytes))
+              : null,
+          },
+          select: { id: true },
+        })
+        scheduleIdMap.set(String(sc.id), created.id)
+        ;(stats as Record<string, number>).scanSchedules =
+          ((stats as Record<string, number>).scanSchedules ?? 0) + 1
+      }
+    }
+
+    const jobsFile = zip.file('timeline/jobs.json')
+    if (jobsFile) {
+      const jobs: Array<Record<string, unknown>> = JSON.parse(await jobsFile.async('text'))
+      for (const j of jobs) {
+        await prisma.scanJob.create({
+          data: {
+            projectId: newProject.id,
+            versionId: j.versionId ? versionIdMap.get(String(j.versionId)) ?? null : null,
+            scheduleId: j.scheduleId ? scheduleIdMap.get(String(j.scheduleId)) ?? null : null,
+            trigger: String(j.trigger ?? 'manual'),
+            mode: j.mode ? String(j.mode) : null,
+            // A run that was in flight in the source project is not running here.
+            status: j.status === 'running' || j.status === 'queued' ? 'canceled' : String(j.status ?? 'completed'),
+            initiatedByUserId: userId,
+            startedAt: j.startedAt ? new Date(j.startedAt as string) : null,
+            finishedAt: j.finishedAt ? new Date(j.finishedAt as string) : null,
+            ramReason: j.ramReason ? String(j.ramReason) : null,
+            nodeCount: j.nodeCount === null || j.nodeCount === undefined ? null : Number(j.nodeCount),
+          },
+        })
+        ;(stats as Record<string, number>).scanJobs =
+          ((stats as Record<string, number>).scanJobs ?? 0) + 1
+      }
+    }
+
+    // C-8: JobQueue rows are excluded from export, so a normal archive has none.
+    // But if a future/hand-crafted archive carries them, they MUST import as
+    // 'canceled' - an imported archive must never auto-start scans against a
+    // freshly created project, and a non-transactional import must not leave any
+    // dispatchable row behind.
+    const jobQueueFile = zip.file('timeline/job-queue.json')
+    if (jobQueueFile) {
+      const rows: Array<Record<string, unknown>> = JSON.parse(await jobQueueFile.async('text'))
+      for (const r of rows) {
+        const kind = String(r.kind ?? 'full_recon')
+        await prisma.jobQueue.create({
+          data: {
+            projectId: newProject.id,
+            userId,
+            kind,
+            payload: (r.payload && typeof r.payload === 'object' ? r.payload : {}) as Prisma.InputJsonValue,
+            settingsHash: '',
+            envelopeBytes: BigInt(envelopeForKind(kind)),
+            status: 'canceled', // NEVER queued/running on import
+            finishedAt: new Date(),
+          },
+        })
+        ;(stats as Record<string, number>).jobQueue =
+          ((stats as Record<string, number>).jobQueue ?? 0) + 1
+      }
+    }
+
     // Import Neo4j data
     const nodesFile = zip.file('neo4j/nodes.json')
     const relsFile = zip.file('neo4j/relationships.json')
@@ -299,116 +470,27 @@ export async function POST(request: NextRequest) {
         : []
 
       if (nodes.length > 0) {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           // Clear any existing data for the new project ID (safety)
-          await session.run(
-            'MATCH (n {project_id: $pid}) DETACH DELETE n',
-            { pid: newProject.id }
-          )
+          await clearProjectGraph(session, newProject.id)
 
           // Also clear the original project's Neo4j data to prevent duplicates.
           // With global unique constraints, nodes from the old project would conflict
           // or create stale relationships pointing to orphaned unconstrained nodes.
           if (_oldProjectId && _oldProjectId !== newProject.id) {
-            await session.run(
-              'MATCH (n {project_id: $pid}) DETACH DELETE n',
-              { pid: _oldProjectId }
-            )
+            await clearProjectGraph(session, _oldProjectId)
           }
 
-          // Query unique constraints so we can MERGE instead of CREATE
-          // for labels that have them (avoids IndexEntryConflictException)
-          const constraintResult = await session.run(
-            `SHOW CONSTRAINTS YIELD labelsOrTypes, properties, type
-             WHERE type = 'UNIQUENESS'
-             RETURN labelsOrTypes[0] AS label, properties`
-          )
-          const uniqueKeyMap = new Map<string, string[]>()
-          for (const record of constraintResult.records) {
-            const label = record.get('label') as string
-            const props = record.get('properties') as string[]
-            uniqueKeyMap.set(label, props)
-          }
-
-          // Remap user_id and project_id in node properties, add _exportId
-          const remappedNodes = nodes.map(node => ({
-            labels: node.labels,
-            properties: {
-              ...node.properties,
-              user_id: userId,
-              project_id: newProject.id,
-              _exportId: node._exportId,
-            },
-          }))
-
-          // Group nodes by primary label to apply correct merge strategy
-          const nodesByLabel = new Map<string, typeof remappedNodes>()
-          for (const node of remappedNodes) {
-            const primaryLabel = node.labels[0] || '__no_label__'
-            if (!nodesByLabel.has(primaryLabel)) {
-              nodesByLabel.set(primaryLabel, [])
-            }
-            nodesByLabel.get(primaryLabel)!.push(node)
-          }
-
-          // Create/merge nodes per label group
-          const NODE_BATCH_SIZE = 500
-          for (const [label, labelNodes] of nodesByLabel) {
-            // Check if this label (or any label on nodes in this group) has a unique constraint
-            const uniqueKeys = uniqueKeyMap.get(label)
-
-            for (let i = 0; i < labelNodes.length; i += NODE_BATCH_SIZE) {
-              const batch = labelNodes.slice(i, i + NODE_BATCH_SIZE)
-
-              if (uniqueKeys && uniqueKeys.length > 0) {
-                // Has unique constraint — use MERGE to avoid conflict
-                // Build identity expression from constraint keys
-                const identExpr = uniqueKeys
-                  .map(k => `\`${k}\`: node.properties.\`${k}\``)
-                  .join(', ')
-
-                await session.run(
-                  `UNWIND $nodes AS node
-                   CALL apoc.merge.node(node.labels, {${identExpr}}, node.properties, node.properties) YIELD node AS n
-                   RETURN count(n)`,
-                  { nodes: batch }
-                )
-              } else {
-                // No unique constraint — safe to CREATE
-                await session.run(
-                  `UNWIND $nodes AS node
-                   CALL apoc.create.node(node.labels, node.properties) YIELD node AS n
-                   RETURN count(n)`,
-                  { nodes: batch }
-                )
-              }
-            }
-          }
-          stats.neo4jNodes = nodes.length
-
-          // Create relationships using _exportId references
-          if (relationships.length > 0) {
-            const REL_BATCH_SIZE = 500
-            for (let i = 0; i < relationships.length; i += REL_BATCH_SIZE) {
-              const batch = relationships.slice(i, i + REL_BATCH_SIZE)
-              await session.run(
-                `UNWIND $rels AS rel
-                 MATCH (a {_exportId: rel.startExportId, project_id: $pid})
-                 MATCH (b {_exportId: rel.endExportId, project_id: $pid})
-                 CALL apoc.create.relationship(a, rel.type, rel.properties, b) YIELD rel AS r
-                 RETURN count(r)`,
-                { rels: batch, pid: newProject.id }
-              )
-            }
-            stats.neo4jRelationships = relationships.length
-          }
-
-          // Clean up temporary _exportId property
-          await session.run(
-            'MATCH (n {project_id: $pid}) WHERE n._exportId IS NOT NULL REMOVE n._exportId',
-            { pid: newProject.id }
-          )
+          // Shared with Scan Timeline version activation (lib/graphRestore.ts):
+          // same MERGE-vs-CREATE-by-constraint, batching and _exportId wiring.
+          // Nodes are re-owned under the importing user and the new project.
+          const restored = await restoreGraph(session, nodes, relationships, {
+            projectId: newProject.id,
+            userId,
+          })
+          stats.neo4jNodes = restored.nodes
+          stats.neo4jRelationships = restored.relationships
         } finally {
           await session.close()
         }

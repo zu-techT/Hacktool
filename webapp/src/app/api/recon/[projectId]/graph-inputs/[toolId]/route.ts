@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { guardProject } from '@/lib/access'
 import prisma from '@/lib/prisma'
-import { getSession } from '@/app/api/graph/neo4j'
+import { getGraphSession } from '@/app/api/graph/neo4j'
 
 interface RouteParams {
   params: Promise<{ projectId: string; toolId: string }>
@@ -9,6 +10,8 @@ interface RouteParams {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId, toolId } = await params
+    const __denied = await guardProject(projectId)
+    if (__denied) return __denied
 
     // Get project to know user_id and fallback domain
     const project = await prisma.project.findUnique({
@@ -23,7 +26,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     // Query Neo4j directly for graph inputs
     if (toolId === 'SubdomainDiscovery') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -52,7 +55,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Naabu' || toolId === 'Masscan') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -88,7 +91,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Nmap') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -127,7 +130,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Katana') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -161,7 +164,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'ZapAjaxSpider') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -198,7 +201,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Hakrawler') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -232,7 +235,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Jsluice') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -264,9 +267,11 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       }
     }
 
-    else if (toolId === 'JsRecon') {
+    // SupplyChainRecon consumes the same graph inputs as JsRecon (BaseURLs +
+    // Endpoints); it re-uses the JS-recon fetch to harvest packages.
+    else if (toolId === 'JsRecon' || toolId === 'SupplyChainRecon') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -298,13 +303,13 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
           await session.close()
         }
       } catch (err) {
-        console.warn('Neo4j query failed for JsRecon graph-inputs, falling back to settings:', err)
+        console.warn(`Neo4j query failed for ${toolId} graph-inputs, falling back to settings:`, err)
       }
     }
 
     else if (toolId === 'Gau') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -336,7 +341,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'ParamSpider') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -368,7 +373,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Arjun') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -405,7 +410,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'EndpointAiClassifier') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -445,7 +450,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Ffuf') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -479,7 +484,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Kiterunner') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -513,7 +518,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'SecurityChecks') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -555,7 +560,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Httpx') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -601,7 +606,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Nuclei') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -641,7 +646,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'GraphqlScan') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -682,7 +687,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'WebCachePoison') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -720,7 +725,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Shodan') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -756,7 +761,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Urlscan') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -785,7 +790,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'Uncover') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -814,7 +819,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'OsintEnrichment') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -850,7 +855,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'VhostSni') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -900,7 +905,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'SubdomainTakeover') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -937,7 +942,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     else if (toolId === 'AiSurfaceRecon') {
       try {
-        const session = getSession()
+        const session = getGraphSession()
         try {
           const result = await session.run(
             `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
@@ -978,6 +983,49 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
         }
       } catch (err) {
         console.warn('Neo4j query failed for AiSurfaceRecon graph-inputs, falling back to settings:', err)
+      }
+    }
+
+    else if (toolId === 'OriginDiscovery') {
+      // Origin Discovery needs CDN-FRONTED hosts (from a prior HTTP probe), not
+      // just any subdomain. Return frontedCount so the modal can block a run with
+      // nothing to unmask (G7). Fronted = resolves to a CDN IP, or its BaseURL is
+      // CDN-flagged / carries a favicon hash.
+      try {
+        const session = getGraphSession()
+        try {
+          const result = await session.run(
+            `OPTIONAL MATCH (d:Domain {user_id: $uid, project_id: $pid})
+             OPTIONAL MATCH (d)-[:HAS_SUBDOMAIN]->(s:Subdomain)
+             WITH d, collect(DISTINCT s.name) AS subdomains
+             OPTIONAL MATCH (fs:Subdomain {user_id: $uid, project_id: $pid})
+             WHERE EXISTS { (fs)-[:RESOLVES_TO]->(ci:IP) WHERE ci.is_cdn = true }
+                OR EXISTS { (fs)-[:HAS_BASEURL]->(:BaseURL)-[:HAS_ENDPOINT]->(ep:Endpoint)
+                            WHERE ep.is_cdn = true OR ep.favicon_hash IS NOT NULL }
+             WITH d, subdomains, count(DISTINCT fs) AS frontedCount
+             RETURN d.name AS domain, subdomains, size(subdomains) AS subCount, frontedCount`,
+            { uid: project.userId, pid: projectId }
+          )
+          const record = result.records[0]
+          const domain = record?.get('domain') || null
+          const subdomains: string[] = record?.get('subdomains') || []
+          const subCount = record?.get('subCount')?.toNumber?.() ?? record?.get('subCount') ?? 0
+          const frontedCount = record?.get('frontedCount')?.toNumber?.() ?? record?.get('frontedCount') ?? 0
+
+          if (domain) {
+            return NextResponse.json({
+              domain,
+              existing_subdomains: subdomains,
+              existing_subdomains_count: subCount,
+              fronted_count: frontedCount,
+              source: 'graph',
+            })
+          }
+        } finally {
+          await session.close()
+        }
+      } catch (err) {
+        console.warn('Neo4j query failed for OriginDiscovery graph-inputs, falling back to settings:', err)
       }
     }
 

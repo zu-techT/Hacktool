@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { rowCap } from '../rowCap'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -20,15 +23,17 @@ const SUPPLY_CHAIN_FINDING_TYPES = [
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     const result = await session.run(
       `MATCH (j:JsReconFinding {project_id: $pid})
-       WHERE j.finding_type IN $types
+       WHERE j.finding_type IN $types AND ${notMuted('j')}
        OPTIONAL MATCH (bu:BaseURL)-[:HAS_JS_FILE]->(parent:JsReconFinding {finding_type: 'js_file'})-[:HAS_JS_FINDING]->(j)
        OPTIONAL MATCH (buDirect:BaseURL)-[:HAS_JS_FILE]->(j)
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
@@ -46,19 +51,20 @@ export async function GET(request: NextRequest) {
               j.evidence            AS evidence,
               j.source_url          AS sourceUrl,
               j.base_url            AS baseUrlProp,
-              j.name                AS packageName,
-              j.version             AS version,
+              coalesce(j.package_name, j.name)       AS packageName,
+              coalesce(j.package_version, j.version) AS version,
               j.cloud_provider      AS cloudProvider,
               j.cloud_asset_type    AS cloudAssetType,
               j.discovered_at       AS discoveredAt,
               baseurl.url           AS baseUrl,
               subdomain             AS subdomain,
-              parent.source_url     AS parentJsUrl
+              parent.source_url     AS parentJsUrl,
+              j.updated_at          AS updatedAt
        ORDER BY
          CASE j.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1
            WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
          j.finding_type
-       LIMIT 500`,
+       LIMIT ${rowCap()}`,
       { pid: projectId, types: SUPPLY_CHAIN_FINDING_TYPES }
     )
 
@@ -80,6 +86,7 @@ export async function GET(request: NextRequest) {
       baseUrl: (r.get('baseUrl') as string | null) ?? r.get('baseUrlProp') as string | null,
       subdomain: r.get('subdomain') as string | null,
       parentJsUrl: r.get('parentJsUrl') as string | null,
+      updatedAt: r.get('updatedAt') ?? null,
     }))
 
     const byType: Record<string, number> = {}

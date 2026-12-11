@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -8,11 +9,13 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // Q1: Exposed services
     const svcResult = await session.run(
@@ -65,7 +68,7 @@ export async function GET(request: NextRequest) {
       count: toNum(r.get('count')),
     }))
 
-    // Q5: Security headers — actual headers from graph grouped by is_security_header
+    // Q5: Security headers - actual headers from graph grouped by is_security_header
     const secHdrResult = await session.run(
       `MATCH (:BaseURL {project_id: $pid})-[:HAS_HEADER]->(h:Header)
        RETURN h.name AS name,

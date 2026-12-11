@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/app/api/graph/neo4j'
+import { guardProject } from '@/lib/access'
+import { getGraphSession } from '@/app/api/graph/neo4j'
+import { notMuted } from '@/lib/graphMute'
 import {
   extractSpfRecord,
   isSpfStrict,
@@ -25,11 +27,13 @@ const DNS_VULN_TYPES = [
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
+  const __denied = await guardProject(projectId || '')
+  if (__denied) return __denied
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
 
-  const session = getSession()
+  const session = getGraphSession()
   try {
     // DNS records attach to Subdomain (not Domain) in domain_mixin.
     // For the apex Domain's DNS records, find the Subdomain with the same name as the Domain.
@@ -38,7 +42,8 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (d)-[:HAS_SUBDOMAIN]->(apex:Subdomain {name: d.name})
        OPTIONAL MATCH (apex)-[:HAS_DNS_RECORD]->(dns:DNSRecord)
        OPTIONAL MATCH (d)-[:HAS_VULNERABILITY]->(v:Vulnerability)
-         WHERE v.type IN $dnsTypes OR v.vulnerability_type IN $dnsTypes OR v.name IN $dnsTypes
+         WHERE (v.type IN $dnsTypes OR v.vulnerability_type IN $dnsTypes OR v.name IN $dnsTypes)
+           AND ${notMuted('v')}
        WITH d,
             collect(DISTINCT CASE WHEN dns.type = 'MX'  THEN dns.value END) AS mxVals,
             collect(DISTINCT CASE WHEN dns.type = 'NS'  THEN dns.value END) AS nsVals,
@@ -62,7 +67,8 @@ export async function GET(request: NextRequest) {
               [x IN nsVals  WHERE x IS NOT NULL]  AS nsRecords,
               [x IN txtVals WHERE x IS NOT NULL]  AS txtRecords,
               [x IN soaVals WHERE x IS NOT NULL]  AS soaRecords,
-              [x IN vulnTagsRaw WHERE x IS NOT NULL] AS vulnTags
+              [x IN vulnTagsRaw WHERE x IS NOT NULL] AS vulnTags,
+              d.updated_at                        AS updatedAt
        ORDER BY d.name`,
       { pid: projectId, dnsTypes: DNS_VULN_TYPES }
     )
@@ -123,6 +129,7 @@ export async function GET(request: NextRequest) {
         spfMissing,
         dmarcMissing,
         dnssecMissing,
+        updatedAt: (r.get('updatedAt') ?? null) as unknown,
       }
     })
 
