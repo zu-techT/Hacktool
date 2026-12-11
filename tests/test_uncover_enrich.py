@@ -144,16 +144,42 @@ class TestBuildQueries(unittest.TestCase):
         self.assertEqual(queries, ['example.com'])
 
     def test_with_whois_org(self):
-        queries = _build_queries('example.com', {'_WHOIS_ORG': 'Example Inc.'})
-        self.assertEqual(len(queries), 2)
-        self.assertIn('ssl:"Example Inc."', queries)
+        # The group's org is passed in, never read back from shared settings
+        # where an earlier group's org would linger.
+        queries = _build_queries('example.com', {'_WHOIS_ORG': 'Other Group Inc.'}, 'Example Inc.')
+        self.assertEqual(queries, ['example.com', 'ssl:"Example Inc."'])
 
     def test_skips_na_org(self):
-        queries = _build_queries('example.com', {'_WHOIS_ORG': 'N/A'})
+        queries = _build_queries('example.com', {}, 'N/A')
         self.assertEqual(len(queries), 1)
 
 
 class TestMergeIntoPipeline(unittest.TestCase):
+    """Uncover's names pass merge_discovered_hostnames' gates (ad8dc605), which
+    resolve each one (socket.getaddrinfo) and probe its zone for wildcard DNS
+    (wildcard_control._query). Both are answered here: through the machine's
+    own resolver, a LAN resolver that answers "new.example.com.<search domain>"
+    with its private address made these tests drop every name. Every other
+    name is unresolvable, which the gate admits (it cannot be an internal pivot)."""
+
+    ADDRESSES = {"internal.example.com": "10.0.0.5"}
+
+    def setUp(self):
+        import socket
+        from recon.helpers import circuit_breaker, wildcard_control
+
+        def getaddrinfo(host, *_a, **_k):
+            if host in self.ADDRESSES:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (self.ADDRESSES[host], 0))]
+            raise socket.gaierror(socket.EAI_NONAME, "unknown name")
+
+        # The resolve and wildcard answers are cached per run.
+        circuit_breaker.reset_registry()
+        self.addCleanup(circuit_breaker.reset_registry)
+        for stub in (patch("socket.getaddrinfo", side_effect=getaddrinfo),
+                     patch.object(wildcard_control, "_query", return_value=("nx", []))):
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def test_merge_new_subdomains(self):
         combined = {"dns": {"subdomains": {}}, "domain": "example.com"}
@@ -182,7 +208,17 @@ class TestMergeIntoPipeline(unittest.TestCase):
             "ip_ports": {},
         }
         count = merge_uncover_into_pipeline(combined, uncover_data, "example.com")
-        self.assertGreater(count, 0)
+        self.assertEqual(count, 1)
+        self.assertEqual(combined["dns"]["subdomains"]["existing.example.com"], {"ips": {"ipv4": []}})
+
+    def test_a_name_resolving_to_a_private_address_leaves_the_payload(self):
+        # update_graph_from_uncover writes every name in the payload as a Subdomain.
+        combined = {"dns": {"subdomains": {}}, "domain": "example.com"}
+        uncover_data = {"hosts": ["internal.example.com", "new.example.com"], "ips": [], "ip_ports": {}}
+        count = merge_uncover_into_pipeline(combined, uncover_data, "example.com")
+        self.assertEqual(count, 1)
+        self.assertEqual(sorted(combined["dns"]["subdomains"]), ["new.example.com"])
+        self.assertEqual(uncover_data["hosts"], ["new.example.com"])
 
     def test_empty_data(self):
         combined = {"dns": {"subdomains": {}}}
@@ -270,6 +306,34 @@ class TestMergeIpMetadata(unittest.TestCase):
         uncover_data = {"hosts": [], "ips": ["1.2.3.4"], "ip_ports": {}}
         merge_uncover_into_pipeline(combined, uncover_data, "example.com")
         self.assertIn("1.2.3.4", combined["metadata"]["expanded_ips"])
+
+
+class TestMergeLogCountsOnlyWhatJoined(unittest.TestCase):
+    """The merge log reported every new IP as merged "into pipeline", also in a
+    group that refused them, and none of them is ever port-scanned (plan 12.17)."""
+
+    @staticmethod
+    def _merge_log(root):
+        import contextlib
+        import io
+        combined = {"domain": root, "dns": {"domain": {}, "subdomains": {}},
+                    "metadata": {"root_domain": root, "org_domain": "example.com",
+                                 "scope_mode": "enumerate", "include_root_domain": False}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            merge_uncover_into_pipeline(combined, {"hosts": [], "ips": ["192.0.2.9"], "ip_ports": {}},
+                                        root, {})
+        return out.getvalue()
+
+    def test_a_group_below_its_org_reports_no_ip_as_merged(self):
+        log = self._merge_log("api.example.com")
+        self.assertIn("not added as targets", log)
+        self.assertNotIn("Merged:", log)
+
+    def test_the_org_group_says_where_its_ips_went(self):
+        log = self._merge_log("example.com")
+        self.assertNotIn("into pipeline", log)
+        self.assertIn("1 new IP(s) join the host scope, not the port scan", log)
 
 
 class TestRunUncoverExpansionIsolated(unittest.TestCase):
@@ -530,6 +594,34 @@ class TestUrlCollection(unittest.TestCase):
         ]
         ips, hosts, ip_ports, urls = _extract_hosts_and_ips(results, 'example.com', {})
         self.assertEqual(urls, [])
+
+
+class TestUncoverDropsRefusedEngines(unittest.TestCase):
+    """A provider whose key a pipeline enricher saw refused earlier in the run."""
+
+    def test_a_refused_provider_is_left_out_and_shodan_falls_back_to_idb(self):
+        from recon.helpers import circuit_breaker as cb
+        cb.get_breaker("shodan:host", label="Shodan", parent="shodan").record(
+            cb.Outcome.FATAL, "401 key rejected")
+        cb.get_breaker("fofa:search", label="FOFA", parent="fofa").record(
+            cb.Outcome.FATAL, "FOFA error -700: key rejected")
+        config, engines = _build_provider_config({
+            'SHODAN_API_KEY': 's', 'FOFA_API_KEY': 'f', 'NETLAS_API_KEY': 'n'})
+        self.assertNotIn('shodan', engines)
+        self.assertNotIn('fofa', engines)
+        self.assertNotIn('shodan', config)
+        self.assertIn('netlas', engines)
+        self.assertIn('shodan-idb', engines)
+        gaps = {g["source"] for g in cb.coverage_report().gaps}
+        self.assertEqual(gaps, {"uncover:shodan", "uncover:fofa"})
+
+    def test_a_paused_but_not_refused_provider_stays(self):
+        from recon.helpers import circuit_breaker as cb
+        breaker = cb.get_breaker("netlas:responses", label="Netlas", parent="netlas")
+        for _ in range(5):
+            breaker.record(cb.Outcome.TRANSIENT, "ReadTimeout")
+        _config, engines = _build_provider_config({'NETLAS_API_KEY': 'n'})
+        self.assertIn('netlas', engines)
 
 
 if __name__ == '__main__':

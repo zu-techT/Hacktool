@@ -1,7 +1,10 @@
 """
 Tests for prompts.base.build_workspace_layout_block().
 
-The block is rendered into every think-step system prompt by think_node.py.
+This builder is NOT on the live path: think_node puts the static
+build_workspace_rules_block() in the cached prefix and the live
+build_uploads_inbox_block() in the uncached suffix (tested in
+test_uploads_inbox_block.py). It shares _list_uploads with the live block.
 Two distinct behaviors to lock in:
 
   1. Always render notes/, tool-outputs/, jobs/ guidance + footer.
@@ -114,10 +117,14 @@ class TestAlwaysRendered(WorkspaceLayoutBase):
         self.assertIn(">60s", out)
         # The "have other work to do" condition
         self.assertIn("OTHER", out)
-        # The don't-spawn list calls out the fast-tool offenders by name
-        for tool in ("tradecraft_lookup", "query_graph", "web_search",
+        # The don't-spawn list calls out the fast-tool offenders by name. The Tradecraft
+        # tools join it only in a run that offers them (test_tradecraft_library_now_prompt.py);
+        # with no library bound here, it names none of them.
+        for tool in ("query_graph", "web_search",
                      "cve_intel", "msf_restart"):
             self.assertIn(tool, out, f"{tool} should be in the don't-spawn list")
+        self.assertNotIn("tradecraft", out)
+        self.assertNotIn("__TRADECRAFT_FAST_TOOLS__", out)
         # The live-progress caveat names the interactive tools
         for tool in ("metasploit_console", "execute_hydra", "kali_shell"):
             self.assertIn(tool, out, f"{tool} should be in the live-progress caveat")

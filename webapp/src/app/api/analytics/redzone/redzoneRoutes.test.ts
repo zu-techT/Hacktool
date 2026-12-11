@@ -9,6 +9,7 @@
  * @vitest-environment node
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest'
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: vi.fn().mockResolvedValue(null) }))
 
 // --- Mock neo4j module BEFORE importing route modules ---
@@ -85,10 +86,11 @@ describe('all red-zone routes', () => {
     ['secrets', secretsRoute.GET],
     ['netInitAccess', netInitAccessRoute.GET],
     ['graphql', graphqlRoute.GET],
-  ])('%s returns 500 when Neo4j throws', async (_, handler) => {
+  ])('%s returns 500 when Neo4j throws, with a fixed message and no raw text', async (_, handler) => {
     shouldThrow = new Error('connection refused')
     const res = await handler(makeRequest('p1'))
     expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'Query failed', code: 'internal_error' })
   })
 
   test.each([
@@ -115,7 +117,7 @@ describe('/api/analytics/redzone/killChain', () => {
     expect(runCalls).toHaveLength(1)
     const c = runCalls[0].cypher
     expect(c).toMatch(/MATCH \(s:Subdomain \{project_id: \$pid\}\)/)
-    expect(c).toMatch(/-\[:RESOLVES_TO\]->\(ip:IP\)/)
+    expect(c).toMatch(/-\[dnsr:RESOLVES_TO\]->\(ip:IP\)\s+WHERE dnsr\.source IS NULL/)
     expect(c).toMatch(/-\[:HAS_PORT\]->\(p:Port\)/)
     expect(c).toMatch(/-\[:RUNS_SERVICE\]->\(svc:Service\)/)
     expect(c).toMatch(/-\[:USES_TECHNOLOGY\]->\(t:Technology\)/)
@@ -233,11 +235,28 @@ describe('/api/analytics/redzone/blastRadius', () => {
 // takeover: source filter + summary
 // ---------------------------------------------------------------------------
 describe('/api/analytics/redzone/takeover', () => {
-  test("Cypher filters Vulnerability by source='takeover_scan'", async () => {
+  test("Cypher reads the takeover scan and item 5's two deleted-service page types", async () => {
     runReturn = []
     await takeoverRoute.GET(makeRequest('p1'))
     const c = runCalls[0].cypher
-    expect(c).toMatch(/MATCH \(v:Vulnerability \{project_id: \$pid, source: 'takeover_scan'\}\)/)
+    expect(c).toMatch(/MATCH \(v:Vulnerability \{project_id: \$pid\}\)/)
+    expect(c).toContain("v.source = 'takeover_scan'")
+    expect(c).toContain("(v.source = 'urlscan_leak' AND v.type = 'takeover_page_seen')")
+    expect(c).toContain("(v.source = 'security_check' AND v.type = 'takeover_error_page')")
+  })
+
+  test('labels who found each row and maps a problem-page outcome onto the verdict scale', async () => {
+    runReturn = [
+      { id: 'a', source: 'takeover_scan', hostname: 'a.example.test', verdict: 'confirmed', provider: 'heroku' },
+      { id: 'b', source: 'urlscan_leak', hostname: 'b.example.test', outcome: 'likely_takeover', provider: 'surge', method: 'live_page' },
+      { id: 'c', source: 'security_check', hostname: 'c.example.test', outcome: 'dangling_dns', provider: 'netlify' },
+    ]
+    const res = await takeoverRoute.GET(makeRequest('p1'))
+    const body = await res.json()
+    expect(body.rows.map((r: { foundBy: string }) => r.foundBy))
+      .toEqual(['takeover scan', 'urlscan history', 'live check'])
+    expect(body.rows.map((r: { verdict: string }) => r.verdict)).toEqual(['confirmed', 'likely', 'manual_review'])
+    expect(body.meta.likely).toBe(1)
   })
 
   test('orders by verdict then confidence DESC', async () => {
@@ -434,8 +453,7 @@ describe('/api/analytics/redzone/secrets', () => {
         { id: 'redis', secretType: 'Redis URL', asset: 'a', location: 'b' },
         { id: 'cloudinary', secretType: 'Cloudinary URL', asset: 'a', location: 'b' },
         { id: 'p12', secretType: 'PKCS12 File', asset: 'a', location: 'b' },
-        // Publishable by design — this one must STAY low, or the tier means
-        // nothing.
+        // Publishable by design: info, below every credential (plan 05.2).
         { id: 'recaptcha', secretType: 'Google reCAPTCHA Key', asset: 'a', location: 'b' },
         { id: 'bucket', secretType: 'S3 Bucket (virtual-hosted)', asset: 'a', location: 'b' },
       ] },
@@ -444,8 +462,58 @@ describe('/api/analytics/redzone/secrets', () => {
     const bySev = Object.fromEntries(body.rows.map((r: { id: string, severity: string }) => [r.id, r.severity]))
     expect(bySev).toEqual({
       ghcred: 'high', redis: 'high', cloudinary: 'high', p12: 'high',
-      recaptcha: 'low', bucket: 'low',
+      recaptcha: 'info', bucket: 'low',
     })
+  })
+
+  test('a key that is public by design is info and flagged, by flag or by name (plan 05.2)', async () => {
+    runReturnFor = [
+      { match: /MATCH \(s:Secret/, rows: [
+        { id: 'flagged', secretType: 'GCP API Key', severity: 'info', publicClientKey: true, origin: 'Secret' },
+        // Written before the flag existed: still stored critical.
+        { id: 'legacy', secretType: 'GCP API Key', severity: 'critical', publicClientKey: null, origin: 'Secret' },
+        { id: 'secret', secretType: 'Stripe Secret Key', severity: 'critical', publicClientKey: false, origin: 'Secret' },
+      ] },
+      { match: /MATCH \(gs:GithubSecret/, rows: [
+        { id: 'gh-pub', secretType: 'Stripe Publishable Key', asset: 'a', location: 'b' },
+      ] },
+    ]
+    const body = await (await secretsRoute.GET(makeRequest('p1'))).json()
+    const byId = Object.fromEntries(body.rows.map((r: { id: string }) => [r.id, r]))
+    expect([byId.flagged.severity, byId.flagged.publicClientKey]).toEqual(['info', true])
+    expect([byId.legacy.severity, byId.legacy.publicClientKey]).toEqual(['info', true])
+    expect([byId.secret.severity, byId.secret.publicClientKey]).toEqual(['critical', false])
+    expect([byId['gh-pub'].severity, byId['gh-pub'].publicClientKey]).toEqual(['info', true])
+    const c = runCalls.find(call => /MATCH \(s:Secret/.test(call.cypher))!.cypher
+    expect(c).toMatch(/s\.public_client_key\s+AS publicClientKey/)
+  })
+
+  test('a TruffleHog credential checked and dead sorts the same under either word (plan 05.8)', async () => {
+    runReturnFor = [
+      { match: /MATCH \(s:Secret/, rows: [] },
+      { match: /MultiscannerFinding/, rows: [
+        { id: 'never', secretType: 'AWS', validationStatus: 'unverified' },
+        { id: 'dead-new', secretType: 'AWS', validationStatus: 'rejected' },
+        { id: 'errored', secretType: 'AWS', validationStatus: 'verify_error' },
+        { id: 'dead-old', secretType: 'AWS', validationStatus: 'unvalidated' },
+      ] },
+    ]
+    const body = await (await secretsRoute.GET(makeRequest('p1'))).json()
+    expect(body.rows.map((r: { id: string }) => r.id)).toEqual(['errored', 'dead-new', 'dead-old', 'never'])
+  })
+
+  test('the explicit validation states sort as they read (plan 05.7)', async () => {
+    // No verdict ranks above a dead key; a legacy 'invalid' keeps its old place.
+    runReturnFor = [
+      { match: /MATCH \(s:Secret/, rows: [
+        { id: 'legacy', secretType: 'API Key', validationStatus: 'invalid', origin: 'Secret' },
+        { id: 'dead', secretType: 'API Key', validationStatus: 'rejected', origin: 'Secret' },
+        { id: 'nocheck', secretType: 'API Key', validationStatus: 'unknown', origin: 'Secret' },
+        { id: 'live', secretType: 'API Key', validationStatus: 'validated', origin: 'Secret' },
+      ] },
+    ]
+    const body = await (await secretsRoute.GET(makeRequest('p1'))).json()
+    expect(body.rows.map((r: { id: string }) => r.id)).toEqual(['live', 'nocheck', 'dead', 'legacy'])
   })
 
   test('a credential the agent USED outranks every scanner finding', async () => {
@@ -552,6 +620,25 @@ describe('/api/analytics/redzone/secrets', () => {
     const js = body.rows.find((r: any) => r.id === 's-js')
     expect(direct.origin).toBe('Secret')
     expect(js.origin).toBe('JsReconFinding')
+  })
+
+  test('a js_recon Secret only TruffleHog found is labelled TruffleHog (JS Recon)', async () => {
+    // A key both engines found keeps js_recon's row and label; only the
+    // TruffleHog-only one changes, and its detection stays machine-readable.
+    runReturnFor = [{ match: /MATCH \(s:Secret/, rows: [
+      { id: 'th', secretType: 'GitHub Token Classic', sourceModule: 'js_recon', detectionMethod: 'trufflehog',
+        validationStatus: 'unknown', origin: 'JsReconFinding' },
+      { id: 'rx', secretType: 'GitHub Token Classic', sourceModule: 'js_recon', detectionMethod: 'regex',
+        validationStatus: 'unknown', origin: 'JsReconFinding' },
+      { id: 'old', secretType: 'GitHub Token Classic', sourceModule: 'js_recon', detectionMethod: null,
+        validationStatus: 'unknown', origin: 'JsReconFinding' },
+    ] }]
+    const body = await (await secretsRoute.GET(makeRequest('p1'))).json()
+    const byId = Object.fromEntries(body.rows.map((r: any) => [r.id, r]))
+    expect(byId.th.sourceModule).toBe('TruffleHog (JS Recon)')
+    expect(byId.th.detectionMethod).toBe('trufflehog')
+    expect(byId.rx.sourceModule).toBe('js_recon')
+    expect(byId.old.sourceModule).toBe('js_recon')
   })
 })
 
@@ -709,5 +796,115 @@ describe('/api/analytics/redzone/graphql', () => {
     expect(r.queriesCount).toBe(42)
     expect(r.mutationsCount).toBe(11)
     expect(r.vulnTypes).toEqual(['graphql_introspection_enabled', 'graphql_graphiql_exposed'])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Node ID: every query that feeds rows projects the id of the node the row is
+// about, and the mapper carries it through. A query that forgets it renders a
+// silent `-` column, so each one is checked, not just the first.
+// ---------------------------------------------------------------------------
+describe('nodeId column', () => {
+  test.each([
+    ['killChain', killChainRoute.GET, 1],
+    ['blastRadius', blastRadiusRoute.GET, 1],
+    ['takeover', takeoverRoute.GET, 1],
+    ['secrets', secretsRoute.GET, 5],
+    ['netInitAccess', netInitAccessRoute.GET, 2],
+    ['graphql', graphqlRoute.GET, 1],
+  ])('%s projects nodeId in every row query', async (_, handler, queries) => {
+    await handler(makeRequest('p1'))
+    expect(runCalls).toHaveLength(queries)
+    for (const call of runCalls) expect(call.cypher).toMatch(/\bAS nodeId\b/)
+  })
+
+  test.each([
+    ['killChain', killChainRoute.GET, [/toString\(id\(tech\)\)\s+AS nodeId/]],
+    ['blastRadius', blastRadiusRoute.GET, [/toString\(id\(t\)\)\s+AS nodeId/]],
+    ['takeover', takeoverRoute.GET, [/toString\(id\(v\)\)\s+AS nodeId/]],
+    ['secrets', secretsRoute.GET, [
+      /toString\(id\(s\)\)\s+AS nodeId/,
+      /toString\(id\(tf\)\)\s+AS nodeId/,
+      /toString\(id\(gs\)\)\s+AS nodeId/,
+      /toString\(id\(gsf\)\)\s+AS nodeId/,
+      /toString\(id\(f\)\)\s+AS nodeId/,
+    ]],
+    ['netInitAccess', netInitAccessRoute.GET, [
+      /toString\(id\(p\)\)\s+AS nodeId/,
+      /count\(DISTINCT v\) WHEN 1 THEN toString\(id\(head\(collect\(v\)\)\)\)/,
+    ]],
+    ['graphql', graphqlRoute.GET, [/toString\(id\(ep\)\)\s+AS nodeId/]],
+  ])('%s anchors each query on the node its row is about', async (_, handler, anchors) => {
+    await handler(makeRequest('p1'))
+    anchors.forEach((re, i) => expect(runCalls[i].cypher).toMatch(re))
+  })
+
+  test('killChain never anchors on the CVE, which MCP cannot address by id', async () => {
+    // CVE nodes are global: the tenant filter MCP injects into `(n)` can never
+    // match one, so an id(c) would read as a dead node to an external agent.
+    await killChainRoute.GET(makeRequest('p1'))
+    expect(runCalls[0].cypher).not.toMatch(/id\(c\)/)
+  })
+
+  test.each([
+    ['killChain', killChainRoute.GET],
+    ['blastRadius', blastRadiusRoute.GET],
+    ['takeover', takeoverRoute.GET],
+    ['secrets', secretsRoute.GET],
+    ['netInitAccess', netInitAccessRoute.GET],
+    ['graphql', graphqlRoute.GET],
+  ])('%s maps nodeId onto every row, and a missing one to null', async (_, handler) => {
+    runReturn = [{ nodeId: '4242' }]
+    const withId = await (await handler(makeRequest('p1'))).json()
+    expect(withId.rows.length).toBeGreaterThan(0)
+    for (const row of withId.rows) expect(row.nodeId).toBe('4242')
+
+    runCalls.length = 0
+    runReturn = [{}]
+    const without = await (await handler(makeRequest('p1'))).json()
+    for (const row of without.rows) expect(row).toHaveProperty('nodeId', null)
+  })
+
+  test('netInitAccess: a vuln row merged into a port row keeps the Port id', async () => {
+    runReturnFor = [
+      { match: /'port'\s+AS origin/, rows: [
+        { nodeId: '10', ipAddress: '1.2.3.4', port: { low: 6379, high: 0 }, vulnTags: [] },
+      ] },
+      { match: /'vuln'\s+AS origin/, rows: [
+        { nodeId: '20', ipAddress: '1.2.3.4', port: { low: 6379, high: 0 }, vulnTags: ['redis_no_auth'] },
+        { nodeId: '30', ipAddress: '5.6.7.8', port: null, vulnTags: ['waf_bypass'] },
+      ] },
+    ]
+    const body = await (await netInitAccessRoute.GET(makeRequest('p1'))).json()
+    const byIp = Object.fromEntries(body.rows.map((r: { ipAddress: string, nodeId: string }) => [r.ipAddress, r.nodeId]))
+    expect(byIp).toEqual({ '1.2.3.4': '10', '5.6.7.8': '30' })
+  })
+
+  test('netInitAccess: finding rows merged on one ip:port point at the IP, not the first finding', async () => {
+    // Part B groups on the finding's timestamp, so three findings on one host a
+    // few ms apart arrive as three one-finding rows and the JS merge folds them.
+    // The merged row lists all three tags; its id must not name just one of them.
+    runReturnFor = [
+      { match: /'port'\s+AS origin/, rows: [] },
+      { match: /'vuln'\s+AS origin/, rows: [
+        { nodeId: '535', ipNodeId: '7', ipAddress: '1.2.3.4', port: null, vulnTags: ['waf_bypass'] },
+        { nodeId: '534', ipNodeId: '7', ipAddress: '1.2.3.4', port: null, vulnTags: ['direct_ip_https'] },
+        { nodeId: '533', ipNodeId: '7', ipAddress: '1.2.3.4', port: null, vulnTags: ['direct_ip_http'] },
+        { nodeId: '600', ipNodeId: '8', ipAddress: '5.6.7.8', port: null, vulnTags: ['waf_bypass'] },
+      ] },
+    ]
+    const body = await (await netInitAccessRoute.GET(makeRequest('p1'))).json()
+    const merged = body.rows.find((r: { ipAddress: string }) => r.ipAddress === '1.2.3.4')
+    expect(merged.vulnTags).toEqual(['waf_bypass', 'direct_ip_https', 'direct_ip_http'])
+    expect(merged.nodeId).toBe('7')
+    // A lone finding still points at itself.
+    expect(body.rows.find((r: { ipAddress: string }) => r.ipAddress === '5.6.7.8').nodeId).toBe('600')
+    // The merge key is internal; it must not reach the table or its exports.
+    for (const r of body.rows) expect(r).not.toHaveProperty('ipNodeId')
+  })
+
+  test('netInitAccess projects the IP id beside each finding row, for the merge', async () => {
+    await netInitAccessRoute.GET(makeRequest('p1'))
+    expect(runCalls[1].cypher).toMatch(/toString\(id\(head\(collect\(ip\)\)\)\)\s+AS ipNodeId/)
   })
 })

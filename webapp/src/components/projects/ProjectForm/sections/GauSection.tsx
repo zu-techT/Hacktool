@@ -4,6 +4,8 @@ import { useState } from 'react'
 import { ChevronDown, Link, Play } from 'lucide-react'
 import { Toggle, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
+import { CredentialShortcut } from '@/components/settings/CredentialShortcut'
+import { useCredentialKeys } from '@/hooks/useCredentialKeys'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
@@ -21,6 +23,7 @@ const PROVIDER_OPTIONS = ['wayback', 'commoncrawl', 'otx', 'urlscan']
 
 export function GauSection({ data, updateField, onRun }: GauSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
+  const keys = useCredentialKeys()
 
   const toggleProvider = (provider: string) => {
     const current = data.gauProviders ?? []
@@ -32,7 +35,7 @@ export function GauSection({ data, updateField, onRun }: GauSectionProps) {
   }
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Link size={16} />
@@ -46,13 +49,7 @@ export function GauSection({ data, updateField, onRun }: GauSectionProps) {
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run GAU"
             >
               <Play size={10} /> Run partial recon
@@ -75,7 +72,7 @@ export function GauSection({ data, updateField, onRun }: GauSectionProps) {
         <div className={styles.sectionContent}>
           <p className={styles.sectionDescription}>
             Passive URL discovery using GetAllUrls (GAU). Retrieves historical URLs from web archives and threat intelligence sources without touching the target directly. Complements Katana&apos;s active crawling with archived data.
-            GAU works without any API keys. To get higher rate limits and more results from URLScan, you can set a URLScan API key in <strong>Settings &gt; Tool API Keys</strong>.
+            GAU works without any API keys. A URLScan API key, set under Providers while urlscan is on, gets higher rate limits and more results from URLScan.
           </p>
 
           {data.gauEnabled && (
@@ -96,6 +93,9 @@ export function GauSection({ data, updateField, onRun }: GauSectionProps) {
                     </label>
                   ))}
                 </div>
+                {(data.gauProviders ?? []).includes('urlscan') && (
+                  <CredentialShortcut settingsKey="urlscanApiKey" keys={keys} optional />
+                )}
               </div>
 
               <div className={styles.fieldRow}>
@@ -250,15 +250,6 @@ export function GauSection({ data, updateField, onRun }: GauSectionProps) {
                         />
                         <span className={styles.fieldHint}>Concurrent verification threads</span>
                       </div>
-                      <div className={styles.fieldGroup}>
-                        <label className={styles.fieldLabel}>Verify Docker Image</label>
-                        <input
-                          type="text"
-                          className="textInput"
-                          value={data.gauVerifyDockerImage}
-                          disabled
-                        />
-                      </div>
                     </div>
 
                     <div className={styles.fieldGroup}>
@@ -342,16 +333,6 @@ export function GauSection({ data, updateField, onRun }: GauSectionProps) {
                     </div>
                   </>
                 )}
-              </div>
-
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Docker Image</label>
-                <input
-                  type="text"
-                  className="textInput"
-                  value={data.gauDockerImage}
-                  disabled
-                />
               </div>
             </>
           )}

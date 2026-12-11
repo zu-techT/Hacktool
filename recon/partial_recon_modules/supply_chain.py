@@ -17,26 +17,28 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from recon.partial_recon_modules.helpers import _is_valid_url
+from recon.partial_recon_modules.graph_builders import declared_only_unsafe, quarantined
+from recon.partial_recon_modules.helpers import (
+    _is_valid_url, _scope_partial_urls, ip_mode_recon, partial_settings, scope_roots,
+)
 
 
 def run_supply_chain(config: dict) -> None:
     from recon.main_recon_modules.js_recon import run_js_recon
     from recon.main_recon_modules.supply_chain_recon import run_supply_chain_recon
-    from recon.project_settings import get_settings
 
-    domain = config["domain"]
+    roots = scope_roots(config)
     user_id = os.environ.get("USER_ID", "")
     project_id = os.environ.get("PROJECT_ID", "")
 
-    settings = get_settings()
+    settings = partial_settings(config)
     # The user explicitly chose this tool, so force-enable both stages.
     settings["JS_RECON_ENABLED"] = True
     settings["SUPPLY_CHAIN_RECON_ENABLED"] = True
 
     print(f"\n{'=' * 50}")
     print(f"[*][Partial Recon] Supply-Chain Recon")
-    print(f"[*][Partial Recon] Domain: {domain}")
+    print(f"[*][Partial Recon] Roots: {', '.join(roots)}")
     print(f"{'=' * 50}\n")
 
     # User-provided URLs (same input pattern as JsRecon/Katana).
@@ -59,6 +61,7 @@ def run_supply_chain(config: dict) -> None:
                 with graph_client.driver.session() as session:
                     for rec in session.run(
                         "MATCH (e:Endpoint {user_id:$uid, project_id:$pid}) "
+                        "WHERE NOT " + declared_only_unsafe("e") + " AND NOT " + quarantined("e") + " "
                         "RETURN DISTINCT e.baseurl + e.path AS url",
                         uid=user_id, pid=project_id):
                         if rec["url"]:
@@ -72,9 +75,10 @@ def run_supply_chain(config: dict) -> None:
             else:
                 print("[!][Partial Recon] Neo4j not reachable, cannot fetch graph inputs")
 
-    for url in user_urls:
-        if url not in target_urls:
-            target_urls.append(url)
+    target_urls, scope_hosts = _scope_partial_urls(
+        target_urls, user_urls, [], settings, roots,
+        domain_groups=config.get("domain_groups"),
+    )
 
     has_uploaded = False
     upload_dir = Path(f"/data/js-recon-uploads/{project_id}")
@@ -87,12 +91,14 @@ def run_supply_chain(config: dict) -> None:
               "provide URLs, or upload JS files.")
         sys.exit(1)
 
-    combined_result = {
-        "domain": domain,
+    combined_result = ip_mode_recon({
+        "domain": roots[0] if roots else "",
+        "domains": roots,
+        "subdomains": scope_hosts,
         "resource_enum": {"discovered_urls": target_urls},
         "http_probe": {"by_url": {}},
         "metadata": {"project_id": project_id, "modules_executed": []},
-    }
+    }, settings)
 
     # 1) JS Recon: fetch JS + parse source maps into combined_result.
     combined_result = run_js_recon(combined_result, settings=settings)

@@ -1,14 +1,18 @@
 'use client'
 
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { ChevronDown, Shield, Upload, Trash2, Loader2, FileText, Play, AlertTriangle } from 'lucide-react'
-import { Toggle, WikiInfoButton } from '@/components/ui'
+import { ChevronDown, Shield, Upload, Trash2, Loader2, FileText, Play, Info } from 'lucide-react'
+import { Toggle, WikiInfoButton, useOptionalAlertModal } from '@/components/ui'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { FileImportButton } from '../FileImportButton'
 import { AiToggleLabel } from '../AiToggleLabel'
+import { JevEngineControl } from '../JevEngineControl'
+import { useHasJevProvider } from '@/hooks/useHasJevProvider'
+import { RegistryFields } from '../RegistryFields'
+import { readApiError, toApiError } from '@/lib/apiError'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -25,37 +29,62 @@ interface CustomTemplate {
   file: string
   path: string
   size: number
+  /** Relative to the signed-in (or acted-as) account; absent from an older server. */
+  ownership?: 'own' | 'instance' | 'other'
+  /** Another account's template, listed to an admin: its email, or null once the account is gone. */
+  owner?: string | null
+}
+
+interface TemplatesResponse {
+  templates?: CustomTemplate[]
+  canManageAll?: boolean
+}
+
+const NOT_SELECTABLE = "Another account's template: a project can use only its owner's templates and instance templates"
+
+function ownershipLabel(t: CustomTemplate): string | null {
+  if (t.ownership === 'own') return 'yours'
+  if (t.ownership === 'instance') return 'instance'
+  if (t.ownership === 'other') return t.owner ? `owner: ${t.owner}` : 'owner: deleted account'
+  return null
+}
+
+/** Why the signed-in account may not delete `t`, or null when it may. */
+function deleteBlockedReason(t: CustomTemplate, canManageAll: boolean): string | null {
+  if (canManageAll || t.ownership === undefined || t.ownership === 'own') return null
+  return t.ownership === 'instance'
+    ? 'Instance template: only an administrator can delete it'
+    : 'Only its owner or an administrator can delete it'
 }
 
 const SEVERITY_OPTIONS = ['critical', 'high', 'medium', 'low', 'info']
 
-const SEVERITY_COLORS: Record<string, string> = {
-  critical: '#e53e3e',
-  high: '#dd6b20',
-  medium: '#d69e2e',
-  low: '#38a169',
-  info: '#3182ce',
-  unknown: '#718096',
-}
-
 export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) {
+  const jevStatus = useHasJevProvider()
   const [isOpen, setIsOpen] = useState(true)
   const [customTemplates, setCustomTemplates] = useState<CustomTemplate[]>([])
+  const [canManageAll, setCanManageAll] = useState(false)
+  const alerts = useOptionalAlertModal()
   const [isUploading, setIsUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const templateFileRef = useRef<HTMLInputElement>(null)
+
+  const adoptTemplates = useCallback((json: TemplatesResponse) => {
+    setCustomTemplates(json.templates || [])
+    setCanManageAll(json.canManageAll === true)
+  }, [])
 
   const fetchTemplates = useCallback(async () => {
     try {
       const res = await fetch('/api/nuclei-templates')
       if (res.ok) {
-        const json = await res.json()
-        setCustomTemplates(json.templates || [])
+        adoptTemplates(await res.json())
       }
     } catch {
       // Silently fail
     }
-  }, [])
+  }, [adoptTemplates])
 
   useEffect(() => {
     fetchTemplates()
@@ -74,15 +103,14 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
         body: formData,
       })
 
-      const result = await res.json()
       if (!res.ok) {
-        setUploadError(result.error || 'Upload failed')
+        setUploadError((await readApiError(res, 'Upload failed')).message)
         return
       }
 
-      setCustomTemplates(result.templates || [])
-    } catch {
-      setUploadError('Upload failed. Please try again.')
+      adoptTemplates(await res.json())
+    } catch (err) {
+      setUploadError(toApiError(err, 'Upload failed. Please try again.').message)
     } finally {
       setIsUploading(false)
       if (templateFileRef.current) templateFileRef.current.value = ''
@@ -90,18 +118,46 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
   }
 
   const handleTemplateDelete = async (templatePath: string) => {
+    setDeleteError(null)
     try {
       const res = await fetch(
         `/api/nuclei-templates?path=${encodeURIComponent(templatePath)}`,
         { method: 'DELETE' }
       )
 
-      if (res.ok) {
-        const result = await res.json()
-        setCustomTemplates(result.templates || [])
+      if (!res.ok) {
+        setDeleteError((await readApiError(res, `Could not delete ${templatePath}`)).message)
+        return
       }
-    } catch {
-      // Silently fail
+      adoptTemplates(await res.json())
+    } catch (err) {
+      setDeleteError(toApiError(err, `Could not delete ${templatePath}`).message)
+    }
+  }
+
+  const handleTemplatePromote = async (t: CustomTemplate) => {
+    setDeleteError(null)
+    const ok = alerts
+      ? await alerts.confirm(
+          `Make ${t.file} an instance template? Every member will see it and can use it in their projects; only an administrator can change or delete it afterwards.`,
+          'Make instance template',
+          { confirmLabel: 'Make instance template' },
+        )
+      : true
+    if (!ok) return
+    try {
+      const res = await fetch('/api/nuclei-templates', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: t.path, promote: true }),
+      })
+      if (!res.ok) {
+        setDeleteError((await readApiError(res, `Could not make ${t.path} an instance template`)).message)
+        return
+      }
+      adoptTemplates(await res.json())
+    } catch (err) {
+      setDeleteError(toApiError(err, `Could not make ${t.path} an instance template`).message)
     }
   }
 
@@ -115,7 +171,7 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
   }
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Shield size={16} />
@@ -129,13 +185,7 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Nuclei"
             >
               <Play size={10} /> Run partial recon
@@ -244,6 +294,33 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
               <span className={styles.fieldHint}>Retry attempts for failed requests</span>
             </div>
             <div className={styles.fieldGroup}>
+              <label className={styles.fieldLabel}>Max runtime (seconds)</label>
+              <input
+                type="number"
+                className="textInput"
+                value={data.nucleiMaxRuntime}
+                onChange={(e) => updateField('nucleiMaxRuntime', parseInt(e.target.value) || 86400)}
+                min={600}
+                max={604800}
+              />
+              <span className={styles.fieldHint}>Wall-clock cap per pass; partial findings are kept (default 24h)</span>
+            </div>
+          </div>
+
+          <div className={styles.fieldRow}>
+            <div className={styles.fieldGroup}>
+              <label className={styles.fieldLabel}>Max errors per host</label>
+              <input
+                type="number"
+                className="textInput"
+                value={data.nucleiMaxHostError}
+                onChange={(e) => updateField('nucleiMaxHostError', parseInt(e.target.value) || 30)}
+                min={1}
+                max={10000}
+              />
+              <span className={styles.fieldHint}>Stop probing a host after this many errors (-mhe)</span>
+            </div>
+            <div className={styles.fieldGroup}>
               <label className={styles.fieldLabel}>Max Redirects</label>
               <input
                 type="number"
@@ -335,6 +412,17 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
                 onChange={(checked) => updateField('nucleiAiTags', checked)}
               />
             </div>
+            {data.nucleiAiTags && (
+              <div className={styles.toggleRow} style={{ alignItems: 'center', gap: 'var(--space-2)', marginBottom: 'var(--space-2)' }}>
+                <span className={styles.fieldLabel}>Engine</span>
+                <JevEngineControl
+                  value={data.nucleiTagsAiUseJev}
+                  enabled={data.aiInPipeline && data.nucleiAiTags}
+                  jevStatus={jevStatus}
+                  onSelect={(useJev) => updateField('nucleiTagsAiUseJev', useJev)}
+                />
+              </div>
+            )}
             <div className={styles.toggleRow} style={{ alignItems: 'center', gap: 'var(--space-4)', marginBottom: 'var(--space-2)' }}>
               <AiToggleLabel
                 label="Use AI to Filter False-Positive Block Pages"
@@ -418,68 +506,61 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
               />
             </div>
             {/* Custom Templates Manager */}
-            <div style={{ marginTop: '12px', padding: '12px', background: 'var(--bg-secondary, #1a1a2e)', borderRadius: '8px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+            <div className={styles.fieldGroup}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-3)' }}>
                 <div>
-                  <span style={{ fontSize: '0.85rem', fontWeight: 500, color: 'var(--text-primary)' }}>Custom Templates</span>
-                  <p style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', margin: '2px 0 0' }}>
-                    Upload is global. Check templates to include in this project's scans.
+                  <span className={styles.fieldLabel}>Custom Templates</span>
+                  <p className={styles.fieldHint}>
+                    Templates you upload are yours: other members cannot see, replace or delete them.
+                    Instance templates are shared with every member and only an administrator changes them.
+                    Check templates to include in this project&apos;s scans.
                   </p>
                 </div>
-                <div>
-                  <input
-                    ref={templateFileRef}
-                    type="file"
-                    accept=".yaml,.yml"
-                    style={{ display: 'none' }}
-                    onChange={(e) => {
-                      const file = e.target.files?.[0]
-                      if (file) handleTemplateUpload(file)
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="secondaryButton"
-                    style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.8rem', padding: '4px 10px' }}
-                    onClick={() => templateFileRef.current?.click()}
-                    disabled={isUploading}
-                  >
-                    {isUploading ? <Loader2 size={13} className={styles.spin} /> : <Upload size={13} />}
-                    {isUploading ? 'Uploading...' : 'Upload .yaml'}
-                  </button>
-                </div>
+                <input
+                  ref={templateFileRef}
+                  type="file"
+                  accept=".yaml,.yml"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    if (file) handleTemplateUpload(file)
+                  }}
+                />
+                <button
+                  type="button"
+                  className="secondaryButton"
+                  onClick={() => templateFileRef.current?.click()}
+                  disabled={isUploading}
+                >
+                  {isUploading ? <Loader2 size={13} className={styles.spin} /> : <Upload size={13} />}
+                  {isUploading ? 'Uploading...' : 'Upload .yaml'}
+                </button>
               </div>
 
-              {uploadError && (
-                <p style={{ fontSize: '0.75rem', color: '#e53e3e', margin: '4px 0 8px' }}>{uploadError}</p>
-              )}
+              {uploadError && <p className={styles.inlineError}>{uploadError}</p>}
+              {deleteError && <p className={styles.inlineError}>{deleteError}</p>}
 
               {customTemplates.length === 0 ? (
-                <p style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', fontStyle: 'italic', margin: '8px 0 0' }}>
-                  No custom templates uploaded yet.
-                </p>
+                <p className={styles.itemEmpty}>No custom templates uploaded yet.</p>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' }}>
+                <div className={styles.itemList}>
                   {customTemplates.map((t) => {
                     const selected = data.nucleiSelectedCustomTemplates ?? []
                     const isChecked = selected.includes(t.path)
+                    // A stored selection can still be cleared; it cannot be made.
+                    const selectBlocked = t.ownership === 'other' && !isChecked
+                    const deleteBlocked = deleteBlockedReason(t, canManageAll)
+                    const label = ownershipLabel(t)
                     return (
-                      <div
-                        key={t.path}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '6px 8px',
-                          borderRadius: '6px',
-                          background: isChecked ? 'var(--bg-tertiary, #16162a)' : 'transparent',
-                          fontSize: '0.78rem',
-                          border: isChecked ? '1px solid var(--color-primary, #e53e3e33)' : '1px solid transparent',
-                        }}
-                      >
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1, cursor: 'pointer' }}>
+                      <div key={t.path} className={`${styles.itemRow} ${isChecked ? styles.itemRowOn : ''}`}>
+                        <label
+                          style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1, cursor: selectBlocked ? 'not-allowed' : 'pointer' }}
+                          title={selectBlocked ? NOT_SELECTABLE : undefined}
+                        >
                           <input
                             type="checkbox"
+                            aria-label={`Use ${t.file} in this project`}
+                            disabled={selectBlocked}
                             checked={isChecked}
                             onChange={() => {
                               const current = data.nucleiSelectedCustomTemplates ?? []
@@ -489,44 +570,42 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
                                 updateField('nucleiSelectedCustomTemplates', [...current, t.path])
                               }
                             }}
-                            style={{ accentColor: 'var(--color-primary, #e53e3e)', cursor: 'pointer', flexShrink: 0 }}
                           />
-                          <span
-                            style={{
-                              display: 'inline-block',
-                              padding: '1px 6px',
-                              borderRadius: '3px',
-                              fontSize: '0.7rem',
-                              fontWeight: 600,
-                              color: '#fff',
-                              background: SEVERITY_COLORS[t.severity] || SEVERITY_COLORS.unknown,
-                              flexShrink: 0,
-                            }}
-                          >
+                          <span className={`${styles.sevBadge} ${styles.sev}`} data-sev={t.severity}>
                             {t.severity}
                           </span>
-                          <span style={{ color: 'var(--text-primary)', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {t.id}
                           </span>
                           {t.name && (
-                            <span style={{ color: 'var(--text-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            <span className={styles.itemMeta} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                               - {t.name}
                             </span>
                           )}
+                          {label && (
+                            <span className={styles.itemMeta} data-ownership={t.ownership} style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                              · {label}
+                            </span>
+                          )}
                         </label>
+                        {canManageAll && (t.ownership === 'own' || t.ownership === 'other') && (
+                          <button
+                            type="button"
+                            className="secondaryButton"
+                            onClick={() => handleTemplatePromote(t)}
+                            title={`Make ${t.file} an instance template every member can use`}
+                          >
+                            Make instance
+                          </button>
+                        )}
                         <button
                           type="button"
+                          className={styles.removeButton}
                           onClick={() => handleTemplateDelete(t.path)}
-                          style={{
-                            background: 'none',
-                            border: 'none',
-                            cursor: 'pointer',
-                            color: 'var(--text-tertiary)',
-                            padding: '2px',
-                            flexShrink: 0,
-                            marginLeft: '8px',
-                          }}
-                          title={`Delete ${t.file}`}
+                          disabled={deleteBlocked !== null}
+                          aria-label={deleteBlocked ? `Cannot delete ${t.file}: ${deleteBlocked}` : `Delete ${t.file}`}
+                          title={deleteBlocked ?? `Delete ${t.file}`}
+                          style={deleteBlocked ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
                         >
                           <Trash2 size={13} />
                         </button>
@@ -559,8 +638,8 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
               />
             </div>
             {data.nucleiDastMode && (
-              <div className={styles.shodanWarning}>
-                <AlertTriangle size={14} />
+              <div className={`${styles.callout} ${styles.calloutInfo}`}>
+                <Info size={16} />
                 <div>
                   <strong>How the two passes work.</strong> Pass 1 (detection) runs your full configuration: severities, tags, custom templates, the whole ~8000-template corpus minus what you exclude. Pass 2 (DAST) runs only the ~250 templates under <code>dast/</code> with <code>-dast</code> forced on, and ignores tag/template filters because those filters would empty-intersect with the DAST set and fatal with <em>&ldquo;no templates provided for scan.&rdquo;</em>
                   <br /><br />
@@ -628,18 +707,16 @@ export function NucleiSection({ data, updateField, onRun }: NucleiSectionProps) 
               />
             </div>
           </div>
-
-          <div className={styles.fieldGroup}>
-            <label className={styles.fieldLabel}>Docker Image</label>
-            <input
-              type="text"
-              className="textInput"
-              value={data.nucleiDockerImage}
-              disabled
-            />
-          </div>
           </>
           )}
+
+          <RegistryFields
+            keys={['nucleiTakeoverRunTimeout']}
+            data={data}
+            updateField={updateField}
+            title="Advanced"
+            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
+          />
         </div>
       )}
     </div>

@@ -1,14 +1,17 @@
 'use client'
 
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Network, PanelRightOpen, Copy, Settings } from 'lucide-react'
 import { useProject } from '@/providers/ProjectProvider'
-import { useAuth } from '@/providers/AuthProvider'
+import { useCan } from '@/hooks/useCan'
+import { useRefusal } from '@/hooks/useRefusal'
 import { Drawer, useToast, useAlertModal, WikiInfoButton } from '@/components/ui'
 import { TrafficCaptureStatus } from '@/components/traffic/TrafficCaptureStatus'
 import { TrafficMindSettingsModal } from '@/components/traffic/TrafficMindSettingsModal'
 import { isHttpUrl } from '@/lib/url-utils'
+import { copyText } from '@/lib/copyText'
+import { errorMessage } from '@/lib/apiError'
 import {
   useTrafficList,
   useTrafficFacets,
@@ -24,6 +27,10 @@ import {
 import styles from './page.module.css'
 
 const SORT_COLUMNS = new Set(['startedAt', 'statusCode', 'host', 'tool', 'method', 'respBodySize', 'responseTimeMs', 'source'])
+
+// Each search is an ILIKE '%q%' list + count; on bodies it scans every stored body unless the
+// optional trigram index exists, so the boxes query once per pause, not per keystroke.
+const SEARCH_DEBOUNCE_MS = 300
 
 function statusClassName(code: number | null): string {
   if (code == null) return ''
@@ -61,31 +68,65 @@ function toCurl(d: TrafficDetail): string {
 }
 
 export default function TrafficPage() {
-  const { projectId, userId, currentProject, isLoading: projectLoading } = useProject()
-  const { isAdmin } = useAuth()
+  const { projectId, isLoading: projectLoading } = useProject()
   const router = useRouter()
+
+  if (!projectLoading && !projectId) {
+    return (
+      <div className={styles.page}>
+        <div className={styles.noProject}>
+          <Network size={48} strokeWidth={1.5} />
+          <div className={styles.noProjectTitle}>No Project Selected</div>
+          <div className={styles.noProjectText}>
+            Select a project from the header to view captured HTTP traffic.
+          </div>
+          <button className="primaryButton" onClick={() => router.push('/projects')}>
+            Go to Projects
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // Keyed by project: the filters (hosts, runs and tools), the ticked rows and the open
+  // transaction all name one project's traffic, and none of them may reach the next one (TRF-4).
+  return <TrafficBody key={projectId ?? ''} />
+}
+
+function TrafficBody() {
+  const { projectId, userId, currentProject } = useProject()
+  const canManageCapture = useCan('platform:traffic_capture')
+  // A read share with Raw data & files reads and exports the owner's traffic and deletes none (4.11).
+  const deleteRefusal = useRefusal('traffic:delete', projectId)?.text ?? null
   const toast = useToast()
 
   const [filters, setFilters] = useState<TrafficFilters>(DEFAULT_FILTERS)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [drawerWidth, setDrawerWidth] = useState(620)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // Bumped when the settings dialog closes: its matrix may have switched this project's capture,
+  // so the status in the top bar reads the project again.
+  const [statusRead, setStatusRead] = useState(0)
 
   const list = useTrafficList(projectId, filters)
   const facets = useTrafficFacets(projectId)
   const detail = useTrafficDetail(projectId, selectedId)
   const del = useDeleteTraffic(projectId)
 
-  const copyText = useCallback((text: string, what: string) => {
-    navigator.clipboard.writeText(text || '')
-    toast.success(`Copied ${what}`)
+  const copyWithToast = useCallback((text: string, what: string) => {
+    copyText(text || '').then(
+      () => toast.success(`Copied ${what}`),
+      () => toast.error(`Could not copy ${what}`),
+    )
   }, [toast])
   const { dangerConfirm } = useAlertModal()
 
   const toggleSelect = useCallback((id: string) => {
     setSelected(prev => {
       const next = new Set(prev)
-      next.has(id) ? next.delete(id) : next.add(id)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
       return next
     })
   }, [])
@@ -101,7 +142,7 @@ export default function TrafficPage() {
       const r = await del.mutateAsync({ ids: [...selected] })
       setSelected(new Set())
       toast.success(`Deleted ${r.deleted} transaction(s)`)
-    } catch { toast.error('Delete failed') }
+    } catch (err) { toast.error(errorMessage(err, 'Delete failed')) }
   }, [selected, dangerConfirm, del, toast])
 
   const handleDeleteAllMatching = useCallback(async () => {
@@ -111,12 +152,24 @@ export default function TrafficPage() {
       const r = await del.mutateAsync({ filter: trafficFilterPayload(filters) })
       setSelected(new Set())
       toast.success(`Deleted ${r.deleted} transaction(s)`)
-    } catch { toast.error('Delete failed') }
+    } catch (err) { toast.error(errorMessage(err, 'Delete failed')) }
   }, [filters, dangerConfirm, del, toast])
 
   // Any filter change resets to the first page.
   const patch = useCallback((p: Partial<TrafficFilters>) => {
     setFilters(prev => ({ ...prev, ...p, page: 'page' in p ? (p.page as number) : 0 }))
+  }, [])
+
+  const [search, setSearch] = useState({ q: filters.q, bodyq: filters.bodyq })
+  useEffect(() => {
+    if (search.q === filters.q && search.bodyq === filters.bodyq) return
+    const t = setTimeout(() => patch({ q: search.q, bodyq: search.bodyq }), SEARCH_DEBOUNCE_MS)
+    return () => clearTimeout(t)
+  }, [search, filters.q, filters.bodyq, patch])
+
+  const clearFilters = useCallback(() => {
+    setSearch({ q: DEFAULT_FILTERS.q, bodyq: DEFAULT_FILTERS.bodyq })
+    setFilters(DEFAULT_FILTERS)
   }, [])
 
   const toggleSort = useCallback((col: string) => {
@@ -152,23 +205,6 @@ export default function TrafficPage() {
     return n
   }, [filters])
 
-  if (!projectLoading && !projectId) {
-    return (
-      <div className={styles.page}>
-        <div className={styles.noProject}>
-          <Network size={48} strokeWidth={1.5} />
-          <div className={styles.noProjectTitle}>No Project Selected</div>
-          <div className={styles.noProjectText}>
-            Select a project from the header to view captured HTTP traffic.
-          </div>
-          <button className="primaryButton" onClick={() => router.push('/projects')}>
-            Go to Projects
-          </button>
-        </div>
-      </div>
-    )
-  }
-
   return (
     <div className={styles.page}>
       <div className={styles.header}>
@@ -179,25 +215,34 @@ export default function TrafficPage() {
         <WikiInfoButton target="https://github.com/samugit83/redamon/wiki/TrafficMind" title="Open TrafficMind wiki page" />
         <div className={styles.spacer} />
         {projectId && (
-          <TrafficCaptureStatus projectId={projectId} projectName={currentProject?.name} />
+          <TrafficCaptureStatus key={statusRead} projectId={projectId} projectName={currentProject?.name} />
         )}
         <span className={styles.count}>{total.toLocaleString()} transactions</span>
         <a className={styles.pageBtn} href={exportUrl('csv')}>Export CSV</a>
         <a className={styles.pageBtn} href={exportUrl('json')}>Export JSON</a>
         {selected.size > 0 && (
-          <button className={styles.clearBtn} onClick={handleDeleteSelected}>Delete selected ({selected.size})</button>
+          <button className={styles.clearBtn} onClick={handleDeleteSelected} disabled={!!deleteRefusal}
+            title={deleteRefusal ?? undefined}>Delete selected ({selected.size})</button>
         )}
         {total > 0 && (
-          <button className={styles.clearBtn} onClick={handleDeleteAllMatching}>Delete all matching</button>
+          <button className={styles.clearBtn} onClick={handleDeleteAllMatching} disabled={!!deleteRefusal}
+            title={deleteRefusal ?? undefined}>Delete all matching</button>
         )}
-        {isAdmin && (
-          <button className={styles.settingsBtn} onClick={() => setSettingsOpen(true)} title="TrafficMind global settings (admin)">
+        {canManageCapture && (
+          <button className={styles.settingsBtn} onClick={() => setSettingsOpen(true)} title="TrafficMind global settings">
             <Settings size={15} /> Settings
           </button>
         )}
       </div>
 
-      <TrafficMindSettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} userId={userId} />
+      {/* Mounted only for platform:traffic_capture: it reads the global capture settings on open. */}
+      {canManageCapture && (
+        <TrafficMindSettingsModal
+          isOpen={settingsOpen}
+          onClose={() => { setSettingsOpen(false); setStatusRead((n) => n + 1) }}
+          userId={userId}
+        />
+      )}
 
       {/* Filters */}
       <div className={styles.filters}>
@@ -218,6 +263,7 @@ export default function TrafficPage() {
             <option value="both">Both</option>
             <option value="recon">Recon</option>
             <option value="agent">Agent</option>
+            <option value="operator">Operator</option>
           </select>
         </div>
         <div className={styles.field}>
@@ -266,12 +312,12 @@ export default function TrafficPage() {
         <div className={styles.field}>
           <label>Search URL</label>
           <input className={styles.input} type="text" placeholder="host / path"
-            value={filters.q} onChange={e => patch({ q: e.target.value })} />
+            value={search.q} onChange={e => { const q = e.target.value; setSearch(s => ({ ...s, q })) }} />
         </div>
         <div className={styles.field}>
           <label>Search bodies</label>
           <input className={styles.input} type="text" placeholder="stack trace, AKIA…"
-            value={filters.bodyq} onChange={e => patch({ bodyq: e.target.value })}
+            value={search.bodyq} onChange={e => { const bodyq = e.target.value; setSearch(s => ({ ...s, bodyq })) }}
             title="Full-text search over response bodies (Google-style: quotes, -exclude)" />
         </div>
 
@@ -287,9 +333,14 @@ export default function TrafficPage() {
         </div>
 
         {activeFilterCount > 0 && (
-          <button className={styles.clearBtn} onClick={() => setFilters(DEFAULT_FILTERS)}>
+          <button className={styles.clearBtn} onClick={clearFilters}>
             Clear ({activeFilterCount})
           </button>
+        )}
+        {facets.isError && (
+          <span className={styles.facetsError} role="status">
+            Filter options unavailable: {errorMessage(facets.error, 'Failed to load facets')}
+          </span>
         )}
       </div>
 
@@ -329,7 +380,7 @@ export default function TrafficPage() {
                 </td>
                 <td>{fmtTime(r.startedAt)}</td>
                 <td>
-                  <span className={`${styles.badge} ${r.source === 'recon' ? styles.badgeRecon : styles.badgeAgent}`}>
+                  <span className={`${styles.badge} ${r.source === 'recon' ? styles.badgeRecon : r.source === 'operator' ? styles.badgeOperator : styles.badgeAgent}`}>
                     {r.source}
                   </span>
                 </td>
@@ -393,7 +444,12 @@ export default function TrafficPage() {
         </table>
 
         {list.isLoading && <div className={styles.loading}>Loading…</div>}
-        {!list.isLoading && rows.length === 0 && (
+        {list.isError && (
+          <div className={styles.listError} role="alert">
+            Could not load traffic: {errorMessage(list.error, 'Failed to list traffic')}
+          </div>
+        )}
+        {!list.isLoading && !list.isError && rows.length === 0 && (
           <div className={styles.empty}>
             No captured traffic yet. Enable capture on the project and run a recon scan.
           </div>
@@ -419,17 +475,23 @@ export default function TrafficPage() {
         onClose={() => setSelectedId(null)}
         position="right"
         mode="overlay"
-        width="620px"
+        width={`${drawerWidth}px`}
         resizable
+        onResize={setDrawerWidth}
         title="Transaction detail"
       >
         {detail.isLoading && <div className={styles.loading}>Loading…</div>}
+        {detail.isError && (
+          <div className={styles.listError} role="alert">
+            Could not load this transaction: {errorMessage(detail.error, 'Failed to load transaction')}
+          </div>
+        )}
         {detail.data && (
           <div className={styles.detail}>
             <div className={styles.detailSection}>
               <div className={styles.sectionHead}>
                 <span className={styles.detailLabel}>Request</span>
-                <button className={styles.copyBtn} onClick={() => copyText(toCurl(detail.data as TrafficDetail), 'curl command')}>
+                <button className={styles.copyBtn} onClick={() => copyWithToast(toCurl(detail.data as TrafficDetail), 'curl command')}>
                   <Copy size={13} /> Copy as curl
                 </button>
               </div>
@@ -438,7 +500,7 @@ export default function TrafficPage() {
                 <dd className={styles.mono}>
                   <span className={styles.urlText}>{fullUrl(detail.data as TrafficDetail)}</span>
                   <button className={styles.iconCopy} title="Copy URL" aria-label="Copy URL"
-                    onClick={() => copyText(fullUrl(detail.data as TrafficDetail), 'URL')}>
+                    onClick={() => copyWithToast(fullUrl(detail.data as TrafficDetail), 'URL')}>
                     <Copy size={13} />
                   </button>
                 </dd>
@@ -456,7 +518,7 @@ export default function TrafficPage() {
                 <div className={styles.sectionHead}>
                   <span className={styles.detailLabel}>Request headers</span>
                   <button className={styles.iconCopy} title="Copy request headers" aria-label="Copy request headers"
-                    onClick={() => copyText(JSON.stringify(detail.data!.reqHeaders ?? {}, null, 2), 'request headers')}>
+                    onClick={() => copyWithToast(JSON.stringify(detail.data!.reqHeaders ?? {}, null, 2), 'request headers')}>
                     <Copy size={13} />
                   </button>
                 </div>
@@ -469,7 +531,7 @@ export default function TrafficPage() {
                 <div className={styles.sectionHead}>
                   <span className={styles.detailLabel}>Request body</span>
                   <button className={styles.iconCopy} title="Copy request body" aria-label="Copy request body"
-                    onClick={() => copyText(detail.data!.reqBody ?? '', 'request body')}>
+                    onClick={() => copyWithToast(detail.data!.reqBody ?? '', 'request body')}>
                     <Copy size={13} />
                   </button>
                 </div>
@@ -487,7 +549,7 @@ export default function TrafficPage() {
               <div className={styles.sectionHead}>
                 <span className={styles.detailLabel}>Response headers</span>
                 <button className={styles.iconCopy} title="Copy response headers" aria-label="Copy response headers"
-                  onClick={() => copyText(JSON.stringify(detail.data!.respHeaders ?? {}, null, 2), 'response headers')}>
+                  onClick={() => copyWithToast(JSON.stringify(detail.data!.respHeaders ?? {}, null, 2), 'response headers')}>
                   <Copy size={13} />
                 </button>
               </div>
@@ -498,7 +560,7 @@ export default function TrafficPage() {
                 </span>
                 <button className={styles.iconCopy} title="Copy response body" aria-label="Copy response body"
                   disabled={!detail.data.respBody}
-                  onClick={() => copyText(detail.data!.respBody ?? '', 'response body')}>
+                  onClick={() => copyWithToast(detail.data!.respBody ?? '', 'response body')}>
                   <Copy size={13} />
                 </button>
               </div>

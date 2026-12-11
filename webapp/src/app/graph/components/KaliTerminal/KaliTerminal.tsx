@@ -5,6 +5,12 @@ import { Terminal as TerminalIcon, Wifi, WifiOff, RefreshCw, Maximize2, Minimize
 import type { Terminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
 import { buildAgentWsUrl } from '@/hooks/agentWsUrl'
+import { describeWsClose, wsUrlForDisplay } from '@/hooks/agentWsClose'
+import { mintWsTicket, type WsTicketResult } from '@/lib/wsTicket'
+import { useSandboxUnavailable } from '@/hooks/useSandboxUnavailable'
+import { readOwnSandboxStatus } from '@/lib/sandbox/ownSandboxStatus'
+import { reversePortLine } from '@/lib/sandbox/reversePort'
+import { TERMINAL_STARTING_BANNER, parseSandboxFrame, sandboxCloseLine } from './sandboxFrames'
 import styles from './KaliTerminal.module.css'
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
@@ -19,23 +25,35 @@ function getWsUrl(ticket?: string): string {
   return buildAgentWsUrl('/ws/kali-terminal', ticket)
 }
 
-// STRIDE S3: mint a ws-ticket bound to the effective user + project before
-// opening the terminal socket (mirrors useAgentWebSocket). Returns null when the
-// mint fails (no project, unauthorized, or the secret is unset) - the caller
-// surfaces a connection error since the agent now fails closed.
-async function fetchKaliTicket(projectId: string, sessionId: string): Promise<string | null> {
-  try {
-    const resp = await fetch('/api/agent/ws-ticket', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectId, sessionId }),
-    })
-    if (!resp.ok) return null
-    const data = await resp.json()
-    return data?.ticket ?? null
-  } catch {
-    return null
+/**
+ * The line for a ticket the terminal could not use: the mint's own refusal
+ * (no terminal grant, expired session, no project access, a version activation
+ * in progress), or no ticket at all, which here means the webapp has no ticket
+ * secret: the terminal proxy fails closed without one.
+ */
+export function ticketFailureLine(minted: WsTicketResult): string | null {
+  if (!minted.ok) {
+    if (minted.error.status === 403) return `Terminal not available: ${minted.error.message}`
+    return `Terminal authentication failed: ${minted.error.message}`
   }
+  if (!minted.ticket) {
+    return 'Terminal authentication failed: the webapp issued no ticket (AGENT_WS_TICKET_SECRET is not set). Run ./redamon.sh update, then restart the webapp and agent.'
+  }
+  return null
+}
+
+/** "Disconnected from your Kali sandbox (close 1011: Kali sandbox terminal unavailable (ConnectionRefusedError))". */
+export function disconnectLine(code: number, reason: string): string {
+  return `Disconnected from your Kali sandbox (${describeWsClose(code, reason)})`
+}
+
+/**
+ * The socket to the agent's terminal proxy failed. A browser reports an agent that is down and one
+ * that refused the handshake (a ticket or origin it did not accept) the same way, so the line names
+ * both, as the 1006 close line does; it says nothing of the sandbox.
+ */
+export function socketErrorLine(displayUrl: string): string {
+  return `WebSocket connection to ${displayUrl} failed: the agent did not accept the connection (down, restarting, or the handshake was refused).`
 }
 
 export interface KaliTerminalProps {
@@ -50,6 +68,14 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
   const fitAddonRef = useRef<FitAddon | null>(null)
   const [status, setStatus] = useState<ConnectionStatus>('disconnected')
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [sandboxBanner, setSandboxBanner] = useState<string | null>(null)
+  // The person's own reverse-shell port (FU-24), read once the shell of a connection speaks.
+  const [portLine, setPortLine] = useState<string | null>(null)
+  // connect() is created once, so what it calls later is read through refs.
+  const showSandboxUnavailable = useSandboxUnavailable()
+  const showUnavailableRef = useRef(showSandboxUnavailable)
+  showUnavailableRef.current = showSandboxUnavailable
+  const reconnectRef = useRef<() => void>(() => {})
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null)
   const pingIntervalRef = useRef<NodeJS.Timeout | null>(null)
   const inputDisposablesRef = useRef<Array<{ dispose: () => void }>>([])
@@ -163,7 +189,7 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
     terminal.writeln('\x1b[1;36m  \u2502\x1b[0m  \x1b[2;37mmetasploit \u2022 nmap \u2022 nuclei \u2022 hydra \u2022 sqlmap\x1b[0m \x1b[1;36m\u2502\x1b[0m')
     terminal.writeln('\x1b[1;36m  \u2514\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2518\x1b[0m')
     terminal.writeln('')
-    terminal.writeln('\x1b[2;37m  Connecting to kali-sandbox...\x1b[0m')
+    terminal.writeln('\x1b[2;37m  Connecting to your Kali sandbox...\x1b[0m')
 
     // STRIDE S3: mint a ws-ticket (bound to the effective user + project) before
     // dialing. Without a valid ticket the agent proxy now closes the socket.
@@ -174,19 +200,24 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
       terminal.writeln('\x1b[1;31m✗ No project selected - open a project to use the terminal\x1b[0m')
       return
     }
-    const ticket = await fetchKaliTicket(String(pid), sessionIdRef.current)
-    if (!ticket) {
+    const minted = await mintWsTicket(String(pid), sessionIdRef.current, 'kali-terminal')
+    if (!minted.ok || !minted.ticket) {
       connectingRef.current = false
       setStatus('error')
-      terminal.writeln('\x1b[1;31m✗ Terminal authentication failed (could not obtain a ticket)\x1b[0m')
+      terminal.writeln(`\x1b[1;31m✗ ${ticketFailureLine(minted)}\x1b[0m`)
       return
     }
     if (!mountedRef.current) { connectingRef.current = false; return }
 
-    const url = getWsUrl(ticket)
+    const url = getWsUrl(minted.ticket)
     const ws = new WebSocket(url)
     wsRef.current = ws
     connectingRef.current = false
+    // Per connection: sandbox frames are read only until the PTY speaks, and an
+    // `unavailable` frame shows one modal, whose Retry replaces the reconnect loop.
+    let ptyStarted = false
+    let unavailableReason: string | null = null
+    let closed = false
 
     ws.binaryType = 'arraybuffer'
 
@@ -199,13 +230,11 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
       reconnectAttemptRef.current = 0
       terminal.writeln('\x1b[1;32m\u2713 Connected\x1b[0m\n')
 
-      // Send tenant context FIRST so the sandbox can inject env vars before
-      // forking the shell. The terminal server consumes only the first frame
-      // as a potential init message.
-      const { userId: uid, projectId: pid } = tenantRef.current
-      if (uid && pid) {
-        ws.send(JSON.stringify({ type: 'init', user_id: uid, project_id: pid }))
-      }
+      // The terminal server reads the first frame before it forks the shell and
+      // replays anything but an init into it, so the init goes first. It carries
+      // no ids: the shell's user and project are the ones the agent proxy took
+      // from the verified ticket.
+      ws.send(JSON.stringify({ type: 'init' }))
 
       // Send terminal size
       if (fitAddon) {
@@ -247,20 +276,45 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
     }
 
     ws.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) {
+      // binaryType is 'arraybuffer': anything not a string is PTY output.
+      if (typeof event.data !== 'string') {
+        if (!ptyStarted) {
+          ptyStarted = true
+          setSandboxBanner(null)
+          // The sandbox runs now, so its port is the one this shell's handlers bind.
+          void readOwnSandboxStatus().then((status) => {
+            if (mountedRef.current && !closed && wsRef.current === ws) setPortLine(reversePortLine(status?.reversePort ?? null))
+          })
+        }
         terminal.write(new Uint8Array(event.data))
-      } else {
-        terminal.write(event.data)
+        return
       }
+      const sandbox = ptyStarted ? null : parseSandboxFrame(event.data)
+      if (!sandbox) {
+        terminal.write(event.data)
+        return
+      }
+      if (sandbox.state === 'starting') {
+        setSandboxBanner(TERMINAL_STARTING_BANNER)
+        return
+      }
+      setSandboxBanner(null)
+      if (sandbox.state !== 'unavailable' || unavailableReason) return
+      const reason = sandbox.reason ?? 'error'
+      unavailableReason = reason
+      void showUnavailableRef.current(sandbox).then((answer) => {
+        if (answer === 'retry' && reason !== 'refused' && mountedRef.current) reconnectRef.current()
+      })
     }
 
     ws.onerror = () => {
       if (!mountedRef.current) return
       setStatus('error')
-      terminal.writeln('\n\x1b[1;31mWebSocket connection failed. Is the kali-sandbox running?\x1b[0m')
+      terminal.writeln(`\n\x1b[1;31m${socketErrorLine(wsUrlForDisplay(url))}\x1b[0m`)
     }
 
-    ws.onclose = () => {
+    ws.onclose = (event: CloseEvent) => {
+      closed = true
       if (!mountedRef.current) return
 
       // Clear keepalive
@@ -270,7 +324,16 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
       }
 
       setStatus('disconnected')
-      terminal.writeln('\n\x1b[1;31m\u2717 Disconnected from kali-sandbox\x1b[0m')
+      setSandboxBanner(null)
+      setPortLine(null)
+      const sandboxLine = sandboxCloseLine(event.code, event.reason, unavailableReason)
+      terminal.writeln(`\n\x1b[1;31m\u2717 ${sandboxLine ?? disconnectLine(event.code, event.reason)}\x1b[0m`)
+
+      // The sandbox modal's Retry reconnects; a refused sandbox never does by itself.
+      if (unavailableReason) {
+        if (unavailableReason !== 'refused') terminal.writeln('\x1b[2;37m  Click "Reconnect" to try again.\x1b[0m')
+        return
+      }
 
       // Auto-reconnect with exponential backoff
       const attempt = reconnectAttemptRef.current
@@ -299,6 +362,8 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
       wsRef.current = null
     }
     setStatus('disconnected')
+    setSandboxBanner(null)
+    setPortLine(null)
   }, [])
 
   const reconnect = useCallback(() => {
@@ -306,6 +371,7 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
     disconnect()
     reconnectTimerRef.current = setTimeout(() => connect(), 200)
   }, [disconnect, connect])
+  reconnectRef.current = reconnect
 
   const toggleFullscreen = useCallback(() => {
     setIsFullscreen(prev => !prev)
@@ -424,7 +490,7 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
         <div className={styles.toolbarLeft}>
           <TerminalIcon size={14} className={styles.terminalIcon} />
           <span className={styles.title}>RedAmon Terminal</span>
-          <span className={styles.subtitle}>kali-sandbox</span>
+          <span className={styles.subtitle}>your Kali sandbox</span>
         </div>
         <div className={styles.toolbarRight}>
           <span className={`${styles.statusBadge} ${styles[status]}`} aria-live="polite">
@@ -455,6 +521,8 @@ export const KaliTerminal = memo(function KaliTerminal({ userId, projectId }: Ka
           </button>
         </div>
       </div>
+      {portLine && <div className={styles.reversePort} data-testid="kali-reverse-port">{portLine}</div>}
+      {sandboxBanner && <div className={styles.sandboxBanner} role="status">{sandboxBanner}</div>}
       <div ref={termRef} className={styles.terminal} role="application" aria-label="Kali Linux terminal" />
     </div>
   )

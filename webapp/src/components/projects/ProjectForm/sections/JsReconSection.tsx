@@ -1,11 +1,14 @@
 'use client'
 
-import { useState, useRef, useEffect, useCallback } from 'react'
-import { ChevronDown, Search, Upload, Trash2, Loader2, FileText, HelpCircle, Play } from 'lucide-react'
+import { useState, useRef, useEffect, useCallback, useId } from 'react'
+import { AlertTriangle, ChevronDown, Search, Upload, Trash2, Loader2, FileText, HelpCircle, Play } from 'lucide-react'
 import { Toggle, Modal, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
+import { announceProjectWrite } from '@/lib/projectVersion'
+import { readApiError, toApiError } from '@/lib/apiError'
+import { field as registryField } from '@/lib/reconSettings/registry'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -61,7 +64,7 @@ Fields: name | regex | severity | confidence
 - severity: critical, high, medium, low, info
 - confidence: high, medium, low
 - severity and confidence are optional (default: medium)`,
-      howItWorks: 'Each pattern is compiled as a Python regex and applied line-by-line to every downloaded JS file. When a match is found, a finding is created with the specified severity and confidence. The matched text is redacted in the output (first 6 + last 4 chars shown). Patterns with a high false-positive rate should use confidence "low". Note: patterns run in Python (re module), not JavaScript. Avoid JS-only syntax like (?<name>...) named groups -- use (?P<name>...) or plain capture groups instead.',
+      howItWorks: 'Each pattern is compiled as a Python regex and applied line-by-line to every downloaded JS file. When a match is found, a finding is created with the specified severity and confidence. The full value is kept: the tables show its last four characters with a button that copies all of it. Patterns with a high false-positive rate should use confidence "low". Note: patterns run in Python (re module), not JavaScript. Avoid JS-only syntax like (?<name>...) named groups -- use (?P<name>...) or plain capture groups instead.',
     },
     validate: (content: string, filename: string) => {
       if (filename.endsWith('.json')) {
@@ -253,6 +256,37 @@ The example above is ready to copy-paste into a .json file.`,
 
 const DEFAULT_ENDPOINT_ACCEPT_STATUS = [200, 201, 204, 301, 302, 307, 308, 401, 403, 405]
 
+export const TRUFFLEHOG_IMAGE_MISSING = 'TruffleHog image not installed: run ./redamon.sh update'
+
+/** The registry's closed `jsReconTrufflehogResults` values, in its order. */
+export const TRUFFLEHOG_RESULT_OPTIONS: { value: string; label: string; hint: string }[] = [
+  { value: 'verified', label: 'Verified', hint: 'the provider accepted the key' },
+  { value: 'unknown', label: 'Unknown', hint: 'the check errored' },
+  { value: 'unverified', label: 'Unverified', hint: 'not shown live, or not checkable' },
+]
+const DEFAULT_TRUFFLEHOG_RESULTS = TRUFFLEHOG_RESULT_OPTIONS.map(o => o.value)
+
+type TrufflehogAvailability =
+  | { state: 'checking' }
+  | { state: 'available' }
+  | { state: 'image_missing' }
+  // The orchestrator did not say: nothing is known about the image.
+  | { state: 'unknown'; detail: string }
+
+async function fetchTrufflehogAvailability(): Promise<TrufflehogAvailability> {
+  const fallback = 'availability check failed'
+  try {
+    const res = await fetch('/api/js-recon/trufflehog/available')
+    if (!res.ok) return { state: 'unknown', detail: (await readApiError(res, fallback)).message }
+    const body = await res.json()
+    if (body?.available === true) return { state: 'available' }
+    if (body?.reason === 'image_missing') return { state: 'image_missing' }
+    return { state: 'unknown', detail: typeof body?.reason === 'string' ? body.reason : fallback }
+  } catch (err) {
+    return { state: 'unknown', detail: toApiError(err, fallback).message }
+  }
+}
+
 interface JsReconSectionProps {
   data: FormData
   updateField: <K extends keyof FormData>(field: K, value: FormData[K]) => void
@@ -268,13 +302,48 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
   const [customFiles, setCustomFiles] = useState<CustomFileState>({})
   const [isUploading, setIsUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  // The manual JS upload's own error: uploadError renders inside the custom
+  // files panel, which is usually collapsed.
+  const [jsFileError, setJsFileError] = useState<string | null>(null)
   const [guideModal, setGuideModal] = useState<string | null>(null)
   const [validationError, setValidationError] = useState<string | null>(null)
   const jsFileRef = useRef<HTMLInputElement>(null)
   const customFileRefs = useRef<Record<string, HTMLInputElement | null>>({})
+  const [trufflehog, setTrufflehog] = useState<TrufflehogAvailability>({ state: 'checking' })
+  const trufflehogResultsLabelId = useId()
+
+  const jsReconEnabled = data.jsReconEnabled ?? false
+  useEffect(() => {
+    if (!isOpen || !jsReconEnabled) return
+    let cancelled = false
+    fetchTrufflehogAvailability().then(answer => { if (!cancelled) setTrufflehog(answer) })
+    return () => { cancelled = true }
+  }, [isOpen, jsReconEnabled])
+
+  // The registry says what stealth does to the field, so the form follows it
+  // rather than repeating it.
+  const stealthForcesValidationOff = !!data.stealthMode
+    && registryField('jsReconValidateKeys')?.stealth?.set === false
+  const validateKeysStored = data.jsReconValidateKeys ?? true
+  const validateKeysEffective = validateKeysStored && !stealthForcesValidationOff
+
+  const trufflehogEnabled = data.jsReconTrufflehogEnabled ?? true
+  const trufflehogMissing = trufflehog.state === 'image_missing'
+  const storedResults = data.jsReconTrufflehogResults
+  const trufflehogResults: string[] = Array.isArray(storedResults) ? storedResults : DEFAULT_TRUFFLEHOG_RESULTS
+  const toggleTrufflehogResult = (value: string) => {
+    const next = trufflehogResults.includes(value)
+      ? trufflehogResults.filter(v => v !== value)
+      : [...trufflehogResults, value]
+    // Canonical order, so ticking and unticking never reorders the stored list.
+    const ordered = DEFAULT_TRUFFLEHOG_RESULTS.filter(v => next.includes(v))
+    updateField('jsReconTrufflehogResults', ordered)
+  }
 
   const isEditMode = mode === 'edit' && projectId
-  const canUpload = !!projectId  // uploads work in both create and edit mode when projectId exists
+  // The upload routes need a saved project they can check ownership of, so a
+  // create-mode form, whose id is only pre-generated, cannot upload yet.
+  const canUpload = !!projectId && mode === 'edit'
 
   const fetchUploadedFiles = useCallback(async () => {
     if (!canUpload) return
@@ -308,19 +377,19 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
   const handleJsFileUpload = async (file: File) => {
     if (!canUpload) return
     setIsUploading(true)
-    setUploadError(null)
+    setJsFileError(null)
     try {
       const formData = new FormData()
       formData.append('file', file)
       const res = await fetch(`/api/js-recon/${projectId}/upload`, { method: 'POST', body: formData })
       if (!res.ok) {
-        const data = await res.json()
-        setUploadError(data.error || 'Upload failed')
+        setJsFileError(`${file.name}: ${(await readApiError(res, 'Upload failed')).message}`)
         return
       }
+      announceProjectWrite(projectId, (await res.json()).projectUpdatedAt)
       await fetchUploadedFiles()
-    } catch {
-      setUploadError('Upload failed')
+    } catch (err) {
+      setJsFileError(`${file.name}: ${toApiError(err, 'Upload failed').message}`)
     } finally {
       setIsUploading(false)
       if (jsFileRef.current) jsFileRef.current.value = ''
@@ -329,10 +398,15 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
 
   const handleJsFileDelete = async (filename: string) => {
     if (!canUpload) return
+    setJsFileError(null)
     try {
-      await fetch(`/api/js-recon/${projectId}/upload?name=${encodeURIComponent(filename)}`, { method: 'DELETE' })
+      const res = await fetch(`/api/js-recon/${projectId}/upload?name=${encodeURIComponent(filename)}`, { method: 'DELETE' })
+      if (res.ok) announceProjectWrite(projectId, (await res.json()).projectUpdatedAt)
+      else setJsFileError((await readApiError(res, `Could not delete ${filename}`)).message)
       await fetchUploadedFiles()
-    } catch { /* ignore */ }
+    } catch (err) {
+      setJsFileError(toApiError(err, `Could not delete ${filename}`).message)
+    }
   }
 
   const handleCustomFileUpload = async (fileType: string, file: File) => {
@@ -366,13 +440,13 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
       formData.append('type', fileType)
       const res = await fetch(`/api/js-recon/${projectId}/custom-files`, { method: 'POST', body: formData })
       if (!res.ok) {
-        const data = await res.json()
-        setUploadError(data.error || 'Upload failed')
+        setUploadError((await readApiError(res, 'Upload failed')).message)
         return
       }
+      announceProjectWrite(projectId, (await res.json()).projectUpdatedAt)
       await fetchCustomFiles()
-    } catch {
-      setUploadError('Upload failed')
+    } catch (err) {
+      setUploadError(toApiError(err, 'Upload failed').message)
     } finally {
       setIsUploading(false)
       const ref = customFileRefs.current[fileType]
@@ -382,14 +456,19 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
 
   const handleCustomFileDelete = async (fileType: string) => {
     if (!canUpload) return
+    setUploadError(null)
     try {
-      await fetch(`/api/js-recon/${projectId}/custom-files?type=${fileType}`, { method: 'DELETE' })
+      const res = await fetch(`/api/js-recon/${projectId}/custom-files?type=${fileType}`, { method: 'DELETE' })
+      if (res.ok) announceProjectWrite(projectId, (await res.json()).projectUpdatedAt)
+      else setUploadError((await readApiError(res, 'Could not delete the file')).message)
       await fetchCustomFiles()
-    } catch { /* ignore */ }
+    } catch (err) {
+      setUploadError(toApiError(err, 'Could not delete the file').message)
+    }
   }
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Search size={16} />
@@ -399,17 +478,11 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
           <span className={styles.badgeActive}>Active</span>
         </h2>
         <div className={styles.sectionHeaderRight}>
-          {onRun && (data as any).jsReconEnabled && (
+          {onRun && data.jsReconEnabled && (
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run JS Recon Scanner"
             >
               <Play size={10} /> Run partial recon
@@ -417,8 +490,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
           )}
           <div onClick={(e) => e.stopPropagation()}>
             <Toggle
-              checked={(data as any).jsReconEnabled ?? false}
-              onChange={(checked) => updateField('jsReconEnabled' as any, checked)}
+              checked={data.jsReconEnabled ?? false}
+              onChange={(checked) => updateField('jsReconEnabled', checked)}
             />
           </div>
           <ChevronDown
@@ -431,13 +504,14 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
       {isOpen && (
         <div className={styles.sectionContent}>
           <p className={styles.sectionDescription}>
-            Deep JavaScript reconnaissance beyond jsluice. Scans JS files for secrets with 90+ regex patterns,
-            validates discovered API keys against live services, detects dependency confusion vulnerabilities,
+            Deep JavaScript reconnaissance beyond jsluice. Scans JS files for secrets with 90+ regex patterns
+            (and optionally TruffleHog&apos;s detectors), validates discovered API keys against their providers,
+            detects dependency confusion vulnerabilities,
             discovers exposed source maps, extracts hidden API endpoints (REST, GraphQL, WebSocket),
             fingerprints frameworks with versions, and identifies DOM-based XSS sinks.
           </p>
 
-          {(data as any).jsReconEnabled && (
+          {data.jsReconEnabled && (
             <>
               {/* Analysis Scope */}
               <div className={styles.subSection}>
@@ -448,8 +522,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <input
                       type="number"
                       className="textInput"
-                      value={(data as any).jsReconMaxFiles ?? 10000}
-                      onChange={(e) => updateField('jsReconMaxFiles' as any, parseInt(e.target.value) || 10000)}
+                      value={data.jsReconMaxFiles ?? 10000}
+                      onChange={(e) => updateField('jsReconMaxFiles', parseInt(e.target.value) || 10000)}
                       min={10}
                       max={10000}
                     />
@@ -460,8 +534,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <input
                       type="number"
                       className="textInput"
-                      value={(data as any).jsReconTimeout ?? 900}
-                      onChange={(e) => updateField('jsReconTimeout' as any, parseInt(e.target.value) || 900)}
+                      value={data.jsReconTimeout ?? 900}
+                      onChange={(e) => updateField('jsReconTimeout', parseInt(e.target.value) || 900)}
                       min={60}
                     />
                     <span className={styles.fieldHint}>Overall scan timeout</span>
@@ -473,8 +547,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <input
                       type="number"
                       className="textInput"
-                      value={(data as any).jsReconConcurrency ?? 10}
-                      onChange={(e) => updateField('jsReconConcurrency' as any, parseInt(e.target.value) || 10)}
+                      value={data.jsReconConcurrency ?? 10}
+                      onChange={(e) => updateField('jsReconConcurrency', parseInt(e.target.value) || 10)}
                       min={1}
                       max={30}
                     />
@@ -484,8 +558,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <label className={styles.fieldLabel}>Min Confidence</label>
                     <select
                       className="textInput"
-                      value={(data as any).jsReconMinConfidence ?? 'low'}
-                      onChange={(e) => updateField('jsReconMinConfidence' as any, e.target.value)}
+                      value={data.jsReconMinConfidence ?? 'low'}
+                      onChange={(e) => updateField('jsReconMinConfidence', e.target.value)}
                     >
                       <option value="low">Low (show all findings)</option>
                       <option value="medium">Medium (reduce noise)</option>
@@ -505,8 +579,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Analyze .chunk.js and .bundle.js files excluded by Katana. These contain application code with embedded secrets.</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconIncludeChunks ?? true}
-                    onChange={(checked) => updateField('jsReconIncludeChunks' as any, checked)}
+                    checked={data.jsReconIncludeChunks ?? true}
+                    onChange={(checked) => updateField('jsReconIncludeChunks', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -515,8 +589,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Fetch Next.js (/_next/static/chunks/) and Nuxt.js (/_nuxt/) bundles that Katana excludes. Often contain API keys and Firebase configs.</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconIncludeFrameworkJs ?? true}
-                    onChange={(checked) => updateField('jsReconIncludeFrameworkJs' as any, checked)}
+                    checked={data.jsReconIncludeFrameworkJs ?? true}
+                    onChange={(checked) => updateField('jsReconIncludeFrameworkJs', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -525,8 +599,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Analyze historical JS files from Wayback Machine/GAU. Old builds often contain hardcoded keys removed from production. Requires GAU enabled.</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconIncludeArchivedJs ?? true}
-                    onChange={(checked) => updateField('jsReconIncludeArchivedJs' as any, checked)}
+                    checked={data.jsReconIncludeArchivedJs ?? true}
+                    onChange={(checked) => updateField('jsReconIncludeArchivedJs', checked)}
                   />
                 </div>
               </div>
@@ -537,11 +611,11 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                 <div className={styles.toggleRow}>
                   <div>
                     <span className={styles.toggleLabel}>Secret Detection (Regex)</span>
-                    <p className={styles.toggleDescription}>90+ patterns for AWS keys, Stripe, Firebase, GitHub tokens, database URIs, JWTs, and more</p>
+                    <p className={styles.toggleDescription}>90+ patterns for AWS keys, Stripe, Firebase, GitHub tokens, database URIs, JWTs, and more. TruffleHog can run beside them: see Key Validation below.</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconRegexPatterns ?? true}
-                    onChange={(checked) => updateField('jsReconRegexPatterns' as any, checked)}
+                    checked={data.jsReconRegexPatterns ?? true}
+                    onChange={(checked) => updateField('jsReconRegexPatterns', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -550,8 +624,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Discover exposed .map files that leak original unminified source code and scan them for secrets</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconSourceMaps ?? true}
-                    onChange={(checked) => updateField('jsReconSourceMaps' as any, checked)}
+                    checked={data.jsReconSourceMaps ?? true}
+                    onChange={(checked) => updateField('jsReconSourceMaps', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -560,8 +634,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Check if scoped npm packages (@org/pkg) exist on public registry. Missing = critical RCE vector</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconDependencyCheck ?? true}
-                    onChange={(checked) => updateField('jsReconDependencyCheck' as any, checked)}
+                    checked={data.jsReconDependencyCheck ?? true}
+                    onChange={(checked) => updateField('jsReconDependencyCheck', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -570,36 +644,36 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Extract REST, GraphQL, WebSocket endpoints, admin/debug routes, and API documentation paths</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconExtractEndpoints ?? true}
-                    onChange={(checked) => updateField('jsReconExtractEndpoints' as any, checked)}
+                    checked={data.jsReconExtractEndpoints ?? true}
+                    onChange={(checked) => updateField('jsReconExtractEndpoints', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
                   <div>
                     <span className={styles.toggleLabel}>Validate Extracted Endpoints</span>
-                    <p className={styles.toggleDescription}>Off by default. When on, each extracted endpoint is probed and only confirmed-dead ones are dropped before graph write. Headers below apply only to endpoint probes.</p>
+                    <p className={styles.toggleDescription}>Off by default. When on, each extracted endpoint on an in-scope host is probed and only confirmed-dead ones are dropped before graph write. Third-party hosts named in the JS (analytics, social widgets, CDNs) and RoE-excluded hosts are never contacted. Headers below apply only to endpoint probes.</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconValidateEndpoints ?? false}
-                    onChange={(checked) => updateField('jsReconValidateEndpoints' as any, checked)}
+                    checked={data.jsReconValidateEndpoints ?? false}
+                    onChange={(checked) => updateField('jsReconValidateEndpoints', checked)}
                   />
                 </div>
-                {((data as any).jsReconValidateEndpoints ?? false) && (
+                {(data.jsReconValidateEndpoints ?? false) && (
                   <div className={styles.fieldRow}>
                     <div className={styles.fieldGroup}>
                       <label className={styles.fieldLabel}>Accepted Status Codes</label>
                       <input
                         type="text"
                         className="textInput"
-                        value={((data as any).jsReconEndpointAcceptStatus ?? DEFAULT_ENDPOINT_ACCEPT_STATUS).join(', ')}
+                        value={(data.jsReconEndpointAcceptStatus ?? DEFAULT_ENDPOINT_ACCEPT_STATUS).join(', ')}
                         onChange={(e) => updateField(
-                          'jsReconEndpointAcceptStatus' as any,
+                          'jsReconEndpointAcceptStatus',
                           e.target.value
                             .split(',')
                             .map((value) => value.trim())
                             .filter(Boolean)
                             .map((value) => Number(value))
-                            .filter(Number.isFinite) as any,
+                            .filter(Number.isFinite),
                         )}
                       />
                       <span className={styles.fieldHint}>Comma-separated HTTP status codes accepted as live endpoints</span>
@@ -609,13 +683,13 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                       <textarea
                         className="textInput"
                         rows={4}
-                        value={((data as any).jsReconEndpointCustomHeaders ?? []).join('\n')}
+                        value={(data.jsReconEndpointCustomHeaders ?? []).join('\n')}
                         onChange={(e) => updateField(
-                          'jsReconEndpointCustomHeaders' as any,
+                          'jsReconEndpointCustomHeaders',
                           e.target.value
                             .split('\n')
                             .map((line) => line.trim())
-                            .filter(Boolean) as any,
+                            .filter(Boolean),
                         )}
                         placeholder={`Cookie: session=...\nAuthorization: Bearer ...`}
                       />
@@ -628,8 +702,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                         min={1}
                         max={20}
                         className="textInput"
-                        value={(data as any).jsReconEndpointConcurrency ?? 10}
-                        onChange={(e) => updateField('jsReconEndpointConcurrency' as any, parseInt(e.target.value) || 10)}
+                        value={data.jsReconEndpointConcurrency ?? 10}
+                        onChange={(e) => updateField('jsReconEndpointConcurrency', parseInt(e.target.value) || 10)}
                       />
                       <span className={styles.fieldHint}>Parallel endpoint probes (1-20, default 10)</span>
                     </div>
@@ -641,8 +715,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Find innerHTML, eval(), document.write, prototype pollution, and other XSS/injection vectors</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconDomSinks ?? true}
-                    onChange={(checked) => updateField('jsReconDomSinks' as any, checked)}
+                    checked={data.jsReconDomSinks ?? true}
+                    onChange={(checked) => updateField('jsReconDomSinks', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -651,8 +725,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Detect React, Next.js, Vue, Angular, jQuery and 7 more frameworks with version extraction for CVE targeting</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconFrameworkDetect ?? true}
-                    onChange={(checked) => updateField('jsReconFrameworkDetect' as any, checked)}
+                    checked={data.jsReconFrameworkDetect ?? true}
+                    onChange={(checked) => updateField('jsReconFrameworkDetect', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -661,8 +735,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     <p className={styles.toggleDescription}>Extract TODO, FIXME, HACK markers and comments containing password/secret/token keywords</p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconDevComments ?? true}
-                    onChange={(checked) => updateField('jsReconDevComments' as any, checked)}
+                    checked={data.jsReconDevComments ?? true}
+                    onChange={(checked) => updateField('jsReconDevComments', checked)}
                   />
                 </div>
                 <div className={styles.toggleRow}>
@@ -673,8 +747,8 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     </p>
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconAiSdkDetectionEnabled ?? true}
-                    onChange={(checked) => updateField('jsReconAiSdkDetectionEnabled' as any, checked)}
+                    checked={data.jsReconAiSdkDetectionEnabled ?? true}
+                    onChange={(checked) => updateField('jsReconAiSdkDetectionEnabled', checked)}
                   />
                 </div>
               </div>
@@ -685,22 +759,25 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                 <div className={styles.toggleRow}>
                   <div>
                     <span className={styles.toggleLabel}>Validate Discovered Keys</span>
-                    <p className={styles.toggleDescription}>Make live API calls to verify if discovered keys are active (AWS STS, GitHub /user, Stripe /v1/account, etc.). Generates outbound traffic to third-party services.</p>
+                    <p className={styles.toggleDescription}>Make live API calls to verify if discovered keys are active (AWS STS, GitHub /user, Stripe /v1/account, etc.). Generates outbound traffic to third-party services. With TruffleHog on, this also decides whether TruffleHog checks the keys it finds.</p>
+                    {stealthForcesValidationOff && (
+                      <p className={styles.fieldHint}>Stealth mode turns key validation off for this project&apos;s scans.</p>
+                    )}
                   </div>
                   <Toggle
-                    checked={(data as any).jsReconValidateKeys ?? true}
-                    onChange={(checked) => updateField('jsReconValidateKeys' as any, checked)}
+                    checked={data.jsReconValidateKeys ?? true}
+                    onChange={(checked) => updateField('jsReconValidateKeys', checked)}
                   />
                 </div>
-                {(data as any).jsReconValidateKeys && (
+                {data.jsReconValidateKeys && (
                   <div className={styles.fieldRow}>
                     <div className={styles.fieldGroup}>
                       <label className={styles.fieldLabel}>Validation Timeout (seconds)</label>
                       <input
                         type="number"
                         className="textInput"
-                        value={(data as any).jsReconValidationTimeout ?? 5}
-                        onChange={(e) => updateField('jsReconValidationTimeout' as any, parseInt(e.target.value) || 5)}
+                        value={data.jsReconValidationTimeout ?? 5}
+                        onChange={(e) => updateField('jsReconValidationTimeout', parseInt(e.target.value) || 5)}
                         min={1}
                         max={30}
                       />
@@ -708,7 +785,80 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     </div>
                   </div>
                 )}
+                <div className={styles.toggleRow}>
+                  <div>
+                    <span className={styles.toggleLabel}>TruffleHog</span>
+                    <p className={styles.toggleDescription}>
+                      Also run TruffleHog, in an isolated container, over local copies of the JavaScript JS Recon analyses,
+                      and merge its findings with JS Recon&apos;s: one finding per key. It scans those local copies only and
+                      never fetches anything from the target. With key validation on, TruffleHog checks the keys it finds
+                      with their providers, never with a host named in the JavaScript; with key validation off its
+                      container has no network.
+                    </p>
+                    {trufflehogMissing && trufflehogEnabled && (
+                      <div className={`${styles.callout} ${styles.calloutWarning}`} role="alert">
+                        <AlertTriangle size={16} />
+                        <span>
+                          <strong>{TRUFFLEHOG_IMAGE_MISSING}.</strong> TruffleHog stays on for this project, but scans
+                          skip it until the image is installed; the regex engine still runs.
+                        </span>
+                      </div>
+                    )}
+                    {trufflehog.state === 'unknown' && (
+                      <p className={styles.fieldHint}>
+                        Could not check whether the TruffleHog image is installed ({trufflehog.detail}). A scan without it skips TruffleHog and says so.
+                      </p>
+                    )}
+                  </div>
+                  {/* The tooltip sits on a wrapper: a disabled button gets no hover events. */}
+                  <span title={trufflehogMissing ? TRUFFLEHOG_IMAGE_MISSING : undefined}>
+                    {/* Missing image: it cannot be turned on, but one already on can still be turned off. */}
+                    <Toggle
+                      checked={trufflehogEnabled}
+                      onChange={(checked) => updateField('jsReconTrufflehogEnabled', checked)}
+                      disabled={trufflehogMissing && !trufflehogEnabled}
+                      aria-label="Run TruffleHog"
+                    />
+                  </span>
+                </div>
+                {trufflehogEnabled && (
+                  <div className={styles.fieldGroup}>
+                    <span className={styles.fieldLabel} id={trufflehogResultsLabelId}>Keep TruffleHog-only keys that are</span>
+                    <div className={styles.checkboxGroup} role="group" aria-labelledby={trufflehogResultsLabelId}>
+                      {TRUFFLEHOG_RESULT_OPTIONS.map(option => (
+                        <label key={option.value} className="checkboxLabel">
+                          <input
+                            type="checkbox"
+                            className="checkbox"
+                            checked={trufflehogResults.includes(option.value)}
+                            onChange={() => toggleTrufflehogResult(option.value)}
+                            disabled={!validateKeysEffective}
+                          />
+                          {option.label} <span className={styles.fieldHint}>({option.hint})</span>
+                        </label>
+                      ))}
+                    </div>
+                    {!validateKeysEffective ? (
+                      <span className={styles.fieldHint}>
+                        {stealthForcesValidationOff ? 'Ignored in stealth mode, which turns key validation off' : 'Ignored while Validate Discovered Keys is off'}:
+                        {' '}TruffleHog checks no key then, so it keeps every key it finds.
+                      </span>
+                    ) : (
+                      <span className={styles.fieldHint}>
+                        A key JS Recon also found is always kept.
+                        {trufflehogResults.length === 0 && ' Nothing ticked keeps all three.'}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {!canUpload && (
+                <p className={styles.fieldHint}>
+                  Save the project first; then you can upload JS files for analysis (max 10MB each) and custom
+                  extension files.
+                </p>
+              )}
 
               {/* Custom Extension Files */}
               {canUpload && (
@@ -731,7 +881,7 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                       </p>
 
                       {uploadError && (
-                        <p style={{ color: 'var(--error)', fontSize: 'var(--text-xs)', marginBottom: '8px' }}>{uploadError}</p>
+                        <p className={styles.inlineError}>{uploadError}</p>
                       )}
 
                       {CUSTOM_FILE_TYPES.map(({ key, label, accept, hint, guide }) => (
@@ -741,7 +891,7 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                             <button
                               type="button"
                               onClick={() => setGuideModal(key)}
-                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', padding: 0, display: 'flex' }}
+                              className={styles.helpButton}
                               title={`Format guide for ${label}`}
                             >
                               <HelpCircle size={13} />
@@ -771,15 +921,15 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                             </button>
                             {customFiles[key] && (
                               <>
-                                <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>
+                                <span className={styles.itemMeta}>
                                   <FileText size={12} style={{ display: 'inline', marginRight: '4px' }} />
                                   {customFiles[key]!.name} ({(customFiles[key]!.size / 1024).toFixed(1)} KB)
                                 </span>
                                 <button
                                   type="button"
-                                  className="secondaryButton"
+                                  className={styles.removeButton}
                                   onClick={() => handleCustomFileDelete(key)}
-                                  style={{ fontSize: 'var(--text-xs)', padding: '4px 6px', color: 'var(--error)' }}
+                                  title={`Delete ${customFiles[key]!.name}`}
                                 >
                                   <Trash2 size={12} />
                                 </button>
@@ -823,20 +973,25 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                     {isUploading ? <Loader2 size={13} className={styles.spin} /> : <Upload size={13} />}
                     {isUploading ? ' Uploading...' : ' Upload JS Files'}
                   </button>
+                  {jsFileError && <p className={styles.inlineError}>{jsFileError}</p>}
 
                   {uploadedFiles.length > 0 && (
-                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>
-                      <p style={{ marginBottom: '4px' }}>{uploadedFiles.length} file(s) uploaded ({(uploadedFiles.reduce((sum, f) => sum + f.size, 0) / 1024).toFixed(0)} KB total)</p>
+                    <div className={styles.itemList}>
+                      <p className={styles.fieldHint}>{uploadedFiles.length} file(s) uploaded ({(uploadedFiles.reduce((sum, f) => sum + f.size, 0) / 1024).toFixed(0)} KB total)</p>
                       {uploadedFiles.map(f => (
-                        <div key={f.name} style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '2px 0' }}>
-                          <FileText size={11} />
-                          <span>{f.name} ({(f.size / 1024).toFixed(1)} KB)</span>
+                        <div key={f.name} className={styles.itemRow}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                            <FileText size={12} />
+                            {f.name}
+                            <span className={styles.itemMeta}>({(f.size / 1024).toFixed(1)} KB)</span>
+                          </span>
                           <button
                             type="button"
+                            className={styles.removeButton}
                             onClick={() => handleJsFileDelete(f.name)}
-                            style={{ background: 'none', border: 'none', color: 'var(--error)', cursor: 'pointer', padding: '2px' }}
+                            title={`Delete ${f.name}`}
                           >
-                            <Trash2 size={11} />
+                            <Trash2 size={12} />
                           </button>
                         </div>
                       ))}
@@ -872,7 +1027,7 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
                 marginBottom: '16px',
                 whiteSpace: 'pre-wrap',
                 wordBreak: 'break-word',
-                border: '1px solid var(--border-primary, #2a2a4a)',
+                border: '1px solid var(--border-default)',
               }}>
                 {guide.example}
               </pre>
@@ -902,7 +1057,7 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
         }
       >
         <div style={{ fontSize: 'var(--text-sm)', lineHeight: '1.6' }}>
-          <p style={{ color: 'var(--error)', marginBottom: '12px', fontWeight: 500 }}>
+          <p style={{ color: 'var(--form-danger)', marginBottom: '12px', fontWeight: 500 }}>
             The file was not uploaded because it does not match the expected format.
           </p>
           <pre style={{
@@ -912,7 +1067,7 @@ export function JsReconSection({ data, updateField, projectId, mode, onRun }: Js
             fontSize: 'var(--text-xs)',
             whiteSpace: 'pre-wrap',
             wordBreak: 'break-word',
-            border: '1px solid var(--error, #ef4444)',
+            border: '1px solid var(--form-danger)',
           }}>
             {validationError}
           </pre>

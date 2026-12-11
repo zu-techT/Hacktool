@@ -1,0 +1,15 @@
+# Password logins for the lab's planted users only. Generous limits: a scenario runs hydra
+# against it, and throttling would turn a found password into a timeout.
+Port 22
+PermitRootLogin no
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PubkeyAuthentication no
+MaxAuthTries 50
+MaxStartups 100:30:200
+# OpenSSH 9.8+ refuses a source after failed logins by default: hydra then stalls on reset
+# connections, and a scenario measures the penalty instead of the list choice.
+PerSourcePenalties no
+LoginGraceTime 30
+UseDNS no
+LogLevel VERBOSE

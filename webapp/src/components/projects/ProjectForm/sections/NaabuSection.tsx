@@ -21,7 +21,7 @@ export function NaabuSection({ data, updateField, onRun }: NaabuSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Radio size={16} />
@@ -36,13 +36,7 @@ export function NaabuSection({ data, updateField, onRun }: NaabuSectionProps) {
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Naabu Port Scanner"
             >
               <Play size={10} /> Run partial recon
@@ -160,6 +154,21 @@ export function NaabuSection({ data, updateField, onRun }: NaabuSectionProps) {
               </div>
 
               <div className={styles.fieldGroup}>
+                <label className={styles.fieldLabel}>Run Timeout (s)</label>
+                <input
+                  type="number"
+                  className="textInput"
+                  value={data.naabuRunTimeout ?? 1800}
+                  onChange={(e) => updateField('naabuRunTimeout', parseInt(e.target.value) || 1800)}
+                  min={1}
+                  max={86400}
+                />
+                <span className={styles.fieldHint}>
+                  Cap on the whole naabu run, in seconds. When it is reached the container is stopped and the scan goes on: the open ports found so far are kept, and the targets naabu had not finished are recorded as not checked, never as having no open port. A low rate limit (or the engagement ceiling) slows the run, so a long target list may need more.
+                </span>
+              </div>
+
+              <div className={styles.fieldGroup}>
                 <label className={styles.fieldLabel}>Scan Type</label>
                 <select
                   className="select"
@@ -236,16 +245,6 @@ export function NaabuSection({ data, updateField, onRun }: NaabuSectionProps) {
                     onChange={(checked) => updateField('portScanAiPortCatalogEnabled', checked)}
                   />
                 </div>
-              </div>
-
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Docker Image</label>
-                <input
-                  type="text"
-                  className="textInput"
-                  value={data.naabuDockerImage}
-                  disabled
-                />
               </div>
             </>
           )}

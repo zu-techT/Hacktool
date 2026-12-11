@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Plus, Pencil, Trash2, Loader2, AlertTriangle, CheckCircle2, XCircle, Server, Terminal, Globe, Zap, Eye, EyeOff } from 'lucide-react'
 import {
   mcpServerSchema,
@@ -8,16 +9,30 @@ import {
   TRANSPORTS,
   BUILTIN_RESERVED_TOOL_NAMES,
   SYSTEM_SERVER_IDS,
+  STDIO_ADMIN_ONLY_MESSAGE,
   type MCPServer,
   type ToolSpec,
   type Transport,
   type Phase,
 } from '@/lib/mcp/schema'
 import { MCP_PRESETS, PRESET_CATEGORY_LABELS, type McpPreset } from '@/lib/mcp/presets'
-import { useAlertModal } from '@/components/ui'
+import { useAlertModal, useToast } from '@/components/ui'
+import { StepUpModal } from '@/components/auth/StepUpModal'
+import { readApiError, toApiError, type ApiError } from '@/lib/apiError'
+import { actionFailedText, failureText, saveWarningLines } from '../failureText'
 import { useDirtyState } from '@/hooks/useDirtyState'
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard'
+import { readMcpServersFresh } from '@/hooks/useMcpServers'
 import styles from './McpServersTab.module.css'
+
+/**
+ * The secret a save or test was refused for because the URL, or a stdio server's command,
+ * changed (HD-24): `auth.token`, `headers.<name>` or `env.<name>`, with the server's sentence.
+ */
+function reentryOf(err: ApiError): { field: string; message: string } | null {
+  const field = err.body?.field
+  return err.code === 'secret_reentry_required' && typeof field === 'string' ? { field, message: err.reason } : null
+}
 
 interface Props {
   userId: string
@@ -167,14 +182,34 @@ function emptyServer(): MCPServer {
   }
 }
 
+/**
+ * A listed server as the table and the editor read it. The list route returns rows as
+ * stored and the schema's defaults apply only on save, so a row written by a script or
+ * an older version can lack the two lists read here without a guard.
+ */
+function withListDefaults(srv: MCPServer): MCPServer {
+  return {
+    ...srv,
+    tools: Array.isArray(srv.tools) ? srv.tools : [],
+    default_phases: Array.isArray(srv.default_phases) ? srv.default_phases : [...PHASES],
+  }
+}
+
 function transportIcon(t: Transport) {
   if (t === 'stdio') return <Terminal size={14} />
   return <Globe size={14} />
 }
 
+const LOAD_FAILED = "Couldn't load your MCP Tool Plugins"
+
 export default function McpServersTab({ userId, onDirtyChange }: Props) {
   const [servers, setServers] = useState<MCPServer[]>([])
+  // Whether this account's stdio servers run (an administrator's: NF-14). The server
+  // refuses the rest anyway; until it answers, nothing is greyed out.
+  const [stdioAllowed, setStdioAllowed] = useState(true)
   const [loading, setLoading] = useState(false)
+  // Never a silent empty list: that reads as "nothing saved" and invites a duplicate.
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [editing, setEditing] = useState<MCPServer | null>(null)
   const [isNew, setIsNew] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -183,7 +218,27 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
   const [saving, setSaving] = useState(false)
   const [topLevelError, setTopLevelError] = useState<string | null>(null)
   const [tokenVisible, setTokenVisible] = useState(false)
+  // Focus target after a re-entry refusal: the token input, the headers box or the env box.
+  const tokenInput = useRef<HTMLInputElement | null>(null)
+  const headersInput = useRef<HTMLTextAreaElement | null>(null)
+  const envInput = useRef<HTMLTextAreaElement | null>(null)
+  const [reentryFocus, setReentryFocus] = useState<{ field: string } | null>(null)
+  useEffect(() => {
+    if (!reentryFocus) return
+    const { field } = reentryFocus
+    const target = field === 'auth.token' ? tokenInput.current
+      : field.startsWith('env.') ? envInput.current : headersInput.current
+    target?.focus()
+  }, [reentryFocus])
   const { dangerConfirm, alertError } = useAlertModal()
+  const toast = useToast()
+  const queryClient = useQueryClient()
+
+  // The save is stored even when the agent did not reload it; say so.
+  const warnIfNotReloaded = useCallback((body: unknown) => {
+    const lines = saveWarningLines(body)
+    if (lines.length) toast.warning(lines.join('\n'), 'Saved, but not live yet')
+  }, [toast])
 
   // Dirty tracking only matters in the edit/add view. Baseline is set when
   // entering that view: an existing server for edit (dirty on any change), or an
@@ -196,20 +251,22 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
   useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
+  // Always from the server, on opening and after each write here; the answer also updates the
+  // shared query the tool matrix and the AI drawer read.
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const r = await fetch(`/api/users/${userId}/mcp`)
-      if (r.ok) {
-        const data = await r.json()
-        setServers(Array.isArray(data.servers) ? data.servers : [])
-      }
+      const data = await readMcpServersFresh(queryClient, userId)
+      setServers(Array.isArray(data.servers) ? (data.servers as MCPServer[]).map(withListDefaults) : [])
+      setStdioAllowed(data.stdioAllowed !== false)
+      setLoadError(null)
     } catch (e) {
       console.error('load mcp servers', e)
+      setLoadError(failureText(LOAD_FAILED, e))
     } finally {
       setLoading(false)
     }
-  }, [userId])
+  }, [userId, queryClient])
 
   useEffect(() => {
     if (userId) load()
@@ -293,19 +350,53 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ server: draft, userId }),
       })
-      const data = await r.json()
-      setTestResult(data as TestResult)
+      if (!r.ok) {
+        const err = await readApiError(r, 'The MCP test failed')
+        const reentry = reentryOf(err)
+        if (reentry) {
+          setErrors({ [reentry.field]: reentry.message })
+          setReentryFocus({ field: reentry.field })
+        }
+        throw err
+      }
+      const data = await r.json() as Partial<TestResult>
+      setTestResult({
+        ok: data.ok === true,
+        elapsed_ms: typeof data.elapsed_ms === 'number' ? data.elapsed_ms : 0,
+        discovered_tools: Array.isArray(data.discovered_tools) ? data.discovered_tools : [],
+        error: typeof data.error === 'string' ? data.error : null,
+        warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      })
     } catch (e) {
       setTestResult({
         ok: false,
         elapsed_ms: 0,
         discovered_tools: [],
-        error: e instanceof Error ? e.message : 'unknown error',
+        error: toApiError(e, 'The MCP test failed').message,
         warnings: [],
       })
     } finally {
       setTesting(false)
     }
+  }
+
+  // A saved server re-pointed (a new URL, stdio command or transport) asks for the
+  // signed-in person's password (ID-25); the dialog sends it with the same save.
+  const [stepUpOpen, setStepUpOpen] = useState(false)
+  const sendSave = (srv: MCPServer, stepUpPassword?: string) => fetch(
+    isNew ? `/api/users/${userId}/mcp` : `/api/users/${userId}/mcp/${encodeURIComponent(srv.id)}`,
+    {
+      method: isNew ? 'POST' : 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(stepUpPassword ? { ...srv, stepUpPassword } : srv),
+    },
+  )
+  const saved = async (r: Response) => {
+    warnIfNotReloaded(await r.json().catch(() => null))
+    await load()
+    setEditing(null)
+    setErrors({})
+    setTestResult(null)
   }
 
   const onSave = async () => {
@@ -318,35 +409,43 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
     setSaving(true)
     setTopLevelError(null)
     try {
-      const url = isNew
-        ? `/api/users/${userId}/mcp`
-        : `/api/users/${userId}/mcp/${encodeURIComponent(editing.id)}`
-      const r = await fetch(url, {
-        method: isNew ? 'POST' : 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editing),
-      })
-      const data = await r.json()
+      const r = await sendSave(editing)
       if (!r.ok) {
-        setTopLevelError(data.error || `request failed (${r.status})`)
-        if (Array.isArray(data.issues)) {
+        const err = await readApiError(r, isNew ? 'Failed to add the MCP Tool Plugin' : 'Failed to update the MCP Tool Plugin')
+        if (err.code === 'step_up_required') {
+          setStepUpOpen(true)
+          return
+        }
+        setTopLevelError(err.message)
+        const issues = err.body?.issues
+        if (Array.isArray(issues)) {
           const issueMap: Record<string, string> = {}
-          for (const i of data.issues) {
+          for (const i of issues) {
             issueMap[(i.path || []).join('.')] = i.message
           }
           setErrors(issueMap)
         }
+        const reentry = reentryOf(err)
+        if (reentry) {
+          setErrors({ [reentry.field]: reentry.message })
+          setReentryFocus({ field: reentry.field })
+        }
         return
       }
-      await load()
-      setEditing(null)
-      setErrors({})
-      setTestResult(null)
+      await saved(r)
     } catch (e) {
-      setTopLevelError(e instanceof Error ? e.message : 'unknown error')
+      setTopLevelError(toApiError(e, isNew ? 'Failed to add the MCP Tool Plugin' : 'Failed to update the MCP Tool Plugin').message)
     } finally {
       setSaving(false)
     }
+  }
+
+  const confirmStepUp = async (password: string) => {
+    if (!editing) return
+    const r = await sendSave(editing, password)
+    // Thrown, the dialog stays open and shows why (a wrong password, a lockout).
+    if (!r.ok) throw await readApiError(r, 'Failed to update the MCP Tool Plugin')
+    await saved(r)
   }
 
   const onDelete = async (serverId: string) => {
@@ -360,13 +459,13 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
         method: 'DELETE',
       })
       if (r.ok) {
+        warnIfNotReloaded(await r.json().catch(() => null))
         await load()
       } else {
-        const data = await r.json().catch(() => ({}))
-        await alertError(data.error || `Delete failed (${r.status})`, 'Delete MCP Tool Plugin')
+        await alertError((await readApiError(r, 'Delete failed')).message, 'Delete MCP Tool Plugin')
       }
     } catch (e) {
-      await alertError(e instanceof Error ? e.message : 'Delete failed', 'Delete MCP Tool Plugin')
+      await alertError(toApiError(e, 'Delete failed').message, 'Delete MCP Tool Plugin')
     }
   }
 
@@ -378,9 +477,12 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updated),
       })
-      if (r.ok) await load()
+      if (!r.ok) throw await readApiError(r, 'the server gave no reason')
+      warnIfNotReloaded(await r.json().catch(() => null))
+      await load()
     } catch (e) {
       console.error('toggle enabled', e)
+      toast.error(actionFailedText(updated.enabled ? 'Enable' : 'Disable', e))
     }
   }
 
@@ -479,6 +581,13 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
 
         {loading && <p className={styles.muted}><Loader2 className={styles.spin} size={14} /> Loading…</p>}
 
+        {!loading && loadError && (
+          <div className={styles.errorBanner} role="alert">
+            <AlertTriangle size={14} /> {loadError}.{' '}
+            <button type="button" className="textButton" onClick={load}>Retry</button>
+          </div>
+        )}
+
         {/* Quick-Add presets - 10 publicly-available MCPs vetted for pentest workflow */}
         {!loading && (
           <div className={styles.presetsBlock}>
@@ -491,12 +600,14 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
             <div className={styles.presetsGrid}>
               {MCP_PRESETS.map(preset => {
                 const alreadyAdded = servers.some(s => s.id === preset.template.id)
+                const stdioRefused = !stdioAllowed && preset.template.transport === 'stdio'
                 return (
                   <button
                     key={preset.key}
                     className={styles.presetCard}
                     onClick={() => startFromPreset(preset)}
-                    title={preset.whyForRedamon}
+                    disabled={stdioRefused}
+                    title={stdioRefused ? STDIO_ADMIN_ONLY_MESSAGE : preset.whyForRedamon}
                   >
                     <div className={styles.presetCardTop}>
                       <span className={styles.presetCardLabel}>{preset.label}</span>
@@ -519,7 +630,7 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
           </div>
         )}
 
-        {!loading && servers.length === 0 && (
+        {!loading && !loadError && servers.length === 0 && (
           <p className={styles.muted}>No saved MCP Tool Plugins yet - pick one from Quick add above, or click Add MCP to configure one manually.</p>
         )}
 
@@ -535,7 +646,10 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
               </tr>
             </thead>
             <tbody>
-              {servers.map(srv => (
+              {servers.map(srv => {
+                // Kept in the member's settings, never run: the agent is shared (NF-14).
+                const notRun = !stdioAllowed && srv.transport === 'stdio'
+                return (
                 <tr key={srv.id}>
                   <td>
                     <div className={styles.cellTitle}>{srv.name || srv.id}</div>
@@ -545,13 +659,15 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
                     <span className={styles.transportPill}>
                       {transportIcon(srv.transport)} {srv.transport}
                     </span>
+                    {notRun && <div className={styles.cellSub} role="note">{STDIO_ADMIN_ONLY_MESSAGE}</div>}
                   </td>
                   <td>{srv.tools.length}</td>
                   <td>
-                    <label className={styles.switch}>
+                    <label className={styles.switch} title={notRun ? STDIO_ADMIN_ONLY_MESSAGE : undefined}>
                       <input
                         type="checkbox"
-                        checked={srv.enabled}
+                        checked={srv.enabled && !notRun}
+                        disabled={notRun}
                         onChange={() => onToggleEnabled(srv)}
                       />
                       <span></span>
@@ -566,7 +682,8 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
                     </button>
                   </td>
                 </tr>
-              ))}
+                )
+              })}
             </tbody>
           </table>
         )}
@@ -581,7 +698,7 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
 
   return (
     <div className={styles.section}>
-      <div className={styles.sectionHeader}>
+      <div className={`${styles.sectionHeader} ${styles.stickyHeader}`}>
         <h2 className={styles.sectionTitle}>
           <Server size={18} /> {isNew ? 'Add MCP' : `Edit MCP Tool Plugin: ${editing.id}`}
         </h2>
@@ -711,7 +828,9 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
         <label className={styles.field}>
           <span>transport</span>
           <select value={editing.transport} onChange={e => updateField('transport', e.target.value as Transport)}>
-            {TRANSPORTS.map(t => <option key={t} value={t}>{t}</option>)}
+            {TRANSPORTS.map(t => (
+              <option key={t} value={t} disabled={t === 'stdio' && !stdioAllowed && editing.transport !== 'stdio'}>{t}</option>
+            ))}
           </select>
         </label>
 
@@ -790,6 +909,8 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
               <span>auth (bearer token, optional)</span>
               <div className={styles.tokenInputRow}>
                 <input
+                  ref={tokenInput}
+                  aria-label="bearer token"
                   type={tokenVisible ? 'text' : 'password'}
                   value={editing.auth?.token || ''}
                   onChange={e => updateField('auth', e.target.value
@@ -811,10 +932,12 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
               <span className={styles.muted} style={{ fontSize: '11px' }}>
                 Sent as <code>Authorization: Bearer …</code> on every MCP request.
               </span>
+              {errOf('auth.token') && <span className={styles.fieldErr} role="alert">{errOf('auth.token')}</span>}
             </div>
             <label className={`${styles.field} ${styles.fieldWide}`}>
               <span>custom headers (one per line, <code>Header-Name: value</code>)</span>
               <textarea
+                ref={headersInput}
                 rows={3}
                 value={Object.entries(editing.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')}
                 onChange={e => {
@@ -835,6 +958,9 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
               <span className={styles.muted} style={{ fontSize: '11px' }}>
                 Sent verbatim on every MCP request alongside the bearer token. Used by multi-tenant APIs (e.g. Censys requires <code>X-Organization-ID</code>).
               </span>
+              {Object.keys(errors).filter(k => k.startsWith('headers.')).map(k => (
+                <span key={k} className={styles.fieldErr} role="alert">{errors[k]}</span>
+              ))}
             </label>
           </>
         )}
@@ -872,6 +998,7 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
             <label className={`${styles.field} ${styles.fieldWide}`}>
               <span>env vars (one per line, <code>KEY=VALUE</code>)</span>
               <textarea
+                ref={envInput}
                 rows={4}
                 value={Object.entries(editing.env || {}).map(([k, v]) => `${k}=${v}`).join('\n')}
                 onChange={e => {
@@ -894,6 +1021,9 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
               <span className={styles.muted} style={{ fontSize: '11px' }}>
                 Passed to the spawned process as environment variables. Used by stdio MCPs that read API keys from env (Shodan, VirusTotal, Snyk, etc.). Stored as plaintext in the DB.
               </span>
+              {Object.keys(errors).filter(k => k.startsWith('env.')).map(k => (
+                <span key={k} className={styles.fieldErr} role="alert">{errors[k]}</span>
+              ))}
             </label>
           </>
         )}
@@ -1025,6 +1155,16 @@ export default function McpServersTab({ userId, onDirtyChange }: Props) {
           </div>
         </div>
       ))}
+      {stepUpOpen && (
+        <StepUpModal
+          isOpen
+          title="Confirm the new endpoint"
+          message="This MCP Tool Plugin's secrets and the agent's tool calls will go to a new address or process. Enter your password to save the change."
+          confirmLabel="Save"
+          onConfirm={confirmStepUp}
+          onClose={() => setStepUpOpen(false)}
+        />
+      )}
     </div>
   )
 }

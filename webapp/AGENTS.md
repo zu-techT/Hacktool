@@ -10,12 +10,32 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
 
 | Action | Skill |
 | ------ | ----- |
+| Adding a Tradecraft setting, table or column | `tradecraft-library` |
 | Adding a built-in attack skill to the agent | `builtin-agent-skill` |
+| Adding a non-chat provider type, or a path that picks any provider row | `llm-provider-integration` |
+| Adding a path a project collaborator can reach, or a ticket, token or job that carries a tenant and an actor | `rbac-authz` |
+| Adding a tool AI Navigator can call | `navigator` |
+| Adding an agent model call site, a retry loop, or a path that builds an LLM from a model id | `agent-in-the-loop` |
 | Adding or integrating an LLM provider | `llm-provider-integration` |
+| Adding, removing or changing a tool on the inbound MCP server | `mcp-server-tools` |
+| Changing MCP token scopes, their UI wording, or the MCP API reference generator | `mcp-server-tools` |
+| Changing how a triage score, review or verdict is computed or written | `priority-board-triage` |
+| Changing how plugin services, networks or the plugins overlay are started by redamon.sh or compose | `plugin-platform` |
 | Changing or adding a project setting or default value | `project-settings-cascade` |
+| Editing AI Navigator (agentic/navigator, lib/navigator, the navigator routes or components) | `navigator` |
+| Editing Tradecraft (agentic/tradecraft, lib/tradecraft, the tradecraft routes or components) | `tradecraft-library` |
 | Editing a Prisma @default, a Python settings default, or the /defaults endpoint | `project-settings-cascade` |
 | Editing agent skill classification, phase injection, or the attack-skill UI | `builtin-agent-skill` |
 | Editing model-id routing or provider credential handling | `llm-provider-integration` |
+| Editing the Agent in the Loop broker, adapter, routes or loop MCP tools | `agent-in-the-loop` |
+| Editing the Logs tab, its routes, lib/logs or a logging setting | `logs-management` |
+| Editing the Priority Board, the triage graph mixin, or the MCP triage tools | `priority-board-triage` |
+| Editing the agent's log routing or levels, or a scan's detail writer (tool_log.py, detail_log.py) | `logs-management` |
+| Editing the caller-supplied Cypher filters (injectProjectFilter.ts, graph_db/tenant_filter.py) | `rbac-authz` |
+| Editing the log archive, the logs file service or the sweeper (recon_orchestrator/log_archive) | `logs-management` |
+| Editing the plugin platform: the plugins lib or routes, the plugin runner, or the Gateway | `plugin-platform` |
+| Editing webapp/src/lib/authz, a route's permission guard, or the route manifest | `rbac-authz` |
+| Removing a scan container, or editing _discard, in recon_orchestrator/container_manager.py | `logs-management` |
 
 ---
 
@@ -24,6 +44,40 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
 <!-- Add a rule only if an agent breaks it while working elsewhere AND cannot
      discover it from the file being edited. Component patterns belong in a
      scoped skill. See the root AGENTS.md for repo-wide rules. -->
+
+- **NEVER write a user's own agent skill (`UserAttackSkill`) except through
+  [userSkillWrites.ts](src/lib/userSkillWrites.ts).** It holds the per-user lock
+  that makes the unique-name check and the 1,000-skill cap exact, and writes the
+  audit row. Names are compared by a key computed IN SQL
+  ([userSkillNames.ts](src/lib/userSkillNames.ts)), never in JavaScript.
+- **ALWAYS pass a written `attackSkillConfig` through
+  `normalizeUserSkillToggles`** ([userSkills.ts](src/lib/userSkills.ts)), or
+  through `validateCrossFieldRules`, which applies it and replaces the value. A
+  user skill is on only when its toggle is `true` (missing is OFF, in the form,
+  the tooltip, the agent payload and the agent), at most 20 of the owner's
+  skills may be on, ids the owner does not have are dropped, and a quarantined
+  skill cannot be turned on. Write project rows that change toggles through
+  Prisma, never raw SQL, so `updatedAt` moves and an open form gets a stale
+  save instead of reverting the change.
+- **NEVER answer a failure with the exception's text, and never let the
+  browser drop its cause.** A route's catch answers `internalError(err,
+  '<fixed sentence>')` ([routeErrors.ts](src/lib/routeErrors.ts)): `{error,
+  code}`, where `code` is the Prisma or Neo4j code, the errno or the class,
+  because `error.message` can quote query values, target data or keys. A handler
+  without try/catch is wrapped in `withRouteErrors` (Next's own 500 has no body);
+  a service that failed answers `upstreamFailureResponse` /
+  `upstreamErrorResponse`. The browser reads a failure with `readApiError` /
+  `fetchJson` ([apiError.ts](src/lib/apiError.ts)), whose message carries the
+  code and HTTP status, so a screenshot is enough to tell the causes apart.
+- **NEVER check ownership or admin rights outside
+  [src/lib/authz/](src/lib/authz/); call `can()` / `projectAccess()`.** A route
+  asks its permission through `requirePermission` ([guards.ts](src/lib/authz/guards.ts)),
+  `requireSelfPermission` or `requireSessionPermission`, lists projects through
+  `visibleProjectsWhere()` and per-user rows through `ownsRow()`; an inline
+  `project.userId === user` or `role === 'admin'` is a second policy that the
+  next permission or sharing change misses ([authzStaticGuard.test.ts](src/lib/authz/authzStaticGuard.test.ts)
+  fails on one). The route's manifest entry names the same permission
+  ([routePermissions.test.ts](src/lib/authz/routePermissions.test.ts)).
 
 ---
 
@@ -37,12 +91,30 @@ Tailwind) · Vitest 4. Runs in the `webapp` container; build via Docker.
 
 ```
 src/app/          App Router routes + API route handlers (src/app/api/**)
-src/components/   React components
+src/components/   React components (shared primitives, incl. useAlertModal, in src/components/ui)
 src/context/      React context providers        src/providers/  provider wrappers
-src/hooks/        hooks (e.g. useAlertModal)      src/lib/        client/server utilities
+src/hooks/        hooks                          src/lib/        client/server utilities
 src/types/        shared TS types                 src/middleware.ts  edge middleware
 server_actions/   Next.js server actions          prisma/schema.prisma  data model
 ```
+
+The plugin platform (always on; plugins themselves are installed on demand) is
+`src/lib/plugins/`, its routes `src/app/api/{plugins,plugin-gateway,plugin-runner,internal/plugins}/`,
+its UI `src/components/plugins/` and `src/app/plugins/`; the `plugin-platform` skill holds its rules.
+
+The per-person Kali sandboxes are `src/lib/sandbox/`: `gateway.ts` decides who may have one
+and with which projects (only from `src/lib/authz/` helpers; a sandbox belongs to the person
+doing the work, never the project's owner), `lifecycle.ts` stops them on access loss, account
+end, project deletion and emergency stop, and `contract.ts` mirrors the two Python contract
+copies (`tests/test_sandbox_contract.py` keeps them equal). Their routes are
+`src/app/api/internal/agent/sandbox/` (the agent's, master key) and
+`src/app/api/agent/sandbox/status/`; [README.KALI_SANDBOX.md](../docs/readmes/README.KALI_SANDBOX.md)
+is the design.
+
+Tradecraft is `src/lib/tradecraft/`, its routes `src/app/api/users/[id]/tradecraft-resources/`,
+`src/app/api/users/[id]/tradecraft-settings/`, `src/app/api/projects/[id]/tradecraft/` and
+`src/app/api/internal/agent/tradecraft/`, its UI `src/components/settings/tradecraft/`; the
+`tradecraft-library` skill holds its rules.
 
 ## COMMANDS
 
@@ -51,7 +123,7 @@ server_actions/   Next.js server actions          prisma/schema.prisma  data mod
 cd webapp
 npm run test          # vitest run --no-file-parallelism (full parallelism OOMs the box)
 npm run type-check    # tsc --noEmit
-npm run lint          # next lint
+npm run lint          # eslint . (eslint.config.mjs: Next's core-web-vitals + typescript configs)
 
 # Prisma schema changes: db push, NOT migrate
 docker compose exec webapp npx prisma db push
@@ -63,5 +135,5 @@ docker compose exec webapp npx prisma db push
 - [ ] `npm run test` green (with `--no-file-parallelism`).
 - [ ] New or changed behaviour is covered by a test (see the `redamon-testing` skill for where + how).
 - [ ] Prisma schema edited? Applied with `db push` (not `prisma migrate`) and client regenerated.
-- [ ] UI prompts/alerts use the `useAlertModal` hook, never `window.alert` / `window.confirm`.
+- [ ] UI prompts/alerts use the `useAlertModal` hook (`import { useAlertModal } from '@/components/ui'`), never `window.alert` / `window.confirm`.
 - [ ] Rebuilt the webapp image (prod) or relied on dev hot-reload as appropriate.

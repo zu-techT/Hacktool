@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { orchestratorFetch } from '@/lib/orchestrator'
+import { internalError, upstreamErrorResponse, upstreamFailureResponse } from '@/lib/routeErrors'
 
 const RECON_ORCHESTRATOR_URL = process.env.RECON_ORCHESTRATOR_URL || 'http://localhost:8010'
+const FAILED = 'Failed to stop GitHub hunt'
 
 interface RouteParams {
   params: Promise<{ projectId: string }>
@@ -11,29 +13,26 @@ interface RouteParams {
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'scan:secrets', { projectId })
+    if (auth instanceof NextResponse) return auth
 
-    const response = await orchestratorFetch(`${RECON_ORCHESTRATOR_URL}/github-hunt/${projectId}/stop`, {
-      method: 'POST',
-    })
+    let response: Response
+    try {
+      response = await orchestratorFetch(`${RECON_ORCHESTRATOR_URL}/github-hunt/${projectId}/stop`, {
+        method: 'POST',
+      })
+    } catch (error) {
+      return upstreamFailureResponse('orchestrator', error, FAILED)
+    }
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      return NextResponse.json(
-        { error: errorData.detail || 'Failed to stop GitHub hunt' },
-        { status: response.status }
-      )
+      return upstreamErrorResponse('orchestrator', response, FAILED, { forwardText: true })
     }
 
     const data = await response.json()
     return NextResponse.json(data)
 
   } catch (error) {
-    console.error('Error stopping GitHub hunt:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 }
-    )
+    return internalError(error, FAILED, { log: 'Error stopping GitHub hunt' })
   }
 }

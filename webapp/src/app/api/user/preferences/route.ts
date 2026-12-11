@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { Prisma } from '@prisma/client'
 import prisma from '@/lib/prisma'
 import { requireSession } from '@/lib/session'
+import { internalError } from '@/lib/routeErrors'
 
 export async function GET() {
   const session = await requireSession()
@@ -18,8 +19,7 @@ export async function GET() {
     const prefs = (user.uiPreferences ?? {}) as Prisma.JsonObject
     return NextResponse.json(prefs)
   } catch (error) {
-    console.error('Failed to fetch user preferences:', error)
-    return NextResponse.json({ error: 'Failed to fetch preferences' }, { status: 500 })
+    return internalError(error, 'Failed to fetch preferences', { log: 'Failed to fetch user preferences' })
   }
 }
 
@@ -52,14 +52,15 @@ export async function PATCH(request: NextRequest) {
     }
     const current = (user.uiPreferences ?? {}) as Prisma.InputJsonObject
     const next: Prisma.InputJsonObject = { ...current, [featureKey]: value as Prisma.InputJsonValue }
-    const updated = await prisma.user.update({
+    await prisma.user.update({
       where: { id: session.userId },
       data: { uiPreferences: next },
-      select: { uiPreferences: true },
+      select: { id: true },
     })
-    return NextResponse.json(updated.uiPreferences ?? {})
+    // The value is stored as sent, so the answer carries nothing: echoing the whole blob (165 KB on
+    // a measured account, for a write some tables make every minute) cost more than the write.
+    return new NextResponse(null, { status: 204 })
   } catch (error) {
-    console.error('Failed to update user preferences:', error)
-    return NextResponse.json({ error: 'Failed to update preferences' }, { status: 500 })
+    return internalError(error, 'Failed to update preferences', { log: 'Failed to update user preferences' })
   }
 }

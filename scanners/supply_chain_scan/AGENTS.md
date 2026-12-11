@@ -13,7 +13,11 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
 
 | Action | Skill |
 | ------ | ----- |
+| Editing the Logs tab, its routes, lib/logs or a logging setting | `logs-management` |
+| Editing the agent's log routing or levels, or a scan's detail writer (tool_log.py, detail_log.py) | `logs-management` |
+| Editing the log archive, the logs file service or the sweeper (recon_orchestrator/log_archive) | `logs-management` |
 | Editing the supply-chain scanner or its offline OSV database handling | `supply-chain-scan` |
+| Removing a scan container, or editing _discard, in recon_orchestrator/container_manager.py | `logs-management` |
 
 ---
 
@@ -26,7 +30,7 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
   container by default. It is **not baked** into the analyzer image (only the
   entrypoint is COPYed); every caller must **bind-mount** it at spawn, or the run
   dies with `ModuleNotFoundError: No module named 'supply_chain_common'` (see
-  [redamon.sh:2349](../../redamon.sh#L2349)).
+  the comment in `cmd_supply_chain_sync` in [redamon.sh](../../redamon.sh)).
 
 ---
 

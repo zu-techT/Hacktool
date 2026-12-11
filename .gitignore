@@ -109,6 +109,12 @@ recon/data/resolvers.txt
 # recon container, which volume-mounts the host's recon/ — so every scan dirtied
 # a tracked file and `./redamon.sh update` then refused to fast-forward.
 recon/main_recon_modules/data/mitre_db/.last_update
+# The years upstream did not serve, so they are retried once per TTL rather than
+# on every scan. Written at runtime, like .last_update.
+recon/main_recon_modules/data/mitre_db/.unavailable_years.json
+# The CVE year files. add_mitre.py downloads every missing year at scan time,
+# so the checkout ships none of them and a refresh never dirties a tracked file.
+recon/main_recon_modules/data/mitre_db/database/CVE-*.jsonl
 
 # Recon output files (contain sensitive scan data)
 recon/output/*.json
@@ -117,6 +123,9 @@ scanners/github_secret_hunt/output/*.json
 scanners/trufflehog_scan/output/*.json
 scanners/supply_chain_scan/output/*.json
 !recon/output/.gitkeep
+# One install's "already done" markers for the urlscan token backfill. Committed, they
+# would make every other install skip masking its own tokens.
+recon/output/.urlscan_backfill_*
 !scanners/gvm_scan/output/.gitkeep
 !scanners/github_secret_hunt/output/.gitkeep
 !scanners/trufflehog_scan/output/.gitkeep
@@ -129,12 +138,23 @@ scanners/ai_attack_surface_scan/output/
 *.xml
 *.gnmap
 
+# Stray scan/recon artifacts the MCP servers write into their own dir at runtime
+# (cookie jars, saved response bodies, DNS/fuzz output). Never commit target data.
+mcp/servers/results/
+mcp/servers/notes/
+mcp/servers/interactsh_payload.txt
+mcp/servers/cves.txt
+
 # Log files
 *.log
 /logs/
-agentic/logs/
+# 7.x's agent logs. No trailing slash: the docs name this folder, which a fresh clone lacks,
+# and a slash pattern matches only a directory that exists.
+agentic/logs
 agentic/cypherfix_codefix/logs/
 agentic/cypherfix_triage/logs/
+# The MCP presets' data (the agent's /app/logs): memory and sandbox files may hold target data.
+agentic/mcp-data/
 
 # Certificates & cryptographic key material
 *.pem
@@ -231,6 +251,8 @@ docs/readmes/agent_prompts/
 
 # DevergoLabs (separate local project kept at repo root, untracked)
 /DevergoLabs/
+# redamon-plugins (the plugin monorepo: its own git repository, kept at repo root, untracked)
+/redamon-plugins/
 
 # RedAmon local config (created by redamon.sh)
 .gvm-enabled
@@ -240,6 +262,9 @@ docs/readmes/agent_prompts/
 .gpu-enabled
 .gpu-disabled
 .torch-variant
+.update-pending
+.tradecraft-cache-removed
+.unpinned-images-removed
 
 # Claude Code config
 .claude/
@@ -250,6 +275,9 @@ bmark/
 # Knowledge base runtime data
 services/knowledge_base/data/
 **/.file_hashes.json
+# A root-owned leftover of an old mount point. Nothing reads it, and .dockerignore
+# keeps it out of the agent image, where it would shadow the baked kb_config.yaml.
+agentic/knowledge_base/
 
 # Deploy plan (local only)
 tooling/deploy/DEPLOY_PLAN_EC2.md
@@ -258,6 +286,10 @@ redamon-session-*.md
 
 # supply-chain guinea pig dry-run scratch output
 testing/guinea_pigs/supply_chain_target/.dryrun/
+
+# js_secret_lab sites: gen_lab.py assembles invented key-shaped values at run
+# time, so they must never be committed (GitHub push protection)
+testing/guinea_pigs/js_secret_lab/generated/
 
 # transient dir used by tests/redamon_env_block_test.sh (docker must see it,
 # so it cannot live in /tmp); always removed by the test itself
@@ -273,3 +305,15 @@ testing/guinea_pigs/supply_chain_target/.dryrun/
 
 # rushes demo-video skill: browser session state is a bearer credential
 .rushes/
+
+# RoE end-to-end validation corpus (local only: 40 disclosure-policy docs and
+# their run artifacts; not part of the shipped app or the test gate)
+/e2e_roe/
+
+# Local API keys for manual testing (credentials, never commit)
+/keys_for_test.md
+
+# jhaddix all.txt (~26 MB) that run_amass installs from the recon image on first
+# use, plus its in-flight temp name if a copy is interrupted
+recon/wordlists/jhaddix-all.txt
+recon/wordlists/.jhaddix-all.txt.*.tmp

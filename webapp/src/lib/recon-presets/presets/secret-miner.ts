@@ -38,7 +38,8 @@ Bug bounty hunters and pentesters targeting modern web applications built with R
   environment: 'external',
   parameters: {
     // Pipeline modules: skip port_scan and vuln_scan
-    scanModules: ['domain_discovery', 'http_probe', 'resource_enum', 'js_recon'],
+    scanModules: ['domain_discovery', 'http_probe', 'resource_enum'],
+    ipAttributionEnabled: true,
 
     // JS Recon (the main feature - default is false)
     jsReconEnabled: true,
@@ -47,6 +48,8 @@ Bug bounty hunters and pentesters targeting modern web applications built with R
     jsReconConcurrency: 10,
     jsReconValidateKeys: true,
     jsReconValidationTimeout: 5,
+    jsReconTrufflehogEnabled: true,
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
     jsReconExtractEndpoints: true,
     jsReconRegexPatterns: true,
     jsReconSourceMaps: true,
@@ -58,7 +61,6 @@ Bug bounty hunters and pentesters targeting modern web applications built with R
     jsReconIncludeFrameworkJs: true,
     jsReconIncludeArchivedJs: true,
     jsReconMinConfidence: 'low',
-    jsReconStandaloneCrawlDepth: 3,
 
     // Katana: deeper crawl for JS discovery
     katanaEnabled: true,
@@ -113,6 +115,7 @@ Bug bounty hunters and pentesters targeting modern web applications built with R
     cveLookupEnabled: false,
     securityCheckEnabled: false,
     nucleiEnabled: false,
+    tlsxEnabled: false,       // JS-analysis preset: no port scanning, so no TLS handshakes either
     mitreEnabled: false,
     osintEnrichmentEnabled: false,
   },

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
 import { mkdir, writeFile, readdir, stat, unlink } from 'fs/promises'
 import { existsSync } from 'fs'
 import path from 'path'
+import { internalError } from '@/lib/routeErrors'
 
 // Shared with the supply-chain scan container (named volume supply_chain_uploads).
 const SUPPLY_CHAIN_UPLOAD_PATH = process.env.SUPPLY_CHAIN_UPLOAD_PATH || '/data/supply-chain-uploads'
@@ -29,8 +30,8 @@ interface RouteParams {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'recon:read', { projectId })
+    if (auth instanceof NextResponse) return auth
     if (!PROJECT_ID_RE.test(projectId)) {
       return NextResponse.json({ error: 'Invalid project ID' }, { status: 400 })
     }
@@ -46,8 +47,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     }
     return NextResponse.json({ files })
   } catch (error) {
-    console.error('Error listing Supply-Chain uploads:', error)
-    return NextResponse.json({ error: 'Failed to list files' }, { status: 500 })
+    return internalError(error, 'Failed to list files', { log: 'Error listing Supply-Chain uploads' })
   }
 }
 
@@ -56,8 +56,8 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'scan:supply_chain', { projectId })
+    if (auth instanceof NextResponse) return auth
     if (!PROJECT_ID_RE.test(projectId)) {
       return NextResponse.json({ error: 'Invalid project ID' }, { status: 400 })
     }
@@ -116,22 +116,27 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     // one, so reporting success would send the operator to Start and silently
     // scan the previous SBOM. The one benign case is a project row that does
     // not exist yet (the form saves it later), which Prisma reports as P2025.
+    // The row's new updatedAt goes back to the settings form, whose next save is a
+    // compare-and-swap on it: without it the form reads this upload as a
+    // concurrent change and refuses its own save.
+    let projectUpdatedAt: Date | null = null
     try {
-      await prisma.project.update({ where: { id: projectId }, data: { supplyChainSbomFile: filename } })
+      const updated = await prisma.project.update({
+        where: { id: projectId }, data: { supplyChainSbomFile: filename }, select: { updatedAt: true },
+      })
+      projectUpdatedAt = updated.updatedAt
     } catch (err) {
       const code = (err as { code?: string })?.code
       if (code !== 'P2025') {
-        console.error('Uploaded SBOM but failed to record it as the scan input:', err)
-        return NextResponse.json(
-          { error: 'File saved but could not be set as the scan input. Try again.' },
-          { status: 500 })
+        return internalError(err, 'File saved but could not be set as the scan input. Try again.', {
+          log: 'Uploaded SBOM but failed to record it as the scan input',
+        })
       }
     }
 
-    return NextResponse.json({ success: true, filename, replaced })
+    return NextResponse.json({ success: true, filename, replaced, projectUpdatedAt })
   } catch (error) {
-    console.error('Error uploading SBOM:', error)
-    return NextResponse.json({ error: 'Failed to upload file' }, { status: 500 })
+    return internalError(error, 'Failed to upload file', { log: 'Error uploading SBOM' })
   }
 }
 
@@ -139,8 +144,8 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'scan:supply_chain', { projectId })
+    if (auth instanceof NextResponse) return auth
     if (!PROJECT_ID_RE.test(projectId)) {  // W3: same guard as GET/POST
       return NextResponse.json({ error: 'Invalid project ID' }, { status: 400 })
     }
@@ -150,7 +155,11 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
 
     const projectDir = path.join(SUPPLY_CHAIN_UPLOAD_PATH, projectId)
     const filePath = path.join(projectDir, filename)
-    if (existsSync(filePath)) await unlink(filePath)
+    if (existsSync(filePath)) {
+      // Gone between the check and the unlink is the state the caller asked for.
+      await unlink(filePath).catch((err: NodeJS.ErrnoException) => { if (err?.code !== 'ENOENT') throw err })
+    }
+    let projectUpdatedAt: Date | null = null
     try {
       const current = await prisma.project.findUnique({ where: { id: projectId }, select: { supplyChainSbomFile: true } })
       if (current?.supplyChainSbomFile === filename) {
@@ -158,11 +167,23 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
         // project with no upload at all - there is no older file to promote.
         // (This used to hunt for the most-recent survivor, which only made
         // sense while uploads accumulated.)
-        await prisma.project.update({ where: { id: projectId }, data: { supplyChainSbomFile: '' } })
+        const updated = await prisma.project.update({
+          where: { id: projectId }, data: { supplyChainSbomFile: '' }, select: { updatedAt: true },
+        })
+        projectUpdatedAt = updated.updatedAt
       }
-    } catch { /* skip */ }
-    return NextResponse.json({ success: true })
+    } catch (err) {
+      // The file is gone but the project may still name it as the scan input,
+      // so a Start would fail on a missing file: that is not a success. A row
+      // deleted meanwhile (P2025) has no input left to clear.
+      if ((err as { code?: string })?.code !== 'P2025') {
+        return internalError(err, 'File removed but could not be cleared as the scan input. Try again.', {
+          log: 'Deleted SBOM but failed to clear it as the scan input',
+        })
+      }
+    }
+    return NextResponse.json({ success: true, projectUpdatedAt })
   } catch (error) {
-    return NextResponse.json({ error: 'Failed to delete file' }, { status: 500 })
+    return internalError(error, 'Failed to delete file', { log: 'Error deleting Supply-Chain upload' })
   }
 }

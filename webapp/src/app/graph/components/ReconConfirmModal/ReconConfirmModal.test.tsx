@@ -7,6 +7,7 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
 import { ReconConfirmModal } from './ReconConfirmModal'
+import { resolveScopeGroups } from '@/lib/scopeGroups'
 
 const baseProps = {
   isOpen: true,
@@ -70,5 +71,62 @@ describe('ReconConfirmModal — scan mode choice', () => {
     for (const r of screen.getAllByRole('radio') as HTMLInputElement[]) {
       expect(r.disabled).toBe(true)
     }
+  })
+})
+
+describe('ReconConfirmModal — a Domain batch names its scope groups', () => {
+  const groups = resolveScopeGroups({
+    domainBatchMode: true, domainBatchHosts: ['*.acme.co.uk', 'www.beta.test', 'api.beta.test'],
+  }).groups
+
+  test('one label per group and the enumerated count, never a blank target', () => {
+    render(<ReconConfirmModal {...baseProps} targetDomain="" batchGroups={groups} stats={null} />)
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('2 scope groups: ')
+    expect(text).toContain('*.acme.co.uk (enumerated)')
+    expect(text).toContain('beta.test: www, api (listed)')
+    expect(text).toContain('1 enumerated group (may take hours)')
+    expect(text).not.toContain('fully enumerated')
+  })
+
+  test('a listed-only batch carries no enumeration warning', () => {
+    const listed = groups.filter(g => g.mode === 'exact')
+    render(<ReconConfirmModal {...baseProps} targetDomain="" batchGroups={listed} stats={null} />)
+    expect(document.body.textContent).toContain('1 scope group: beta.test')
+    expect(document.body.textContent).not.toContain('may take hours')
+  })
+})
+
+describe('ReconConfirmModal — Hostnames on target IPs (04_ui_spec.md §5)', () => {
+  const ip = { ...baseProps, targetDomain: '', ipMode: true, targetIps: ['203.0.113.10'], stats: null }
+
+  test('one line naming the mode', () => {
+    render(<ReconConfirmModal {...ip} hostnamePolicy={{ ipHostnameMode: 'record_only' }} />)
+    expect(screen.getByTestId('recon-confirm-hostname-mode').textContent)
+      .toBe('Hostnames on target IPs: Record hostnames')
+    expect(screen.queryByTestId('recon-confirm-scan-all')).toBeNull()
+  })
+
+  test('Record + scan matching lists its include and exclude counts', () => {
+    render(<ReconConfirmModal {...ip} hostnamePolicy={{
+      ipHostnameMode: 'record_filter', ipHostnameInclude: ['*.example.com', '*.example.de'],
+      ipHostnameExclude: ['old.example.com'],
+    }} />)
+    expect(screen.getByTestId('recon-confirm-hostname-mode').textContent)
+      .toBe('Hostnames on target IPs: Record + scan matching (include 2, exclude 1)')
+  })
+
+  test('Record + scan all repeats the red warning', () => {
+    render(<ReconConfirmModal {...ip} hostnamePolicy={{ ipHostnameMode: 'scan_all' }} />)
+    expect(screen.getByTestId('recon-confirm-scan-all').textContent)
+      .toMatch(/Every hostname found on these IPs will be scanned.*CDN edge addresses are always skipped/)
+  })
+
+  test('a domain project, or a read without the mode, shows no line', () => {
+    render(<ReconConfirmModal {...baseProps} stats={null} hostnamePolicy={{ ipHostnameMode: 'scan_all' }} />)
+    expect(screen.queryByTestId('recon-confirm-hostname-mode')).toBeNull()
+    cleanup()
+    render(<ReconConfirmModal {...ip} />)
+    expect(screen.queryByTestId('recon-confirm-hostname-mode')).toBeNull()
   })
 })

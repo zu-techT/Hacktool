@@ -1,26 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { withRouteErrors } from '@/lib/routeErrors'
+import { requirePermission } from '@/lib/authz/guards'
+import { resolveSessionsViewer } from '@/lib/authz/agentSessionsAccess'
+import { beginDriveAudit, drivePath, driveSandbox, findDriveTarget, forwardAuditedDrive } from '../../sessionDrive'
 
-const AGENT_API_URL = process.env.AGENT_API_URL || process.env.NEXT_PUBLIC_AGENT_API_URL || 'http://localhost:8080'
+const FAILED = 'Failed to kill session'
 
-export async function POST(
-  _request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
+export const POST = withRouteErrors(FAILED, async (
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) => {
+  // Using shell sessions at all (§5.6); whose sessions the list holds is the viewer's rule below.
+  const auth = await requirePermission(request, 'agent:sessions')
+  if (auth instanceof NextResponse) return auth
+  const viewer = await resolveSessionsViewer()
+  if (viewer instanceof NextResponse) return viewer
   const { id } = await params
-  try {
-    const resp = await fetch(`${AGENT_API_URL}/sessions/${id}/kill`, {
-      method: 'POST',
-    })
-    if (!resp.ok) {
-      const text = await resp.text()
-      return NextResponse.json({ error: text }, { status: resp.status })
-    }
-    return NextResponse.json(await resp.json())
-  } catch (error) {
-    console.error('Session kill proxy error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to kill session' },
-      { status: 502 }
-    )
-  }
-}
+  const sandbox = driveSandbox(request)
+  if (sandbox instanceof NextResponse) return sandbox
+  const target = await findDriveTarget(viewer, 'session', id, sandbox, FAILED)
+  if (target instanceof NextResponse) return target
+  const audit = await beginDriveAudit('agent.session_kill', 'session', id, sandbox, viewer, target)
+  return forwardAuditedDrive(audit, drivePath('session', id, 'kill', sandbox, target), { method: 'POST' }, FAILED)
+})

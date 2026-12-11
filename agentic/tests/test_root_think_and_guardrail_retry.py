@@ -87,9 +87,9 @@ class RootThinkNodeRetryWiringTests(unittest.TestCase):
 
     def test_bare_ainvoke_no_longer_called_directly_in_main_loop(self):
         """The main reasoning loop must NOT have `await llm.ainvoke` —
-        only `await retry_llm_call(llm, ...)`. The deep-think branch is
-        already wrapped in its own try/except (non-blocking), so it's
-        permitted to keep its direct ainvoke call.
+        only `await retry_llm_call(llm, ...)`. Deep Think goes through
+        retry_llm_call too, so a rate limit does not silently skip it
+        (test_loop_purpose_labels pins that call).
 
         We slice the source to the parse-retry-loop region and assert
         ``await llm.ainvoke`` is absent there.
@@ -115,8 +115,10 @@ class RootThinkNodeRetryWiringTests(unittest.TestCase):
         """On retry exhaustion, the function must produce a fallback
         LLMDecision with action=complete and completion_reason starting
         with 'llm_error:' so the graph exits the iteration cleanly
-        rather than propagating an uncaught exception."""
-        self.assertIn('completion_reason=f"llm_error: {exc}"', self.src,
+        rather than propagating an uncaught exception. The reason carries
+        the exception's class and provider status, never its text
+        (llm_error_reason, tested in test_ws_error_frames.py)."""
+        self.assertIn('completion_reason=llm_error_reason(exc)', self.src,
                       "fallback decision on retry exhaustion is missing")
 
 

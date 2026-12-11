@@ -21,7 +21,7 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 - GAU with all 4 providers (Wayback Machine, CommonCrawl, OTX, URLScan) at 10000 URL limit
 - ParamSpider for historical parameterized URLs from Wayback CDX
 - All 10 OSINT enrichment providers at maximum results:
-  - Shodan (host lookup, reverse DNS, passive CVEs)
+  - Shodan (host lookup, reverse DNS, passive CVEs; on an IP project reverse DNS runs only when Hostnames on target IPs records names)
   - URLScan.io (10000 results)
   - OTX AlienVault (threat intelligence, passive DNS, malware)
   - Censys (host info, certificates, autonomous systems)
@@ -49,6 +49,7 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 - Security checks (some connect to target directly)
 - Amass active mode and brute force (DNS brute-forcing touches target nameservers)
 - Stealth mode (not needed -- we never touch the target at all)
+- OpenAPI import (fetches API specification documents from the target)
 
 ### How it works
 1. Subdomain discovery queries certificate transparency logs, DNS databases, and OSINT APIs to enumerate all known subdomains
@@ -106,6 +107,9 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 
     // --- DISABLE httpx (sends HTTP requests to target) ---
     httpxEnabled: false,
+    // IP attribution stays on with no TLS handshake: it only reads the CDN signals already collected
+    ipAttributionEnabled: true,
+    ipAttributionTlsMaxProbes: 0,
 
     // --- DISABLE Wappalyzer (needs HTTP responses) ---
     wappalyzerEnabled: false,
@@ -123,6 +127,7 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 
     // --- DISABLE JS Recon (crawls and downloads from target) ---
     jsReconEnabled: false,
+    jsReconTrufflehogEnabled: false,
     // Supply Chain: harvest the served package set and verdict it against the
     // OFFLINE OSV database (passive, no extra target traffic).
     supplyChainReconEnabled: true,
@@ -135,6 +140,7 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 
     // --- DISABLE API discovery ---
     kiterunnerEnabled: false,
+    openapiEnabled: false,
 
     // --- Arjun: passive mode only (no requests to target) ---
     arjunEnabled: true,
@@ -161,6 +167,7 @@ Red team operators in the pre-engagement phase, OSINT analysts building target p
 
     // --- VHost & SNI: explicitly disabled - preset's identity is "no packets to target" ---
     vhostSniEnabled: false,
+    tlsxEnabled: false,        // zero-packets preset: do not open TLS handshakes (tlsx defaults on)
 
     // --- ENABLE CVE lookup (queries NVD/Vulners APIs, not the target) ---
     cveLookupEnabled: true,

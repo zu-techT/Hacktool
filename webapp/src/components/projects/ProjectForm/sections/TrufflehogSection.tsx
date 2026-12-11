@@ -5,11 +5,12 @@ import { ChevronDown, Plus, Search, Trash2, AlertTriangle, List, X, Check } from
 import { Toggle, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
-import Link from 'next/link'
-import { SETTINGS_KEYS_HREF } from '@/lib/settingsLinks'
+import { numericDefault } from '../formDefaults'
 import { CredentialShortcut } from '@/components/settings/CredentialShortcut'
 import { useCredentialKeys, type CredentialKeysApi } from '@/hooks/useCredentialKeys'
 import { SCAN_TARGET_FOLDERS } from '@/lib/trufflehogSources'
+import { copyText } from '@/lib/copyText'
+import { readApiError, toApiError } from '@/lib/apiError'
 import {
   TRUFFLEHOG_DETECTOR_COUNT,
   filterDetectors,
@@ -71,6 +72,9 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
   const [profiles, setProfiles] = useState<TrufflehogProfile[]>([])
   const [addingSource, setAddingSource] = useState('')
   const [error, setError] = useState('')
+  // Kept apart from `error`: a failed list must read as a failure, not as "no
+  // sources configured", and must not be cleared by the next add or save.
+  const [listError, setListError] = useState('')
   const [expanded, setExpanded] = useState<string | null>(null)
   // The raw text of the concurrency box while it is being edited. The stored
   // setting is an Int, so it cannot hold the empty string the user must pass
@@ -84,13 +88,15 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
 
   const loadProfiles = useCallback(async () => {
     if (!canManageProfiles) return
+    // A failed list must not break the whole project form, only say why.
     try {
       const res = await fetch(`/api/trufflehog/${projectId}/profiles`)
-      if (!res.ok) return
+      if (!res.ok) throw await readApiError(res, 'Could not load the sources')
       const body = await res.json()
       setProfiles(body.profiles ?? [])
-    } catch {
-      // A failed list must not break the whole project form.
+      setListError('')
+    } catch (e) {
+      setListError(toApiError(e, 'Could not load the sources').message)
     }
   }, [canManageProfiles, projectId])
 
@@ -131,13 +137,19 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
   const addProfile = async () => {
     if (!addingSource || !projectId) return
     setError('')
-    const res = await fetch(`/api/trufflehog/${projectId}/profiles`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: addingSource, config: {} }),
-    })
-    const body = await res.json().catch(() => ({}))
-    if (!res.ok) { setError(body.error ?? 'Could not add the source'); return }
+    let body: { profile?: { id?: string } }
+    try {
+      const res = await fetch(`/api/trufflehog/${projectId}/profiles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: addingSource, config: {} }),
+      })
+      if (!res.ok) { setError((await readApiError(res, 'Could not add the source')).message); return }
+      body = await res.json().catch(() => ({}))
+    } catch (e) {
+      setError(toApiError(e, 'Could not add the source').message)
+      return
+    }
     setAddingSource('')
     setExpanded(body.profile?.id ?? null)
     await loadProfiles()
@@ -147,20 +159,34 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
     if (!projectId) return
     setError('')
     setProfiles(prev => prev.map(p => (p.id === profile.id ? { ...p, config } : p)))
-    const res = await fetch(`/api/trufflehog/${projectId}/profiles/${profile.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ config }),
-    })
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}))
-      setError(body.error ?? 'Could not save the source')
+    let failure = ''
+    try {
+      const res = await fetch(`/api/trufflehog/${projectId}/profiles/${profile.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config }),
+      })
+      if (!res.ok) failure = (await readApiError(res, 'Could not save the source')).message
+    } catch (e) {
+      failure = toApiError(e, 'Could not save the source').message
+    }
+    if (failure) {
+      // The card keeps what was typed (it owns its edits), so the list goes back
+      // to what the server holds and the message says the edit is not saved.
+      setProfiles(prev => prev.map(p => (p.id === profile.id ? { ...p, config: profile.config } : p)))
+      setError(`${failure}. The last change to ${TRUFFLEHOG_SOURCES[profile.source]?.label ?? profile.source} is not saved.`)
     }
   }
 
   const deleteProfile = async (profile: TrufflehogProfile) => {
     if (!projectId) return
-    await fetch(`/api/trufflehog/${projectId}/profiles/${profile.id}`, { method: 'DELETE' })
+    setError('')
+    try {
+      const res = await fetch(`/api/trufflehog/${projectId}/profiles/${profile.id}`, { method: 'DELETE' })
+      if (!res.ok) setError((await readApiError(res, 'Could not remove the source')).message)
+    } catch (e) {
+      setError(toApiError(e, 'Could not remove the source').message)
+    }
     await loadProfiles()
   }
 
@@ -169,7 +195,7 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
   return (
     // id: scroll target for the Other Scans card's settings link. Keep it in
     // sync with PROJECT_SECTION_ANCHORS in lib/projectSettingsLinks.ts.
-    <div className={styles.section} id="trufflehog-scanner">
+    <div className={`${styles.section} ${styles.formSkin}`} id="trufflehog-scanner">
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Search size={16} />
@@ -207,17 +233,20 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
           ) : (
             <>
               {error && (
-                <div style={{
-                  display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 14px',
-                  background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)',
-                  borderRadius: '8px', marginBottom: '12px',
-                }}>
-                  <AlertTriangle size={16} style={{ color: '#ef4444', flexShrink: 0 }} />
-                  <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>{error}</span>
+                <div className={`${styles.callout} ${styles.calloutDanger}`} role="alert">
+                  <AlertTriangle size={16} />
+                  <span>{error}</span>
                 </div>
               )}
 
-              {profiles.length === 0 && (
+              {listError && (
+                <div className={`${styles.callout} ${styles.calloutDanger}`} role="alert">
+                  <AlertTriangle size={16} />
+                  <span>{listError}</span>
+                </div>
+              )}
+
+              {!listError && profiles.length === 0 && (
                 <p className={styles.fieldHint}>
                   No sources configured yet. Add one below to make it startable from Other Scans.
                 </p>
@@ -238,7 +267,7 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
               {unconfigured.length > 0 && (
                 <div className={styles.addSourceRow}>
                   <select
-                    className="textInput"
+                    className="select"
                     value={addingSource}
                     onChange={(e) => setAddingSource(e.target.value)}
                     aria-label="Add a source"
@@ -250,7 +279,7 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
                   </select>
                   <button
                     type="button"
-                    className="primaryButton"
+                    className={styles.actionButton}
                     onClick={addProfile}
                     disabled={!addingSource}
                   >
@@ -293,17 +322,15 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
           <div className={styles.optionRow}>
             <div className={styles.fieldGroup} style={{ flex: 1, minWidth: 0 }}>
               <label className={styles.fieldLabel}>Result types</label>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
+              <div className={styles.checkboxGroup}>
                 {RESULT_TYPES.map(rt => (
                   <label
                     key={rt.value}
-                    style={{
-                      display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px',
-                      opacity: verifies ? 1 : 0.5,
-                    }}
+                    className={`checkboxLabel ${verifies ? '' : styles.checkboxLabelOff}`}
                   >
                     <input
                       type="checkbox"
+                      className="checkbox"
                       checked={resultTypes.includes(rt.value)}
                       disabled={!verifies}
                       onChange={() => toggleResultType(rt.value)}
@@ -368,7 +395,7 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
                 </button>
               </div>
               {unknownInclude.length > 0 && (
-                <span className={styles.fieldHint} style={{ color: '#f59e0b' }}>
+                <span className={`${styles.fieldHint} ${styles.fieldHintCaution}`}>
                   Secret Multiscanner does not know {unknownInclude.join(', ')} and refuses to start. Check the
                   spelling in the list; names are case-sensitive.
                 </span>
@@ -401,7 +428,7 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
                 </button>
               </div>
               {unknownExclude.length > 0 && (
-                <span className={styles.fieldHint} style={{ color: '#f59e0b' }}>
+                <span className={`${styles.fieldHint} ${styles.fieldHintCaution}`}>
                   Secret Multiscanner does not know {unknownExclude.join(', ')} and refuses to start. Check the
                   spelling in the list; names are case-sensitive.
                 </span>
@@ -417,6 +444,183 @@ export function TrufflehogSection({ data, updateField, projectId, mode = 'edit',
               onClose={() => setPicker(null)}
             />
           )}
+
+          {/* ---- The rest of the shared options ----------------------------------
+                  These are project-level TruffleHog settings that have always
+                  been writable over the API and had no input anywhere: the
+                  per-source targets moved to the scan-profile rows above, and
+                  the shared ones stayed on Project and were forgotten. They
+                  stack rather than scroll, so they stay usable at phone width. */}
+          <div className={styles.toggleBlock}>
+            <div className={styles.toggleBlockHead}>
+              <span className={styles.toggleLabel}>Run the secret multiscanner</span>
+              <Toggle
+                checked={Boolean(get(data, 'trufflehogEnabled'))}
+                onChange={(checked) => setField(updateField, 'trufflehogEnabled', checked)}
+              />
+            </div>
+            <p className={`${styles.toggleDescription} ${styles.toggleDescriptionBelow}`}>
+              Off, the profiles above are kept and nothing runs.
+            </p>
+          </div>
+
+          <div className={styles.optionRow}>
+            <div className={styles.fieldGroup} style={{ flex: '1 1 240px', minWidth: 0 }}>
+              <label className={styles.fieldLabel} htmlFor="trufflehog-archive-depth">
+                Archive depth
+              </label>
+              <input
+                id="trufflehog-archive-depth"
+                type="number"
+                className="textInput"
+                min={0}
+                max={50}
+                value={Number(get(data, 'trufflehogArchiveMaxDepth') ?? 0)}
+                onChange={(e) => setField(
+                  updateField, 'trufflehogArchiveMaxDepth', parseInt(e.target.value) || 0
+                )}
+              />
+              <span className={styles.fieldHint}>
+                How many nested archives to open. 0 opens none.
+              </span>
+            </div>
+            <div className={styles.fieldGroup} style={{ flex: '1 1 240px', minWidth: 0 }}>
+              <label className={styles.fieldLabel} htmlFor="trufflehog-decode-depth">
+                Decode depth
+              </label>
+              <input
+                id="trufflehog-decode-depth"
+                type="number"
+                className="textInput"
+                min={0}
+                max={50}
+                value={Number(get(data, 'trufflehogMaxDecodeDepth') ?? 5)}
+                onChange={(e) => {
+                  // Not `||`: a typed 0 is a real depth (decode nothing).
+                  const n = parseInt(e.target.value, 10)
+                  setField(
+                    updateField, 'trufflehogMaxDecodeDepth',
+                    Number.isNaN(n) ? numericDefault('trufflehogMaxDecodeDepth') : n
+                  )
+                }}
+              />
+              <span className={styles.fieldHint}>
+                How many layers of base64 and friends to unwrap.
+              </span>
+            </div>
+          </div>
+
+          <div className={styles.optionRow}>
+            <div className={styles.fieldGroup} style={{ flex: '1 1 240px', minWidth: 0 }}>
+              <label className={styles.fieldLabel} htmlFor="trufflehog-archive-size">
+                Archive max size
+              </label>
+              <input
+                id="trufflehog-archive-size"
+                type="text"
+                className="textInput"
+                value={String(get(data, 'trufflehogArchiveMaxSize') ?? '')}
+                onChange={(e) => setField(updateField, 'trufflehogArchiveMaxSize', e.target.value)}
+                placeholder="e.g. 250MB"
+              />
+              <span className={styles.fieldHint}>Empty uses the tool&apos;s own default.</span>
+            </div>
+            <div className={styles.fieldGroup} style={{ flex: '1 1 240px', minWidth: 0 }}>
+              <label className={styles.fieldLabel} htmlFor="trufflehog-archive-timeout">
+                Archive timeout
+              </label>
+              <input
+                id="trufflehog-archive-timeout"
+                type="text"
+                className="textInput"
+                value={String(get(data, 'trufflehogArchiveTimeout') ?? '')}
+                onChange={(e) => setField(updateField, 'trufflehogArchiveTimeout', e.target.value)}
+                placeholder="e.g. 30s"
+              />
+              <span className={styles.fieldHint}>Empty uses the tool&apos;s own default.</span>
+            </div>
+          </div>
+
+          <div className={styles.optionRow}>
+            <div className={styles.fieldGroup} style={{ flex: '1 1 240px', minWidth: 0 }}>
+              <label className={styles.fieldLabel} htmlFor="trufflehog-detector-timeout">
+                Detector timeout
+              </label>
+              <input
+                id="trufflehog-detector-timeout"
+                type="text"
+                className="textInput"
+                value={String(get(data, 'trufflehogDetectorTimeout') ?? '')}
+                onChange={(e) => setField(updateField, 'trufflehogDetectorTimeout', e.target.value)}
+                placeholder="e.g. 10s"
+              />
+              <span className={styles.fieldHint}>
+                How long one detector may spend verifying a candidate.
+              </span>
+            </div>
+            <div className={styles.fieldGroup} style={{ flex: '1 1 240px', minWidth: 0 }}>
+              <label className={styles.fieldLabel} htmlFor="trufflehog-filter-entropy">
+                Entropy filter
+              </label>
+              <input
+                id="trufflehog-filter-entropy"
+                type="text"
+                className="textInput"
+                value={String(get(data, 'trufflehogFilterEntropy') ?? '')}
+                onChange={(e) => setField(updateField, 'trufflehogFilterEntropy', e.target.value)}
+                placeholder="e.g. 3.0"
+              />
+              <span className={styles.fieldHint}>
+                Drop candidates below this Shannon entropy. Empty keeps them all.
+              </span>
+            </div>
+          </div>
+
+          <div className={styles.toggleBlock}>
+            <div className={styles.toggleBlockHead}>
+              <span className={styles.toggleLabel}>Skip archives</span>
+              <Toggle
+                checked={Boolean(get(data, 'trufflehogForceSkipArchives'))}
+                onChange={(checked) => setField(updateField, 'trufflehogForceSkipArchives', checked)}
+              />
+            </div>
+          </div>
+          <div className={styles.toggleBlock}>
+            <div className={styles.toggleBlockHead}>
+              <span className={styles.toggleLabel}>Skip binaries</span>
+              <Toggle
+                checked={Boolean(get(data, 'trufflehogForceSkipBinaries'))}
+                onChange={(checked) => setField(updateField, 'trufflehogForceSkipBinaries', checked)}
+              />
+            </div>
+          </div>
+          <div className={styles.toggleBlock}>
+            <div className={styles.toggleBlockHead}>
+              <span className={styles.toggleLabel}>Drop unverified JWTs</span>
+              <Toggle
+                checked={Boolean(get(data, 'trufflehogDropUnverifiedJwt'))}
+                onChange={(checked) => setField(updateField, 'trufflehogDropUnverifiedJwt', checked)}
+              />
+            </div>
+            <p className={`${styles.toggleDescription} ${styles.toggleDescriptionBelow}`}>
+              A JWT nobody could verify is usually an expired token in a test fixture.
+            </p>
+          </div>
+          <div className={styles.toggleBlock}>
+            <div className={styles.toggleBlockHead}>
+              <span className={styles.toggleLabel}>Allow overlapping verification</span>
+              <Toggle
+                checked={Boolean(get(data, 'trufflehogAllowVerificationOverlap'))}
+                onChange={(checked) => setField(
+                  updateField, 'trufflehogAllowVerificationOverlap', checked
+                )}
+              />
+            </div>
+            <p className={`${styles.toggleDescription} ${styles.toggleDescriptionBelow}`}>
+              Let more than one detector verify the same candidate. Louder, and occasionally the
+              only way a shared-format key is attributed to the right service.
+            </p>
+          </div>
 
         </div>
       )}
@@ -447,19 +651,20 @@ function DetectorPicker({
 
   const copyAll = async () => {
     try {
-      await navigator.clipboard.writeText(shown.join(','))
+      await copyText(shown.join(','))
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
     } catch {
-      // Clipboard is permission-gated and absent over plain http; the names are
-      // selectable text either way, so a failure needs no error of its own.
+      // copyText already falls back for plain http, so this only fires when no
+      // copy path works; the names are selectable text either way, so a failure
+      // needs no error of its own.
     }
   }
 
   return (
     <div className={styles.detectorPicker}>
       <div className={styles.detectorPickerHead}>
-        <strong style={{ fontSize: '13px' }}>
+        <strong className={styles.detectorPickerTitle}>
           Detectors to {target}
         </strong>
         <input
@@ -525,9 +730,8 @@ function ProfileEditor({
   keys: CredentialKeysApi
 }) {
   const src = TRUFFLEHOG_SOURCES[profile.source]
-  const [config, setConfig] = useState<Record<string, unknown>>(profile.config ?? {})
-
-  // Keyed on the profile IDENTITY, not on `profile.config`.
+  // The card's state follows the profile IDENTITY (the parent keys it on
+  // `profile.id`), never `profile.config`.
   //
   // The card owns the operator's in-progress edits, and the parent already
   // mirrors every save back into its own list, so there is nothing to pull in
@@ -540,7 +744,7 @@ function ProfileEditor({
   // `{"groupIds":[...]}` then `{"excludeRepos":[...]}`, losing the target.
   // On gitlab that is invisible, because a profile with no target is still
   // valid and means "scan every project this token can reach".
-  useEffect(() => { setConfig(profile.config ?? {}) }, [profile.id])
+  const [config, setConfig] = useState<Record<string, unknown>>(profile.config ?? {})
 
   if (!src) return null
 
@@ -572,30 +776,24 @@ function ProfileEditor({
     // share a field label ('Endpoint', 'Include paths', ...), so a selector
     // scoped to the whole section resolves to two inputs the moment a project
     // holds more than one profile, which is the normal state, not an edge case.
-    <div id={`trufflehog-source-${src.id}`} style={{
-      border: '1px solid var(--border-primary)', borderRadius: '8px',
-      padding: '10px 14px', marginBottom: '8px',
-    }}>
-      <div
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer' }}
-        onClick={onToggle}
-      >
-        <div>
-          <strong style={{ fontSize: '14px' }}>{src.label}</strong>
+    <div id={`trufflehog-source-${src.id}`} className={styles.subSection}>
+      <div className={styles.sourceCardHead} onClick={onToggle}>
+        <div className={styles.sourceCardHeading}>
+          <strong className={styles.sourceCardTitle}>{src.label}</strong>
           {errors.length > 0 && (
-            <span style={{ marginLeft: '8px', fontSize: '12px', color: '#f59e0b' }}>
+            <span className={`${styles.fieldHint} ${styles.fieldHintCaution}`}>
               needs configuration
             </span>
           )}
           {missing.length > 0 && (
-            <span style={{ marginLeft: '8px', fontSize: '12px', color: '#ef4444' }}>
+            <span className={styles.inlineError}>
               missing {missing.map(m => m.label).join(', ')}
             </span>
           )}
         </div>
         <button
           type="button"
-          className="iconButton"
+          className={styles.removeButton}
           onClick={(e) => { e.stopPropagation(); onDelete() }}
           aria-label={`Remove the ${src.label} source`}
         >
@@ -620,11 +818,8 @@ function ProfileEditor({
 
           {missing.length > 0 && (
             <p className={styles.sectionRequirement}>
-              {src.label} requires {missing.map(m => m.label).join(', ')}. Set it below, or in{' '}
-              <Link href={`${SETTINGS_KEYS_HREF}#trufflehog-keys`} style={{ color: 'var(--accent-primary)', fontWeight: 500 }}>
-                Global Settings &gt; API Keys &gt; Secret Multiscanner
-              </Link>
-              . Until then this source cannot start.
+              {src.label} requires {missing.map(m => m.label).join(', ')}. Set it below; until then this source
+              cannot start.
             </p>
           )}
 
@@ -658,7 +853,7 @@ function ProfileEditor({
           </div>
 
           {errors.map(e => (
-            <p key={e} className={styles.fieldHint} style={{ color: '#f59e0b' }}>{e}</p>
+            <p key={e} className={`${styles.fieldHint} ${styles.fieldHintCaution}`}>{e}</p>
           ))}
         </div>
       )}
@@ -712,7 +907,7 @@ function FieldInput({
       {field.type === 'select' ? (
         <select
           id={inputId}
-          className="textInput"
+          className="select"
           value={asText}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
@@ -725,7 +920,7 @@ function FieldInput({
       ) : field.type === 'pathfile' || field.type === 'textarea' ? (
         <textarea
           id={inputId}
-          className="textInput"
+          className="textarea"
           rows={3}
           value={asText}
           disabled={disabled}

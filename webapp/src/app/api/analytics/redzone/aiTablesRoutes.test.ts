@@ -8,6 +8,7 @@
  * @vitest-environment node
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest'
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: vi.fn().mockResolvedValue(null) }))
 
 const runCalls: Array<{ cypher: string; params: Record<string, unknown> }> = []
@@ -56,11 +57,17 @@ describe('AI red-zone routes — guards', () => {
   test.each([
     ['aiSurface', aiSurface.GET],
     ['aiRisk', aiRisk.GET],
-  ])('%s returns 500 on query error', async (_name, handler) => {
-    shouldThrow = new Error('boom')
+  ])('%s returns 500 on query error with a fixed message and the Neo4j code', async (_name, handler) => {
+    // The raw Neo4j message can quote the Cypher and its target values; only
+    // the code reaches the browser.
+    shouldThrow = Object.assign(new Error('boom: MATCH (h {name:"target.example"})'), {
+      code: 'Neo.TransientError.General.DatabaseUnavailable',
+    })
     const res = await handler(req('p1'))
     expect(res.status).toBe(500)
-    expect((await res.json()).error).toBe('boom')
+    const body = await res.json()
+    expect(body).toEqual({ error: 'Query failed', code: 'Neo.TransientError.General.DatabaseUnavailable' })
+    expect(JSON.stringify(body)).not.toContain('target.example')
   })
 
   test.each([
@@ -199,5 +206,80 @@ describe('aiRisk route — Cypher shape', () => {
     // tested vulns queried last: the four attack-tool sources
     expect(runCalls[5].cypher).toMatch(/source IN \['garak', 'pyrit', 'giskard', 'promptfoo'\]/)
     expect(runCalls.every(c => c.params.pid === 'proj-x')).toBe(true)
+  })
+})
+
+// --------------------------------------------------------------------------- //
+describe('AI red-zone routes — Node ID', () => {
+  // The node each sheet's row is about, in route query order.
+  test.each([
+    ['aiSurface', aiSurface.GET, ['ep', 'ep', 't', 't', 'min(ep)']],
+    ['aiRisk', aiRisk.GET, ['v', 'p', 'ep', 't', 'ep', 'v']],
+  ])('%s projects the row node id in every sheet query', async (_name, handler, vars) => {
+    await handler(req('p1'))
+    ;(vars as string[]).forEach((v, i) => {
+      const expr = v === 'min(ep)' ? 'toString(min(id(ep)))' : `toString(id(${v}))`
+      expect(runCalls[i].cypher).toContain(expr)
+      expect(runCalls[i].cypher).toMatch(/\bnodeId\b/)
+    })
+  })
+
+  test('aiSurface maps nodeId on every sheet, null when absent', async () => {
+    runQueue = [
+      [{ nodeId: '1' }], [{ nodeId: '2' }], [{ nodeId: '3' }], [{ nodeId: '4' }], [{}],
+    ]
+    const { sheets } = await (await aiSurface.GET(req('p1'))).json()
+    expect(sheets.llmEndpoints[0].nodeId).toBe('1')
+    expect(sheets.mcpServers[0].nodeId).toBe('2')
+    expect(sheets.technologies[0].nodeId).toBe('3')
+    expect(sheets.vectorDbs[0].nodeId).toBe('4')
+    expect(sheets.models[0].nodeId).toBeNull()
+  })
+
+  test('aiRisk maps nodeId on every sheet; testedVulns keeps the representative row', async () => {
+    runQueue = [
+      [{ nodeId: '10' }], [{ nodeId: '11' }], [{ nodeId: '12' }], [{ nodeId: '13', exposedOn: [] }],
+      [{ nodeId: '14' }],
+      [
+        { nodeId: '20', source: 'garak', severity: 'medium', owaspLlmId: 'LLM01', asr: 0.4,
+          target: 'http://h/v1', evidence: 'weak' },
+        { nodeId: '21', source: 'promptfoo', severity: 'high', owaspLlmId: 'LLM01', asr: 0.7,
+          target: 'http://h/v1', evidence: 'strong' },
+      ],
+    ]
+    const { sheets } = await (await aiRisk.GET(req('p1'))).json()
+    expect(sheets.findings[0].nodeId).toBe('10')
+    expect(sheets.injectableParams[0].nodeId).toBe('11')
+    expect(sheets.ragPoints[0].nodeId).toBe('12')
+    expect(sheets.exposedRuntimes[0].nodeId).toBe('13')
+    expect(sheets.unauthenticatedMcp[0].nodeId).toBe('14')
+    // Two tools fold into one row; its id is the worst-ASR row whose evidence it shows.
+    expect(sheets.testedVulns).toHaveLength(1)
+    expect(sheets.testedVulns[0]).toMatchObject({ nodeId: '21', evidence: 'strong' })
+  })
+})
+
+describe('AI red-zone routes — endpoints known only from an API specification', () => {
+  const PREDICATE = 'coalesce(ep.openapi_declared_only, ep.openapi_declared, false) AS declaredOnly'
+
+  test('aiSurface flags declared-only LLM endpoints instead of hiding them', async () => {
+    runQueue = [[{ baseUrl: 'https://a', path: '/v1/chat', method: 'POST', declaredOnly: true }]]
+    const body = await (await aiSurface.GET(req('p1'))).json()
+    expect(runCalls[0].cypher).toContain(PREDICATE)
+    expect(body.sheets.llmEndpoints[0].declaredOnly).toBe(true)
+  })
+
+  test('aiRisk reads the flag from the parent Endpoint for parameters, and on RAG points', async () => {
+    await aiRisk.GET(req('p1'))
+    const params = runCalls.find(c => c.cypher.includes('is_ai_prompt_injectable'))!.cypher
+    expect(params).toContain('coalesce(e.openapi_declared_only, e.openapi_declared, false) AS declaredOnly')
+    const rag = runCalls.find(c => c.cypher.includes('is_ai_rag_ingest = true'))!.cypher
+    expect(rag).toContain(PREDICATE)
+  })
+
+  test('a row without the flag reads as observed', async () => {
+    runQueue = [[{ baseUrl: 'https://a', path: '/v1/chat', declaredOnly: null }]]
+    const body = await (await aiSurface.GET(req('p1'))).json()
+    expect(body.sheets.llmEndpoints[0].declaredOnly).toBe(false)
   })
 })

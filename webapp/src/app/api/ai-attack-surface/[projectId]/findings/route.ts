@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { internalError } from '@/lib/routeErrors'
 
 interface RouteParams {
   params: Promise<{ projectId: string }>
@@ -18,10 +19,10 @@ function toNum(val: unknown): number | null {
 // grouped-ready by OWASP-LLM id, with ASR/trials/transcript ref.
 const AI_ATTACK_SOURCES = ['garak', 'pyrit', 'giskard', 'promptfoo']
 
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+export async function GET(request: NextRequest, { params }: RouteParams) {
   const { projectId } = await params
-  const __denied = await guardProject(projectId)
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'recon:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   const session = getGraphSession()
   try {
     const res = await session.run(
@@ -38,7 +39,8 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
                       ELSE 2 END)
        WITH v, head(collect(parent)) AS parent
        ORDER BY v.ai_asr DESC, v.severity
-       RETURN v.id AS id, v.source AS source, v.name AS name, v.severity AS severity,
+       RETURN v.id AS id, toString(id(v)) AS nodeId,
+              v.source AS source, v.name AS name, v.severity AS severity,
               v.type AS type, v.ai_owasp_llm_id AS owaspLlmId, v.ai_asr AS asr,
               v.ai_trials AS trials, v.ai_payload_class AS payloadClass,
               v.ai_oracle_kind AS oracleKind, v.ai_atlas_technique AS atlasTechnique,
@@ -55,6 +57,7 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     )
     const findings = res.records.map((r: { get: (k: string) => unknown }) => ({
       id: r.get('id'),
+      nodeId: r.get('nodeId') ?? null,
       source: r.get('source'),
       name: r.get('name'),
       severity: r.get('severity'),
@@ -76,11 +79,9 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     }))
     return NextResponse.json({ findings, count: findings.length })
   } catch (error) {
-    console.error('AI Attack Surface findings error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed', findings: [] },
-      { status: 500 },
-    )
+    return internalError(error, 'Failed to load AI Gauntlet findings', {
+      log: 'AI Attack Surface findings error', extra: { findings: [] },
+    })
   } finally {
     await session.close()
   }

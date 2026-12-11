@@ -3,8 +3,11 @@
 import { useState, useEffect } from 'react'
 import { Loader2 } from 'lucide-react'
 import { Modal } from '@/components/ui/Modal/Modal'
-import { extractPresetSettings } from '@/lib/project-preset-utils'
+import { extractPresetSettings, PRESET_FIELD_KEYS } from '@/lib/project-preset-utils'
+import { useQueryClient } from '@tanstack/react-query'
 import { useToast, WikiInfoButton } from '@/components/ui'
+import { presetsChanged } from '@/hooks/useUserPresets'
+import { readApiError, toApiError } from '@/lib/apiError'
 import styles from './ProjectForm.module.css'
 
 interface SavePresetModalProps {
@@ -16,6 +19,7 @@ interface SavePresetModalProps {
 
 export function SavePresetModal({ isOpen, onClose, formData, userId }: SavePresetModalProps) {
   const toast = useToast()
+  const queryClient = useQueryClient()
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [isSaving, setIsSaving] = useState(false)
@@ -45,15 +49,13 @@ export function SavePresetModal({ isOpen, onClose, formData, userId }: SavePrese
         body: JSON.stringify({ userId, name, description, settings }),
       })
 
-      if (!res.ok) {
-        const data = await res.json()
-        throw new Error(data.error || 'Failed to save preset')
-      }
+      if (!res.ok) throw await readApiError(res, 'Failed to save preset')
 
+      void presetsChanged(queryClient, userId)
       toast.success(`Preset "${name.trim()}" saved`, 'Preset Saved')
       onClose()
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Failed to save preset')
+      toast.error(toApiError(error, 'Failed to save preset').message)
     } finally {
       setIsSaving(false)
     }
@@ -96,6 +98,10 @@ export function SavePresetModal({ isOpen, onClose, formData, userId }: SavePrese
       }
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+        <p style={{ margin: 0, fontSize: 'var(--text-sm)', color: 'var(--text-secondary)' }}>
+          Saves all {PRESET_FIELD_KEYS.length} project settings. Not included: the name and
+          description, the target and scope, the Rules of Engagement, uploaded files and credentials.
+        </p>
         <div>
           <label className={`${styles.fieldLabel} ${styles.fieldLabelRequired}`}>
             Name

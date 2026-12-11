@@ -6,6 +6,8 @@ import { Toggle, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
+import { RegistryFields } from '../RegistryFields'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -19,7 +21,7 @@ export function JsluiceSection({ data, updateField, onRun }: JsluiceSectionProps
   const [isOpen, setIsOpen] = useState(true)
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Code size={16} />
@@ -33,13 +35,7 @@ export function JsluiceSection({ data, updateField, onRun }: JsluiceSectionProps
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run jsluice JS Analyzer"
             >
               <Play size={10} /> Run partial recon
@@ -110,8 +106,8 @@ export function JsluiceSection({ data, updateField, onRun }: JsluiceSectionProps
                   <input
                     type="number"
                     className="textInput"
-                    value={data.jsluiceParallelism ?? 3}
-                    onChange={(e) => updateField('jsluiceParallelism', parseInt(e.target.value) || 3)}
+                    value={data.jsluiceParallelism ?? numericDefault('jsluiceParallelism')}
+                    onChange={(e) => updateField('jsluiceParallelism', parseInt(e.target.value) || numericDefault('jsluiceParallelism'))}
                     min={1}
                     max={10}
                   />
@@ -203,6 +199,14 @@ export function JsluiceSection({ data, updateField, onRun }: JsluiceSectionProps
               </div>
             </>
           )}
+
+          <RegistryFields
+            keys={['jsluiceExcludePatterns', 'jsluiceVerifyAcceptStatus']}
+            data={data}
+            updateField={updateField}
+            title="Advanced"
+            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
+          />
         </div>
       )}
     </div>

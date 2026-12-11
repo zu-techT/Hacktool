@@ -1,24 +1,53 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { sandboxPoolTargets } from '@/lib/ip-target-utils'
+import { sandboxPoolMessage } from '@/lib/validation'
+import { requirePermission } from '@/lib/authz/guards'
 import { internalKeyHeaders } from '@/lib/agentAuth'
 import { Prisma } from '@prisma/client'
 import prisma from '@/lib/prisma'
-import { getGraphSession } from '@/app/api/graph/neo4j'
 import { isBlankModelField } from '@/components/projects/ProjectForm/projectLlmGate.logic'
-import { requireEffectiveUser, ownerScope } from '@/lib/access'
-import { validateDomainBatch } from '@/lib/domainBatch'
+import { requireEffectiveUser } from '@/lib/access'
+import { myShareSelect, visibleProjects, withMyAccess } from '@/lib/authz/visibleProjects'
+import { getAuthzIdentity } from '@/lib/session'
+import { validateJevEngineChange } from '@/lib/reconSettings/jevEngine'
+import { numericBoundsRefusal } from '@/lib/reconSettings/numericBounds'
+import { normalizeUserSkillToggles, UserSkillError } from '@/lib/userSkills'
+import { describeInvalid, normalizeHost, splitWildcard, validateDomainBatch } from '@/lib/domainBatch'
+import { IP_HOSTNAME_FIELDS, resolveScopeGroups, scopeGuardrailNames, softGuardrailNames } from '@/lib/scopeGroups'
+import { validateCrossFieldRules } from '@/lib/reconSettings/crossField'
+import { seedDomainNames, seedProjectDomains } from '@/lib/graphSeedDomains'
+import { firstHardBlocked } from '@/lib/hard-guardrail'
+import { crossOriginResponse, sameOrigin } from '@/lib/plugins/sameOrigin'
+import { actingAdminId } from '@/lib/roe/actor'
+import { buildCreateRoeArtefacts, stripRoeArtefacts } from '@/lib/roe/createRoe'
+import { extractRoeText, ExtractError, type ExtractedDocument } from '@/lib/roe/extractText'
+import { ALLOWED_EXTENSIONS_LABEL, MAX_FILE_SIZE, classifyRoeFile, type RoeFileKind } from '@/lib/roe/limits'
+import { contentLengthProblem } from '@/lib/roe/upload'
+import { internalError } from '@/lib/routeErrors'
+import { cleanOpenApiSources, normalizeOpenApiSourceIds, validateOpenApiSettings } from '@/lib/validation/openapiSettings'
+import { projectModelProblem } from '@/lib/agentInTheLoop'
+import { ownershipTokenForCreate } from '@/lib/ownershipToken'
+import { projectQuotaRefusal } from '@/lib/authz/quotas'
 
 const AGENT_API_URL = process.env.AGENT_API_URL || 'http://localhost:8080'
+const SOFT_GUARDRAIL_TIMEOUT_MS = 10_000
 
 // GET /api/projects - List the effective user's projects.
 // The client-supplied ?userId is ignored as an auth input: the list is always
 // scoped to the caller's effective user (admin -> own, unless simulating X).
+// With sharing in force it also holds the projects shared with that user
+// (step 4.5); with RBAC_SHARING_ENABLED on every row carries `myAccess`, the
+// person's own access as the project GET answers it (owner, or read with its
+// Raw data toggle, or with write sharing in force Read + Write with its toggles),
+// beside `user`, the owner.
 export async function GET() {
   try {
     const eff = await requireEffectiveUser()
     if (eff instanceof NextResponse) return eff
 
+    const visible = await visibleProjects(eff)
     const projects = await prisma.project.findMany({
-      where: ownerScope(eff),
+      where: visible.where,
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
@@ -26,6 +55,13 @@ export async function GET() {
         name: true,
         description: true,
         targetDomain: true,
+        // The scope fields, so a card names a batch by its scope groups (a
+        // batch row's targetDomain is empty).
+        subdomainList: true,
+        ipMode: true,
+        targetIps: true,
+        domainBatchMode: true,
+        domainBatchHosts: true,
         captureProxyEnabled: true,
         createdAt: true,
         updatedAt: true,
@@ -35,17 +71,17 @@ export async function GET() {
             name: true,
             email: true
           }
-        }
+        },
+        ...myShareSelect(eff, visible),
       }
     })
 
-    return NextResponse.json(projects)
+    // Only a list that can show a write share asks whether an admin acts as the person: then
+    // every share lists as read, as the project GET answers it (D-22).
+    const actingAs = visible.writeShares === true && !!(await getAuthzIdentity())?.actingAs
+    return NextResponse.json(await withMyAccess(eff, projects, { actingAs }))
   } catch (error) {
-    console.error('Failed to fetch projects:', error)
-    return NextResponse.json(
-      { error: 'Failed to fetch projects' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to fetch projects')
   }
 }
 
@@ -55,30 +91,55 @@ export async function POST(request: NextRequest) {
   try {
     // The new project is owned by the caller's effective user; the body-supplied
     // userId is ignored so a caller cannot create a project under another user.
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
+    const auth = await requirePermission(request, 'project:create')
+    if (auth instanceof NextResponse) return auth
+    const eff = auth.effective
 
     let body: Record<string, unknown>
-    let roeFileBuffer: Buffer | null = null
-    let roeFileName = ''
-    let roeFileMimeType = ''
+    let roeFile: { name: string; kind: RoeFileKind; bytes: Buffer } | null = null
+    let roeDoc: ExtractedDocument | null = null
 
     const contentType = request.headers.get('content-type') || ''
 
     if (contentType.includes('multipart/form-data')) {
+      // The multipart create carries the RoE document: the same origin check and
+      // size limit as the RoE routes, checked before the body is parsed.
+      if (!sameOrigin(request)) return crossOriginResponse()
+      const lengthProblem = contentLengthProblem(request)
+      if (lengthProblem) return lengthProblem
       const formData = await request.formData()
       const jsonStr = formData.get('data') as string
       body = JSON.parse(jsonStr)
 
-      const file = formData.get('roeDocument') as File | null
-      if (file) {
-        const arrayBuffer = await file.arrayBuffer()
-        roeFileBuffer = Buffer.from(arrayBuffer)
-        roeFileName = file.name
-        roeFileMimeType = file.type || 'application/octet-stream'
+      const file = formData.get('roeDocument')
+      if (file instanceof File) {
+        const kind = classifyRoeFile(file.name, file.type)
+        if (!kind) {
+          return NextResponse.json({ error: `Unsupported RoE file type. Use ${ALLOWED_EXTENSIONS_LABEL}.` }, { status: 400 })
+        }
+        if (file.size > MAX_FILE_SIZE) {
+          return NextResponse.json({ error: `The RoE file is larger than ${MAX_FILE_SIZE / 1024 / 1024} MB.` }, { status: 413 })
+        }
+        roeFile = { name: file.name, kind, bytes: Buffer.from(await file.arrayBuffer()) }
+        // The stored text is the server's own extraction, never the client's copy.
+        try {
+          roeDoc = await extractRoeText(roeFile.bytes, kind)
+        } catch (e) {
+          if (e instanceof ExtractError) return NextResponse.json({ error: e.message, code: e.code }, { status: e.status })
+          throw e
+        }
       }
     } else {
       body = await request.json()
+    }
+
+    if ('openapiSources' in body) body.openapiSources = cleanOpenApiSources(body.openapiSources)
+    const openapiError = validateOpenApiSettings(body)
+    if (openapiError) {
+      return NextResponse.json({ error: openapiError }, { status: 400 })
+    }
+    if ('openapiSources' in body) {
+      body.openapiSources = normalizeOpenApiSourceIds(body.openapiSources)
     }
 
     const { userId: _bodyUserId, name, targetDomain, ipMode, domainBatchMode,
@@ -90,6 +151,11 @@ export async function POST(request: NextRequest) {
       domainBatchMode?: boolean
       id?: string
       [key: string]: unknown
+    }
+
+    const loopProblem = projectModelProblem(optionalParams)
+    if (loopProblem) {
+      return NextResponse.json({ error: loopProblem, code: 'loop_model_not_allowed' }, { status: 400 })
     }
 
     // Domain batch: the groups are ALWAYS re-derived here from the raw host list.
@@ -107,7 +173,6 @@ export async function POST(request: NextRequest) {
     if (batch && !batch.ok) {
       return NextResponse.json({ error: batch.errors.join(' ') }, { status: 400 })
     }
-    const batchRoots = batch ? batch.groups.map(g => g.rootDomain) : []
 
     // Owner is the effective user, never the client-supplied body value.
     const userId = eff.userId
@@ -156,20 +221,39 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // The owner's maxProjects quota (step 6.8), before the guardrail spends an agent call.
+    const overQuota = await projectQuotaRefusal(userId)
+    if (overQuota) return overQuota
+
+    const rawSubdomains = optionalParams.subdomainList
+    const rawInclude = optionalParams.ipHostnameInclude
+    const scopeFields = {
+      ipMode, domainBatchMode, domainBatchHosts: batchHosts, targetDomain,
+      subdomainList: Array.isArray(rawSubdomains)
+        ? rawSubdomains.filter((s): s is string => typeof s === 'string')
+        : typeof rawSubdomains === 'string' ? rawSubdomains.split(',') : [],
+      // An IP project's hard-guardrail names are its hostname include entries.
+      ipHostnameInclude: Array.isArray(rawInclude)
+        ? rawInclude.filter((s): s is string => typeof s === 'string')
+        : typeof rawInclude === 'string' ? rawInclude.split(',') : [],
+    }
+    // The single-domain target and prefixes get the same rules as a batch entry
+    // (no public suffix, no IP, prefixes of any depth): a direct POST bypasses
+    // the form's own check.
+    const scope = resolveScopeGroups(scopeFields)
+    if (!ipMode && !domainBatchMode && scope.invalid.length > 0) {
+      return NextResponse.json({ error: describeInvalid(scope.invalid) }, { status: 400 })
+    }
+
     // Hard guardrail: deterministic, non-disableable - always blocks government/public domains.
-    // Checks EVERY domain the project would scan, so a batch cannot smuggle one in.
-    const guardedDomains = domainBatchMode ? batchRoots : (!ipMode && targetDomain ? [targetDomain] : [])
-    if (guardedDomains.length > 0) {
-      const { isHardBlockedDomain } = await import('@/lib/hard-guardrail')
-      for (const domain of guardedDomains) {
-        const hardCheck = isHardBlockedDomain(domain)
-        if (hardCheck.blocked) {
-          return NextResponse.json(
-            { error: `Target permanently blocked: ${domain}: ${hardCheck.reason}` },
-            { status: 403 }
-          )
-        }
-      }
+    // Checks every host AND every group root the project would scan, so a batch
+    // cannot smuggle one in, and the refusal names the host that was listed.
+    const blocked = firstHardBlocked(scopeGuardrailNames(scopeFields))
+    if (blocked) {
+      return NextResponse.json(
+        { error: `Target permanently blocked: ${blocked.name}: ${blocked.reason}` },
+        { status: 403 }
+      )
     }
 
     // Soft guardrail (LLM-based): check if domain/IPs are allowed before creating
@@ -178,12 +262,17 @@ export async function POST(request: NextRequest) {
         const guardrailResponse = await fetch(`${AGENT_API_URL}/guardrail/check-target`, {
           method: 'POST',
           headers: internalKeyHeaders({ 'Content-Type': 'application/json' }),
+          // Fail-open by design, so a hung agent must not stall the create either.
+          signal: AbortSignal.timeout(SOFT_GUARDRAIL_TIMEOUT_MS),
           body: JSON.stringify({
-            // Batch mode has no single targetDomain. Send the roots as a LIST:
-            // joining them into target_domain feeds a singular prompt that can
-            // approve the set despite one blocked member.
-            target_domain: (ipMode || domainBatchMode) ? '' : (targetDomain || ''),
-            target_domains: domainBatchMode ? batchRoots : [],
+            // Batch mode has no single targetDomain. Send the orgs and scan roots
+            // as a LIST: joining them into target_domain feeds a singular prompt
+            // that can approve the set despite one blocked member. A single
+            // target adds its org and, for a private-section org, the platform
+            // owner, so the model judges the company rather than a hostname.
+            target_domain: (ipMode || domainBatchMode) ? '' : (scope.groups[0]?.scanRoot ?? ''),
+            target_domains: ipMode ? [] : softGuardrailNames(scope.groups)
+              .filter(n => domainBatchMode || n !== scope.groups[0]?.scanRoot),
             target_ips: ipMode ? (optionalParams.targetIps || []) : [],
             user_id: userId,
           }),
@@ -204,13 +293,6 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Attach RoE document binary if uploaded
-    if (roeFileBuffer) {
-      optionalParams.roeDocumentData = roeFileBuffer
-      optionalParams.roeDocumentName = roeFileName
-      optionalParams.roeDocumentMimeType = roeFileMimeType
-    }
-
     // Sanitize array fields - LLM parsing may return strings instead of arrays
     // String[] fields: split comma-separated strings into arrays
     const STRING_ARRAY_FIELDS = [
@@ -225,6 +307,7 @@ export async function POST(request: NextRequest) {
       'roeExcludedHosts', 'roeExcludedHostReasons', 'roeTimeWindowDays',
       'roeForbiddenTools', 'roeForbiddenCategories',
       'roeThirdPartyProviders', 'roeComplianceFrameworks',
+      'ipHostnameInclude', 'ipHostnameExclude',
     ]
     for (const key of STRING_ARRAY_FIELDS) {
       if (key in optionalParams && typeof optionalParams[key] === 'string') {
@@ -249,7 +332,15 @@ export async function POST(request: NextRequest) {
 
     // Strip unknown keys + coerce types (LLM may return strings for Int/Boolean fields)
     const VALID_FIELDS = new Set(Object.values(Prisma.ProjectScalarFieldEnum))
-    const NON_SETTABLE = new Set(['id', 'userId', 'name', 'targetDomain', 'ipMode', 'createdAt', 'updatedAt'])
+    // `roeEnabled` joins these because it is DERIVED from whether any engagement
+    // limit is set, and nothing writes it. Creating a project with it set would
+    // store a value that disagrees with the derivation from the first moment.
+    // `domainBatchGroups` is always derived from the host list below, so a
+    // client value is never stored, not even on a project that is not a batch.
+    const NON_SETTABLE = new Set([
+      'id', 'userId', 'name', 'targetDomain', 'ipMode', 'createdAt', 'updatedAt',
+      'roeEnabled', 'domainBatchGroups',
+    ])
 
     // Build type map from Prisma DMMF for type coercion
     const projectModel = Prisma.dmmf.datamodel.models.find((m: { name: string }) => m.name === 'Project')
@@ -299,6 +390,71 @@ export async function POST(request: NextRequest) {
     if (typeof sanitizedParams.targetIps === 'object' && Array.isArray(sanitizedParams.targetIps)) {
       sanitizedParams.targetIps = (sanitizedParams.targetIps as string[]).map(s => s.trim()).filter(Boolean)
     }
+    // Recon runs on the host network, which reaches every person's Kali sandbox bridge: a target in
+    // their address pool would scan other people's sandboxes, so it is never stored (recon refuses
+    // it again on its side).
+    const poolTargets = sandboxPoolTargets(Array.isArray(sanitizedParams.targetIps) ? sanitizedParams.targetIps : [])
+    if (poolTargets.length > 0) {
+      return NextResponse.json({ error: sandboxPoolMessage(poolTargets[0]), code: 'target_in_sandbox_pool' }, { status: 400 })
+    }
+
+    // Judged after the coercion above, so a number an LLM-parsed body sent as
+    // text gets the same verdict create_project gives it.
+    const outOfBounds = numericBoundsRefusal(sanitizedParams)
+    if (outOfBounds) {
+      return NextResponse.json({ ...outOfBounds, code: 'setting_rejected' }, { status: 400 })
+    }
+
+    // The user-skill toggles may name only the creator's own skills, at most 20 of them on.
+    if ('attackSkillConfig' in sanitizedParams) {
+      try {
+        sanitizedParams.attackSkillConfig = await normalizeUserSkillToggles(prisma, userId, sanitizedParams.attackSkillConfig)
+      } catch (e) {
+        if (e instanceof UserSkillError) return NextResponse.json({ error: e.message, code: e.code }, { status: 400 })
+        throw e
+      }
+    }
+
+    // The rules over several fields that a save runs, on the whole new row (B-25):
+    // a create that skipped them was a way around them. The toggles were just
+    // normalized above, so they are not judged twice.
+    const createRow: Record<string, unknown> = {
+      ...sanitizedParams, ipMode: ipMode === true, domainBatchMode: domainBatchMode === true,
+    }
+    const crossFieldError = await validateCrossFieldRules(
+      createRow, Object.keys(createRow).filter(k => k !== 'attackSkillConfig'), userId, { ownerUserId: userId })
+    if (crossFieldError) {
+      return NextResponse.json({ error: crossFieldError }, { status: 400 })
+    }
+    for (const key of IP_HOSTNAME_FIELDS) {
+      if (key in createRow) sanitizedParams[key] = createRow[key]
+    }
+
+    // The document's artefacts come from the server, never from the body: the
+    // text is the extraction above, and the parse is rebuilt from the confirmed
+    // keys a document may write. A create without a document stores none.
+    const clientRoeParsed = sanitizedParams.roeParsedJson
+    stripRoeArtefacts(sanitizedParams)
+    if (roeFile && roeDoc) {
+      Object.assign(sanitizedParams, buildCreateRoeArtefacts({
+        doc: roeDoc,
+        file: roeFile,
+        clientParsed: clientRoeParsed,
+        appliedById: userId,
+        actingAdminId: await actingAdminId(eff),
+      }))
+    }
+
+    // A new project starts with every engine on the LLM, so any Jev flag in the
+    // body is a switch-on and needs a Jev provider of the creating user selected.
+    // Judged on the coerced values: the string "true" becomes true above, and
+    // checking the raw body let it through.
+    const jevError = await validateJevEngineChange(null, sanitizedParams, userId)
+    if (jevError) {
+      return NextResponse.json({ error: jevError }, { status: 400 })
+    }
+
+    sanitizedParams.ownershipToken = ownershipTokenForCreate(sanitizedParams.ownershipToken)
 
     // Create project with required fields and valid optional params.
     // If the frontend provided a pre-generated ID (for uploads during creation), use it.
@@ -307,38 +463,27 @@ export async function POST(request: NextRequest) {
         ...(clientId ? { id: clientId } : {}),
         userId,
         name: name.trim(),
-        targetDomain: (ipMode || domainBatchMode) ? '' : (targetDomain || '').trim(),
+        // A wildcard here means what an empty prefix list already means, so it is
+        // normalized rather than refused. Unstripped it would reach `subfinder -d`,
+        // the crt.sh URL, a puredns filename and a Cypher MERGE, and the in-scope
+        // test `endswith('.' + domain)` would then match nothing - a green scan
+        // that finds zero hosts.
+        targetDomain: (ipMode || domainBatchMode) ? '' : splitWildcard(normalizeHost(targetDomain || '')).rest,
         ipMode: ipMode || false,
         ...sanitizedParams,
         // After sanitizedParams so a client-supplied domainBatchGroups cannot win.
         domainBatchMode: domainBatchMode || false,
-        ...(batch ? { domainBatchHosts: batch.groups.flatMap(g => g.hosts),
-                      domainBatchGroups: batch.groups as unknown as Prisma.InputJsonValue } : {}),
+        // A non-batch project keeps no batch scope: recon's auth scope and the
+        // agent's replay read these columns whatever the mode.
+        ...(batch ? { domainBatchHosts: batch.entries,
+                      domainBatchGroups: batch.legacy as unknown as Prisma.InputJsonValue }
+                  : { domainBatchHosts: [] }),
       }
     })
 
-    // Create Domain nodes in Neo4j so the target is visible in the graph immediately.
-    // Batch mode has one per group; the MERGE key carries user_id + project_id so a
-    // shared domain name can never merge one project's node into another's.
-    const seedDomains = domainBatchMode ? batchRoots : (!ipMode && project.targetDomain ? [project.targetDomain] : [])
-    if (seedDomains.length > 0) {
-      try {
-        const session = getGraphSession()
-        try {
-          for (const name of seedDomains) {
-            await session.run(
-              `MERGE (d:Domain {name: $name, user_id: $userId, project_id: $projectId})
-               ON CREATE SET d.source = 'project_creation', d.updated_at = datetime()`,
-              { name, userId: project.userId, projectId: project.id }
-            )
-          }
-        } finally {
-          await session.close()
-        }
-      } catch (e) {
-        console.warn('Failed to create Domain node in Neo4j on project creation:', e)
-      }
-    }
+    // Create the Domain nodes (one per org) so the target is visible in the graph
+    // immediately. Best-effort; the first full recon writes them anyway.
+    await seedProjectDomains(seedDomainNames(resolveScopeGroups(project).groups), project.userId, project.id)
 
     // Sync JS Recon files uploaded during creation (before project existed in DB)
     if (clientId) {
@@ -388,10 +533,6 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(project, { status: 201 })
   } catch (error) {
-    console.error('Failed to create project:', error)
-    return NextResponse.json(
-      { error: 'Failed to create project' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to create project')
   }
 }

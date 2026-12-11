@@ -70,7 +70,8 @@
   vertical-align: middle;
 }
 
-.rowSelected {
+.table tbody tr.rowSelected,
+.table tbody tr.rowSelected:nth-child(even) {
   background: var(--bg-tertiary);
 }
 
@@ -129,21 +130,31 @@
 
 .table th {
   padding: var(--space-2);
-  background: var(--bg-tertiary);
-  border-bottom: 1px solid var(--border-default);
+  background: var(--table-header-bg);
+  border-bottom: 1px solid var(--table-header-border);
   text-align: left;
   font-size: 10px;
+  font-weight: var(--font-semibold);
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--text-tertiary);
+  color: var(--table-header-fg);
   white-space: nowrap;
 }
 
 .table td {
   padding: var(--space-1) var(--space-2);
-  border-bottom: 1px solid var(--border-subtle, var(--border-default));
-  color: var(--text-primary);
+  border-bottom: 1px solid var(--table-row-border);
+  color: var(--table-cell-fg);
   vertical-align: middle;
+}
+
+.table tbody tr:nth-child(even) {
+  background: var(--table-row-zebra-bg);
+}
+
+.table tbody tr:hover,
+.table tbody tr:nth-child(even):hover {
+  background: var(--table-row-hover-bg);
 }
 
 .muted { color: var(--text-tertiary); white-space: nowrap; }
@@ -189,6 +200,40 @@
 .statusBad { background: rgba(239, 68, 68, 0.15); color: #ef4444; }
 .statusRunning { background: rgba(59, 130, 246, 0.15); color: #3b82f6; }
 .statusDeferred { background: rgba(245, 158, 11, 0.15); color: var(--status-warning); }
+
+/* Circuit breakers: a run that could not fully re-check every source. */
+.partialBadge {
+  display: inline-block;
+  margin-left: var(--space-1);
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-sm);
+  font-size: 9px;
+  background: rgba(245, 158, 11, 0.15);
+  color: var(--status-warning);
+}
+
+/* A saved scope the current rules refuse: the schedule is (or will be) paused. */
+.scopeBadge {
+  display: block;
+  margin-top: 2px;
+  max-width: 260px;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-sm);
+  font-size: 9px;
+  background: rgba(245, 158, 11, 0.15);
+  color: var(--status-warning);
+}
+
+.accessBadge {
+  display: block;
+  margin-top: 2px;
+  max-width: 260px;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-sm);
+  font-size: 9px;
+  background: rgba(245, 158, 11, 0.15);
+  color: var(--status-warning);
+}
 
 .spinner { animation: spin 1s linear infinite; }
 

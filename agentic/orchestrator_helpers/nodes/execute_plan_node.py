@@ -6,16 +6,17 @@ lifecycles in a single node execution.
 """
 
 import asyncio
-import os
 import re
 import logging
 from uuid import uuid4
 
-import httpx
-
 from state import AgentState
-from orchestrator_helpers.config import get_identifiers
-from tools import set_tenant_context, set_phase_context, set_graph_view_context
+from orchestrator_helpers import roe_gate
+from orchestrator_helpers.config import get_identifiers, get_tenant_id
+from tools import (
+    current_sandbox_handle, kali_base_for_run, post_session_manager,
+    set_graph_view_context, set_phase_context, set_tenant_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +25,9 @@ def _validate_plan_mutex_groups(steps: list) -> str | None:
     """Return None if OK, or a diagnostic string if two plan steps invoke the
     same singleton tool group (e.g. two steps both calling metasploit_console).
 
-    Mirrors fireteam_deploy_node._validate_mutex_groups but scans tool_name
-    directly rather than declared skills — plan_tools steps carry the concrete
-    tool call, not a skill declaration.
+    Mirrors fireteam_deploy_node._validate_mutex_groups but scans each step's
+    tool_name rather than a member's declared `tools` list — plan_tools steps
+    carry the concrete tool call.
     """
     from project_settings import TOOL_MUTEX_GROUPS
 
@@ -37,52 +38,19 @@ def _validate_plan_mutex_groups(steps: list) -> str | None:
     return None
 
 
-def _check_roe_blocked(tool_name: str, phase: str) -> str | None:
-    """Check if a tool is blocked by Rules of Engagement. Returns error message or None."""
-    from project_settings import get_setting
-
-    if not get_setting('ROE_ENABLED', False):
-        return None
-
-    CATEGORY_TOOL_MAP = {
-        'brute_force': ['execute_hydra', 'execute_wpscan', 'execute_ffuf', 'proxy_fuzz'],
-        'dos': [],
-        'social_engineering': [],
-        'exploitation': ['metasploit_console', 'execute_hydra', 'proxy_replay', 'proxy_fuzz'],
-    }
-    forbidden = set(get_setting('ROE_FORBIDDEN_TOOLS', []))
-    for cat in get_setting('ROE_FORBIDDEN_CATEGORIES', []):
-        forbidden.update(CATEGORY_TOOL_MAP.get(cat, []))
-
-    if not get_setting('ROE_ALLOW_ACCOUNT_LOCKOUT', False):
-        forbidden.add('execute_hydra')
-    if not get_setting('ROE_ALLOW_DOS', False):
-        forbidden.update(CATEGORY_TOOL_MAP.get('dos', []))
-
-    if tool_name in forbidden:
-        return f"RoE BLOCKED: Tool '{tool_name}' is forbidden by the Rules of Engagement."
-
-    PHASE_ORDER = {'informational': 0, 'exploitation': 1, 'post_exploitation': 2}
-    max_phase = get_setting('ROE_MAX_SEVERITY_PHASE', 'post_exploitation')
-    if PHASE_ORDER.get(phase, 0) > PHASE_ORDER.get(max_phase, 2):
-        return f"RoE BLOCKED: Current phase '{phase}' exceeds maximum allowed phase '{max_phase}'."
-
-    return None
-
-
 async def _execute_single_step(
     step: dict,
     step_index: int,
     total_steps: int,
     *,
     phase: str,
+    iteration: int,
     wave_id: str,
     user_id: str,
     project_id: str,
     session_id: str,
     tool_executor,
     streaming_cb,
-    session_manager_base: str,
 ) -> bool:
     """Execute a single tool step within a wave. Returns True if successful."""
     tool_name = step.get("tool_name")
@@ -96,22 +64,22 @@ async def _execute_single_step(
         step["error_message"] = "No tool name provided"
         return False
 
-    # RoE gate
-    roe_msg = _check_roe_blocked(tool_name, phase)
-    if roe_msg:
-        logger.warning(f"[{user_id}/{project_id}/{session_id}] {roe_msg}")
-        step["tool_output"] = roe_msg
+    refusal = (roe_gate.check_tool_call(tool_name, tool_args, phase, iteration)
+               or await roe_gate.check_unasked_call(tool_name, tool_args))
+    if refusal:
+        logger.warning(f"[{user_id}/{project_id}/{session_id}] refused '{tool_name}' at iter {iteration}: {refusal.error}")
+        step["tool_output"] = refusal.message
         step["success"] = False
-        step["error_message"] = roe_msg
+        step["error_message"] = refusal.error
         if streaming_cb:
             try:
                 await streaming_cb.on_tool_start(tool_name, tool_args, wave_id=wave_id, step_index=step_index)
                 await streaming_cb.on_tool_complete(
-                    tool_name, False, roe_msg, wave_id=wave_id, step_index=step_index,
+                    tool_name, False, refusal.message, wave_id=wave_id, step_index=step_index,
                     duration_ms=0,
                 )
             except Exception as e:
-                logger.warning(f"Error emitting RoE block events: {e}")
+                logger.warning(f"Error emitting refusal events: {e}")
         return False
 
     # Emit tool_start
@@ -146,12 +114,13 @@ async def _execute_single_step(
             _tool_coro = tool_executor.execute_with_progress(
                 tool_name, tool_args, phase,
                 progress_callback=_wave_progress,
+                progress_port="sessions",
             )
         elif is_long_running_hydra and streaming_cb:
             _tool_coro = tool_executor.execute_with_progress(
                 tool_name, tool_args, phase,
                 progress_callback=_wave_progress,
-                progress_url=os.environ.get('MCP_HYDRA_PROGRESS_URL', 'http://kali-sandbox:8014/progress'),
+                progress_port="hydra",
             )
         else:
             _tool_coro = tool_executor.execute(tool_name, tool_args, phase)
@@ -207,6 +176,9 @@ async def _execute_single_step(
         step["tool_output"] = result.get("output") or ""
         step["success"] = result.get("success", False)
         step["error_message"] = result.get("error")
+        # The Kali restart note (D-G): beside the output, for the think node's model only.
+        if result.get("sandbox_note"):
+            step["sandbox_note"] = result["sandbox_note"]
     else:
         step["tool_output"] = ""
         step["success"] = False
@@ -284,32 +256,24 @@ async def _execute_single_step(
         except Exception as e:
             logger.warning(f"Error emitting tool_complete: {e}")
 
+    # The session manager of the sandbox this call ran in, with that sandbox's bearer;
+    # none for a run without one.
+    run_sandbox = current_sandbox_handle(project_id)
+    session_manager_base = kali_base_for_run("sessions", run_sandbox)
+
     # Detect new Metasploit sessions
-    if tool_name == "metasploit_console" and tool_output:
+    if tool_name == "metasploit_console" and tool_output and session_manager_base:
         for match in re.finditer(r'session\s+(\d+)\s+opened', tool_output, re.IGNORECASE):
             msf_session_id = int(match.group(1))
-            try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    await client.post(
-                        f"{session_manager_base}/session-chat-map",
-                        json={"msf_session_id": msf_session_id, "chat_session_id": session_id}
-                    )
-            except Exception:
-                pass
+            await post_session_manager(run_sandbox, "/session-chat-map", {
+                "msf_session_id": msf_session_id, "chat_session_id": session_id})
 
     # Register non-MSF listeners
-    if tool_name == "kali_shell" and tool_args:
+    if tool_name == "kali_shell" and tool_args and session_manager_base:
         cmd = tool_args.get("command", "")
         if re.search(r'(nc|ncat)\s+.*-l', cmd) or 'socat' in cmd:
-            try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    await client.post(
-                        f"{session_manager_base}/non-msf-sessions",
-                        json={"type": "listener", "tool": "netcat", "command": cmd,
-                              "chat_session_id": session_id}
-                    )
-            except Exception:
-                pass
+            await post_session_manager(run_sandbox, "/non-msf-sessions", {
+                "type": "listener", "tool": "netcat", "command": cmd, "chat_session_id": session_id})
 
     return step["success"]
 
@@ -320,7 +284,6 @@ async def execute_plan_node(
     *,
     tool_executor,
     streaming_callbacks,
-    session_manager_base,
     graph_view_cyphers=None,
 ) -> dict:
     """Execute a wave of independent tools in parallel using asyncio.gather."""
@@ -344,8 +307,10 @@ async def execute_plan_node(
     logger.info(f"Tools: {[s.get('tool_name') for s in steps]}")
     logger.info(f"{'='*60}")
 
-    # Set context (ContextVar — inherited by child tasks in asyncio)
-    set_tenant_context(user_id, project_id)
+    # Set context (ContextVar — inherited by child tasks in asyncio); the tenant is the
+    # project's owner, whose graph and traffic the tools use. The chat session id ties
+    # each wave call's capture tag and send budget to this chat, as in execute_tool_node.
+    set_tenant_context(get_tenant_id(state, config), project_id, session_id)
     set_phase_context(phase)
     if graph_view_cyphers:
         set_graph_view_context(graph_view_cyphers.get(session_id))
@@ -416,15 +381,19 @@ async def execute_plan_node(
                 index,
                 len(steps),
                 phase=phase,
+                iteration=iteration,
                 wave_id=wave_id,
                 user_id=user_id,
                 project_id=project_id,
                 session_id=session_id,
                 tool_executor=tool_executor,
                 streaming_cb=streaming_cb,
-                session_manager_base=session_manager_base,
             )
 
+    from tradecraft import run_state as _tc_run_state
+    _tc_run_state.bind(state)
+    from tradecraft.agent_tools import bind_session as _tc_bind_session
+    _tc_bind_session(state)
     tasks = [_bounded_step(step, i) for i, step in enumerate(steps)]
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -460,4 +429,4 @@ async def execute_plan_node(
     logger.info(f"PLAN COMPLETE (PARALLEL) - {successful} ok, {failed} failed out of {len(steps)}")
     logger.info(f"{'='*60}\n")
 
-    return {"_current_plan": plan_data}
+    return {"_current_plan": plan_data, **_tc_run_state.drain()}

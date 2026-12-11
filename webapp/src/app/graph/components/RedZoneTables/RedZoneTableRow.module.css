@@ -12,11 +12,11 @@
   padding: 6px 10px;
   font-size: 10px;
   font-weight: var(--font-semibold);
-  color: var(--text-secondary);
+  color: var(--table-header-fg);
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border-primary);
+  background: var(--table-header-bg);
+  border-bottom: 1px solid var(--table-header-border);
   white-space: nowrap;
   z-index: 1;
   user-select: none;
@@ -45,13 +45,19 @@
 
 .table td {
   padding: 5px 10px;
-  border-bottom: 1px solid var(--border-secondary, rgba(255,255,255,0.04));
-  color: var(--text-primary);
+  border-bottom: 1px solid var(--table-row-border);
+  color: var(--table-cell-fg);
   vertical-align: top;
 }
 
-.table tr:hover td {
-  background: var(--bg-hover, rgba(255,255,255,0.03));
+.table tbody tr:nth-child(even) {
+  background: var(--table-row-zebra-bg);
+}
+
+/* Hover paints the cell, not the row, so it has to win over the stripe the row
+   underneath it is carrying -- same specificity, so it stays below it here. */
+.table tbody tr:hover td {
+  background: var(--table-row-hover-bg);
 }
 
 .sevBadge {
@@ -96,6 +102,20 @@
   letter-spacing: 0.05em;
 }
 
+/* Known only from an API specification: documented, not observed. */
+.declaredBadge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: var(--font-semibold);
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--text-secondary);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  white-space: nowrap;
+}
+
 .boolTrue {
   color: #22c55e;
   font-weight: var(--font-medium);
@@ -124,6 +144,36 @@
 .nullCell {
   color: var(--text-tertiary);
   opacity: 0.5;
+}
+
+/* A key and the other half of its pair, one under the other. */
+.secretStack {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* A bare button so it inherits the cell's row striping; the dotted underline is
+   the only hint it copies, since a filled chip on ~40 sheets would be noise. */
+.nodeIdBtn {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-secondary);
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: copy;
+  white-space: nowrap;
+}
+
+/* Primary text, not the accent: the red accent on a light surface falls just
+   under AA contrast at 11px. The underline turning solid carries the hover. */
+.nodeIdBtn:hover,
+.nodeIdBtn:focus-visible {
+  color: var(--text-primary);
+  text-decoration-style: solid;
 }
 
 .numCell {

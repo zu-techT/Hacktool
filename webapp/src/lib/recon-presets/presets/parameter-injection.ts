@@ -71,6 +71,7 @@ Pentesters and bug bounty hunters focused on injection vulnerabilities. Ideal fo
 
     // --- httpx: standard probing with tech detect ---
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 50,
     httpxTimeout: 15,
     httpxRetries: 2,
@@ -147,6 +148,7 @@ Pentesters and bug bounty hunters focused on injection vulnerabilities. Ideal fo
 
     // --- DISABLE JS Recon ---
     jsReconEnabled: false,
+    jsReconTrufflehogEnabled: false,
 
     aiSurfaceReconEnabled: false,
     // --- DISABLE ffuf ---
@@ -192,6 +194,7 @@ Pentesters and bug bounty hunters focused on injection vulnerabilities. Ideal fo
     mitreEnabled: false,
 
     // --- DISABLE security checks ---
+    serializedScanEnabled: true,
     securityCheckEnabled: false,
 
     // --- DISABLE all OSINT ---

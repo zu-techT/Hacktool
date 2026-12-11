@@ -20,7 +20,11 @@ import copy
 import ipaddress
 import json
 import os
+import shutil
 import subprocess
+import threading
+import time
+import uuid
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
@@ -78,11 +82,128 @@ from recon.helpers import (
     # Security checks
     run_security_checks,
 )
+from recon.helpers import tool_log
+from recon.helpers.security_checks import page_content_enabled
+from recon.helpers.isolated_result import TopLevelKeys
+from recon.helpers.target_admission import admission_context, admit_urls
+
+# Every top-level key run_vuln_scan writes; the security checks nest inside
+# vuln_scan. technology_cves exists only when the CVE lookup ran.
+_VULN_SCAN_RESULT_KEYS = ("vuln_scan", "technology_cves")
 
 
-def _execute_nuclei_pass(cmd: list, output_file: str, label: str) -> tuple:
+def _nuclei_watch_stats(line: str, label: str, state: dict) -> None:
+    """Warn ONCE if 10 min pass with >50% of requests erroring and zero matches.
+
+    Reads the JSON `-stats` heartbeat nuclei already prints; every field is a
+    string. A tarpit or a dead target set looks like this, and the warning is
+    the operator's cue to lower NUCLEI_MAX_RUNTIME. Never raises.
+    """
+    if state.get("warned"):
+        return
+    text = line.lstrip()
+    if not (text.startswith("{") and '"requests"' in text and '"errors"' in text):
+        return
+    try:
+        stats = json.loads(text)
+        requests_n = int(stats.get("requests") or 0)
+        errors_n = int(stats.get("errors") or 0)
+        matched_n = int(stats.get("matched") or 0)
+    except Exception:  # noqa: BLE001
+        return
+    bad = requests_n >= 100 and matched_n == 0 and errors_n > requests_n * 0.5
+    now = time.monotonic()
+    if not bad:
+        state["since"] = None
+        return
+    if state["since"] is None:
+        state["since"] = now
+    elif now - state["since"] >= 600:
+        state["warned"] = True
+        pct = int(100 * errors_n / requests_n) if requests_n else 0
+        print(f"[!][Nuclei] {label}: {pct}% of {requests_n:,} requests are erroring "
+              f"with no matches after 10 min - consider lowering NUCLEI_MAX_RUNTIME", flush=True)
+
+
+def _keep_nuclei_findings(reason: str) -> None:
+    """Record that Nuclei re-checked nothing this run, so the prune keeps its findings."""
+    try:
+        from recon.helpers import circuit_breaker
+        circuit_breaker.note_degraded("vuln_scan", sources=["nuclei", "vuln_scan"], reason=reason)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _nuclei_pass_outcome(returncode, duration, runtime_cap, parsed) -> tuple:
+    """``(status, reason)`` for every host one pass targeted. A pass stopped at
+    NUCLEI_MAX_RUNTIME never says which targets it reached, so all are partial;
+    the watchdog fires at the cap, so the pass lasted at least that long."""
+    if not returncode:
+        return "complete", None
+    if runtime_cap and duration >= runtime_cap:
+        return "partial", "runtime cap"
+    return ("partial" if parsed else "failed"), f"nuclei exited {returncode}"
+
+
+def _nuclei_coverage(at: str, passes, findings=()) -> dict:
+    """``{"at", "hosts"}`` from ``passes = [(urls, status, reason, ran)]``.
+
+    A host's inputs are the URLs the passes that ran sent it; it is complete
+    only when every pass that targeted it completed, failed only when every
+    one failed, partial otherwise.
+    """
+    from collections import Counter, defaultdict
+    from recon.helpers.coverage_stamps import base_url_key, coverage_row
+
+    inputs, statuses, reasons = Counter(), defaultdict(set), defaultdict(list)
+    for urls, status, reason, ran in passes:
+        for url in urls:
+            key = base_url_key(url)
+            if not key:
+                continue
+            inputs[key] += 1 if ran else 0
+            statuses[key].add(status)
+            if reason and reason not in reasons[key]:
+                reasons[key].append(reason)
+    found = Counter(base_url_key(f.get("matched_at") or f.get("target")) for f in findings)
+
+    hosts = {}
+    for key, seen in sorted(statuses.items()):
+        status = next(iter(seen)) if len(seen) == 1 else "partial"
+        hosts[key] = coverage_row(status, inputs[key], found[key], ", ".join(reasons[key]))
+    return {"at": at, "hosts": hosts}
+
+
+def _record_unrun_nuclei(recon_data: dict, coverage: dict) -> None:
+    """Carry the coverage of a Nuclei that never ran to the graph writer; a
+    record naming no host has nothing to stamp."""
+    if coverage["hosts"]:
+        recon_data["vuln_scan"] = {"scan_metadata": {"coverage": coverage}}
+
+
+def _live_web_urls(recon_data: dict) -> list:
+    """The URLs http_probe got an answer under 500 from: the hosts a Nuclei
+    that could not start would have scanned."""
+    from recon.helpers.target_helpers import build_target_urls_from_httpx
+    return build_target_urls_from_httpx(recon_data.get("http_probe"))
+
+
+def _nuclei_kill_container(container_name: str) -> None:
+    """`docker kill` a named nuclei container. The daemon owns it, so killing the
+    docker CLI (process.terminate) would leave it running. Never raises."""
+    from recon.helpers.docker_helpers import kill_container
+    kill_container(container_name)
+
+
+def _execute_nuclei_pass(cmd: list, output_file: str, label: str,
+                         runtime_cap: float = 0, container_name: str = None) -> tuple:
     """
     Run a single nuclei invocation and parse the JSONL output.
+
+    ``runtime_cap`` (seconds, with ``container_name``) is a wall-clock ceiling
+    enforced by a watchdog: at the cap the container is killed, the partial
+    JSONL already on disk is still parsed, and the run is recorded as truncated
+    (a 21.5h field run sat at 31% because process.wait() had no timeout).
 
     Returns (findings, false_positives, duration_seconds, return_code).
     """
@@ -97,15 +218,48 @@ def _execute_nuclei_pass(cmd: list, output_file: str, label: str) -> tuple:
         text=True,
         bufsize=1,
     )
+
+    truncated = {"hit": False}
+    watchdog = None
+    if runtime_cap and runtime_cap > 0 and container_name:
+        def _fire():
+            truncated["hit"] = True
+            hrs = runtime_cap / 3600.0
+            print(f"[!][Nuclei] {label} hit the {hrs:.1f}h runtime cap "
+                  f"(NUCLEI_MAX_RUNTIME) - stopping it, keeping partial results", flush=True)
+            _nuclei_kill_container(container_name)
+        watchdog = threading.Timer(runtime_cap, _fire)
+        watchdog.daemon = True
+        watchdog.start()
+
+    stat_watch = {"since": None, "warned": False}
     stderr_lines = []
-    for line in process.stdout:
-        line = line.rstrip()
-        if not line:
-            continue
-        print(f"[*][Nuclei][{label}] {line}", flush=True)
-        stderr_lines.append(line)
-    process.wait()
+    try:
+        for line in process.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            print(f"[*][Nuclei][{label}] {line}", flush=True)
+            stderr_lines.append(line)
+            _nuclei_watch_stats(line, label, stat_watch)
+        process.wait()
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
     duration = (datetime.now() - start_time).total_seconds()
+    # stderr is merged into this pipe, and its tail is what explains a failed pass.
+    tool_log.record("nuclei", cmd, rc=None if truncated["hit"] else process.returncode,
+                    duration_s=duration, stdout=None, stderr="\n".join(stderr_lines),
+                    timed_out=truncated["hit"], files=[output_file])
+
+    if truncated["hit"]:
+        try:
+            from recon.helpers import circuit_breaker
+            circuit_breaker.note_degraded("vuln_scan", sources=["nuclei"],
+                                          nuclei_truncated=True,
+                                          reason="NUCLEI_MAX_RUNTIME reached")
+        except Exception:  # noqa: BLE001
+            pass
 
     if process.returncode != 0 and stderr_lines:
         # Skip noise: nuclei [WRN]/[INF] lines, the pipe-format stats heartbeat
@@ -124,6 +278,7 @@ def _execute_nuclei_pass(cmd: list, output_file: str, label: str) -> tuple:
 
     findings = []
     false_positives = []
+    parsed_lines = 0
     if Path(output_file).exists():
         with open(output_file, 'r') as f:
             for line in f:
@@ -132,6 +287,7 @@ def _execute_nuclei_pass(cmd: list, output_file: str, label: str) -> tuple:
                     continue
                 try:
                     raw_finding = json.loads(line)
+                    parsed_lines += 1
                     is_fp, fp_reason = is_false_positive(raw_finding)
                     if is_fp:
                         false_positives.append({
@@ -143,6 +299,21 @@ def _execute_nuclei_pass(cmd: list, output_file: str, label: str) -> tuple:
                     findings.append(parse_nuclei_finding(raw_finding))
                 except json.JSONDecodeError:
                     continue
+
+    # Nuclei exits 0 whether or not it matched anything (no flag build_nuclei_command
+    # passes changes that); a non-zero exit is a docker error (125-127), a kill
+    # such as an OOM (137) or a fatal nuclei error. Whatever it wrote before
+    # stopping is still ingested, but the targets and templates it never reached
+    # were not re-checked, so their findings are kept. A run truncated by the
+    # cap is recorded above.
+    if process.returncode != 0 and not truncated["hit"]:
+        if parsed_lines:
+            print(f"[!][Nuclei] {label} pass stopped (exit {process.returncode}) after "
+                  f"{parsed_lines} result(s) - previous Nuclei findings are kept")
+        else:
+            print(f"[!][Nuclei] {label} pass failed (exit {process.returncode}) with no "
+                  f"results - previous Nuclei findings are kept")
+        _keep_nuclei_findings(f"nuclei {label} pass exited {process.returncode}")
 
     return findings, false_positives, duration, process.returncode
 
@@ -192,6 +363,8 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
     NUCLEI_CONCURRENCY = settings.get('NUCLEI_CONCURRENCY', 25)
     NUCLEI_TIMEOUT = settings.get('NUCLEI_TIMEOUT', 10)
     NUCLEI_RETRIES = settings.get('NUCLEI_RETRIES', 1)
+    NUCLEI_MAX_RUNTIME = settings.get('NUCLEI_MAX_RUNTIME', 86400)
+    NUCLEI_MAX_HOST_ERROR = settings.get('NUCLEI_MAX_HOST_ERROR', 30)
     NUCLEI_TAGS = settings.get('NUCLEI_TAGS', ['cve', 'xss', 'sqli', 'rce', 'lfi', 'ssrf', 'xxe', 'ssti'])
     NUCLEI_EXCLUDE_TAGS = settings.get('NUCLEI_EXCLUDE_TAGS', ['dos', 'fuzz'])
     NUCLEI_DAST_MODE = settings.get('NUCLEI_DAST_MODE', False)
@@ -204,9 +377,11 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
     NUCLEI_MAX_REDIRECTS = settings.get('NUCLEI_MAX_REDIRECTS', 10)
     NUCLEI_SCAN_ALL_IPS = settings.get('NUCLEI_SCAN_ALL_IPS', False)
     NUCLEI_INTERACTSH = settings.get('NUCLEI_INTERACTSH', True)
-    NUCLEI_DOCKER_IMAGE = settings.get('NUCLEI_DOCKER_IMAGE', 'projectdiscovery/nuclei:latest')
+    NUCLEI_DOCKER_IMAGE = settings.get('NUCLEI_DOCKER_IMAGE', 'projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb')
     NUCLEI_AI_TAGS = settings.get('NUCLEI_AI_TAGS', False)
+    NUCLEI_TAGS_AI_USE_JEV = settings.get('NUCLEI_TAGS_AI_USE_JEV', False)
     WAF_AI_CLASSIFIER = settings.get('WAF_AI_CLASSIFIER', False)
+    WAF_AI_USE_JEV = settings.get('WAF_AI_USE_JEV', False)
     NUCLEI_AI_RESPONSE_FILTER = settings.get('NUCLEI_AI_RESPONSE_FILTER', False)
     AI_PIPELINE_MODEL = settings.get('AI_PIPELINE_MODEL', 'claude-opus-4-6')
     KATANA_DEPTH = settings.get('KATANA_DEPTH', 2)
@@ -253,6 +428,9 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
 
     # Check if Nuclei scanner is enabled
     NUCLEI_ENABLED = settings.get('NUCLEI_ENABLED', True)
+
+    from recon.helpers.coverage_stamps import run_started_at
+    coverage_at = run_started_at()
 
     if not NUCLEI_ENABLED:
         print("[*][Nuclei] Vulnerability scanner disabled -- skipping")
@@ -330,6 +508,8 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 ("NUCLEI_CONCURRENCY", "Performance"),
                 ("NUCLEI_TIMEOUT", "Performance"),
                 ("NUCLEI_RETRIES", "Performance"),
+                ("NUCLEI_MAX_RUNTIME", "Performance"),
+                ("NUCLEI_MAX_HOST_ERROR", "Performance"),
                 ("NUCLEI_SYSTEM_RESOLVERS", "Network"),
                 ("NUCLEI_FOLLOW_REDIRECTS", "Network"),
                 ("NUCLEI_MAX_REDIRECTS", "Network"),
@@ -349,25 +529,36 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             ],
         )
 
+    # Nuclei being unavailable skips only the Nuclei passes: the CVE lookup and
+    # the security checks below need neither Docker nor templates.
+    nuclei_unavailable = ""
+    if NUCLEI_ENABLED:
         # Docker mode is required
         if not is_docker_installed():
             print("[!][Nuclei] Docker not found. Please install Docker to use Nuclei scanner.")
             print("[!][Nuclei] Skipping nuclei scan.")
-            return recon_data
-
-        if not is_docker_running():
+            nuclei_unavailable = "Docker not found"
+        elif not is_docker_running():
             print("[!][Nuclei] Docker daemon is not running. Start it with: sudo systemctl start docker")
             print("[!][Nuclei] Skipping nuclei scan.")
-            return recon_data
+            nuclei_unavailable = "Docker daemon not running"
+        else:
+            # Pull image if needed (will skip if already present)
+            pull_nuclei_docker_image(NUCLEI_DOCKER_IMAGE)
 
-        # Pull image if needed (will skip if already present)
-        pull_nuclei_docker_image(NUCLEI_DOCKER_IMAGE)
+            # Ensure templates volume exists and has templates
+            if not ensure_templates_volume(NUCLEI_DOCKER_IMAGE, NUCLEI_AUTO_UPDATE_TEMPLATES):
+                print("[!][Nuclei] Could not setup nuclei templates. Skipping scan.")
+                nuclei_unavailable = "nuclei templates unavailable"
+        if nuclei_unavailable:
+            _keep_nuclei_findings(nuclei_unavailable)
+            _record_unrun_nuclei(recon_data, _nuclei_coverage(
+                coverage_at, [(_live_web_urls(recon_data), "failed", nuclei_unavailable, False)]))
 
-        # Ensure templates volume exists and has templates
-        if not ensure_templates_volume(NUCLEI_DOCKER_IMAGE, NUCLEI_AUTO_UPDATE_TEMPLATES):
-            print("[!][Nuclei] Could not setup nuclei templates. Skipping scan.")
-            return recon_data
-
+    # Cleared by the two checks below that leave the Nuclei passes nothing to
+    # run; the CVE lookup and the security checks after them still run.
+    run_nuclei = NUCLEI_ENABLED and not nuclei_unavailable
+    if run_nuclei:
         print(f"[*][Nuclei] Execution Mode: DOCKER ({NUCLEI_DOCKER_IMAGE})")
         nuclei_version = f"Docker: {NUCLEI_DOCKER_IMAGE}"
         template_count = 8000  # Approximate, Docker image includes templates
@@ -376,14 +567,39 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
         print(f"[*][Nuclei] Templates Available: ~{template_count}")
 
         # Extract targets
-        ips, hostnames, ip_to_hostnames = extract_targets_from_recon(recon_data)
-    
+        ips, hostnames, ip_to_hostnames = extract_targets_from_recon(recon_data, settings)
+
         if not hostnames and not ips:
+            # Not degraded: this run resolved no host at all, which every other
+            # scanner also takes as nothing left to re-check. Keeping Nuclei's
+            # findings here would make those of a target that stopped
+            # resolving permanent.
             print("[!][Nuclei] No targets found in recon data")
-            return recon_data
-    
+            run_nuclei = False
+
+    if run_nuclei:
         # Build target URLs using httpx/naabu data if available
         target_urls = build_target_urls(hostnames, ips, recon_data, scan_all_ips=NUCLEI_SCAN_ALL_IPS)
+        # The crawler's and httpx's URLs (build_target_urls sources 1-2) name
+        # whatever host those tools reached, a redirect or a link included, not
+        # only the gated DNS targets; Nuclei resolves each host itself.
+        target_urls, _ = admit_urls(settings, recon_data, target_urls, module="nuclei")
+        if not target_urls:
+            print("[-][Nuclei] No target URL is left after the Rules of Engagement and the "
+                  "target list - skipping Nuclei")
+            run_nuclei = False
+
+    if run_nuclei:
+        # IP mode keeps Nuclei's redirects on the host it was given (B-07).
+        nuclei_ip_mode = bool((recon_data.get("metadata") or {}).get("ip_mode") or settings.get("IP_MODE"))
+        # The target list is admitted, but a target's redirect is not: under
+        # RoE exclusions an admitted host's 302 into an excluded one would be
+        # followed by every template (R-2).
+        nuclei_roe_exclusions = bool(admission_context(settings, recon_data).excluded)
+        if nuclei_roe_exclusions and NUCLEI_FOLLOW_REDIRECTS:
+            print("[*][Nuclei] Redirects followed on the same host only: RoE exclusions are in force")
+        elif nuclei_roe_exclusions:
+            print("[*][Nuclei] Template redirects held (-disable-redirects): RoE exclusions are in force")
 
         # Initialize the per-scan AI context for the false-positive response
         # filter. Consumed by is_false_positive() in _execute_nuclei_pass().
@@ -415,6 +631,7 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 user_id=os.environ.get('USER_ID', ''),
                 project_id=os.environ.get('PROJECT_ID', ''),
                 fallback_urls=fallback_urls,
+                engine=('jev' if NUCLEI_TAGS_AI_USE_JEV else 'llm'),
             )
             if ai_tags != NUCLEI_TAGS:
                 ai_tags_used = True
@@ -435,6 +652,7 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 discovered_urls = resource_enum_data.get("discovered_urls", [])
                 # Filter for URLs with parameters
                 dast_urls = [url for url in discovered_urls if '?' in url and '=' in url]
+                dast_urls, _ = admit_urls(settings, recon_data, dast_urls, module="nuclei")
                 if dast_urls:
                     print(f"[*][Nuclei] Using {len(dast_urls)} URLs with parameters from resource_enum")
                 else:
@@ -497,17 +715,17 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 SECURITY_CHECK_KUBERNETES_API_EXPOSED, SECURITY_CHECK_SMTP_OPEN_RELAY,
                 SECURITY_CHECK_CSP_UNSAFE_INLINE, SECURITY_CHECK_INSECURE_FORM_ACTION,
                 SECURITY_CHECK_NO_RATE_LIMITING,
-            ] if v)
-            print(f"[*][Nuclei]   Active checks: {sec_checks_count}/27")
+            ] if v) + sum(page_content_enabled(settings).values())
+            print(f"[*][Nuclei]   Active checks: {sec_checks_count}/35")
             print(f"[*][Nuclei]   Timeout: {SECURITY_CHECK_TIMEOUT}s")
             print(f"[*][Nuclei]   Max workers: {SECURITY_CHECK_MAX_WORKERS}")
         print("=" * 70 + "\n")
     
-        # Create a temporary directory for nuclei files
-        # Use /tmp/redamon to avoid spaces in paths (snap Docker issue)
-        nuclei_temp_dir = Path("/tmp/redamon/.nuclei_temp")
-        nuclei_temp_dir.mkdir(parents=True, exist_ok=True)
-    
+        # Use /tmp/redamon to avoid spaces in paths (snap Docker issue). It is a
+        # host bind mount shared by every concurrent scan, so each run gets its
+        # own directory and only ever removes that one.
+        nuclei_temp_dir = Path(f"/tmp/redamon/.nuclei_temp_{uuid.uuid4().hex}")
+
         # Two-pass design:
         #   Pass A (DETECTION) — always runs when Nuclei is enabled. Honours all
         #     user-configured templates, tags, custom templates. Targets the
@@ -534,11 +752,19 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             # If DAST has parameterized URLs we can still run the DAST pass --
             # DAST has its own template set and doesn't depend on tags.
             if not do_dast_pass:
-                return recon_data
+                # Nuclei is on but this configuration gives it no template to
+                # run, so none of its findings was re-checked: keep them.
+                _keep_nuclei_findings("no Nuclei templates selected")
+                run_nuclei = False
+                _record_unrun_nuclei(recon_data, _nuclei_coverage(
+                    coverage_at, [(target_urls, "failed", "no Nuclei templates selected", False)]))
             # Mark detection as skipped; downstream merge handles empty findings.
             skip_detection_pass = True
         else:
             skip_detection_pass = False
+
+    if run_nuclei:
+        nuclei_temp_dir.mkdir(parents=True, exist_ok=True)
 
         # Detection pass targets
         detection_targets_file = str(nuclei_temp_dir / "targets_detection.txt")
@@ -563,6 +789,15 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
         # scan_urls is the union for reporting/metadata
         scan_urls = sorted(set(target_urls + (dast_urls if do_dast_pass else [])))
 
+        # Authenticated-session profile: attach the operator's auth headers to
+        # nuclei when every scanned host is in scope (no-op otherwise). Nuclei
+        # has no header support of its own, so these flow via the new
+        # build_nuclei_command auth_headers arg.
+        from urllib.parse import urlparse as _urlparse
+        from recon.helpers.auth_profile import merge_auth_headers as _merge_auth
+        _nuclei_hosts = sorted({_urlparse(u).hostname for u in scan_urls if _urlparse(u).hostname})
+        _nuclei_auth = _merge_auth([], settings, _nuclei_hosts)
+
         try:
             findings = []
             false_positives_filtered = []
@@ -570,10 +805,13 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             # ---- Pass A: DETECTION ----
             start_time = datetime.now()
             d_duration = 0
+            coverage_passes = []
             if skip_detection_pass:
                 print("[*][Nuclei] DETECTION pass skipped (no tags + no custom templates)")
                 d_findings, d_fps = [], []
+                coverage_passes.append((target_urls, "failed", "no Nuclei templates selected", False))
             else:
+                detection_container = f"redamon-nuclei-detection-{uuid.uuid4().hex[:12]}"
                 detection_cmd = build_nuclei_command(
                     targets_file=detection_targets_file,
                     output_file=detection_output_file,
@@ -597,16 +835,25 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                     follow_redirects=NUCLEI_FOLLOW_REDIRECTS,
                     max_redirects=NUCLEI_MAX_REDIRECTS,
                     interactsh=NUCLEI_INTERACTSH,
+                    auth_headers=_nuclei_auth,
+                    container_name=detection_container,
+                    max_host_error=NUCLEI_MAX_HOST_ERROR,
+                    ip_mode=nuclei_ip_mode,
+                    roe_exclusions=nuclei_roe_exclusions,
                 )
-                d_findings, d_fps, d_duration, _ = _execute_nuclei_pass(
-                    detection_cmd, detection_output_file, label="DETECTION"
+                d_findings, d_fps, d_duration, d_rc = _execute_nuclei_pass(
+                    detection_cmd, detection_output_file, label="DETECTION",
+                    runtime_cap=NUCLEI_MAX_RUNTIME, container_name=detection_container,
                 )
+                coverage_passes.append((target_urls, *_nuclei_pass_outcome(
+                    d_rc, d_duration, NUCLEI_MAX_RUNTIME, d_findings or d_fps), True))
             findings.extend(d_findings)
             false_positives_filtered.extend(d_fps)
 
             # ---- Pass B: DAST (additive) ----
             dast_duration = 0
             if do_dast_pass:
+                dast_container = f"redamon-nuclei-dast-{uuid.uuid4().hex[:12]}"
                 dast_cmd = build_nuclei_command(
                     targets_file=dast_targets_file,
                     output_file=dast_output_file,
@@ -623,10 +870,18 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                     max_redirects=NUCLEI_MAX_REDIRECTS,
                     interactsh=NUCLEI_INTERACTSH,
                     force_dast_pass=True,
+                    auth_headers=_nuclei_auth,
+                    container_name=dast_container,
+                    max_host_error=NUCLEI_MAX_HOST_ERROR,
+                    ip_mode=nuclei_ip_mode,
+                    roe_exclusions=nuclei_roe_exclusions,
                 )
-                b_findings, b_fps, b_duration, _ = _execute_nuclei_pass(
-                    dast_cmd, dast_output_file, label="DAST"
+                b_findings, b_fps, b_duration, b_rc = _execute_nuclei_pass(
+                    dast_cmd, dast_output_file, label="DAST",
+                    runtime_cap=NUCLEI_MAX_RUNTIME, container_name=dast_container,
                 )
+                coverage_passes.append((dast_urls, *_nuclei_pass_outcome(
+                    b_rc, b_duration, NUCLEI_MAX_RUNTIME, b_findings or b_fps), True))
                 findings.extend(b_findings)
                 false_positives_filtered.extend(b_fps)
                 dast_duration = b_duration
@@ -664,6 +919,7 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                     "total_hostnames": len(hostnames),
                     "total_ips": len(ips),
                     "false_positives_filtered": len(false_positives_filtered),
+                    "coverage": _nuclei_coverage(coverage_at, coverage_passes, findings),
                 },
                 "discovered_urls": {
                     "base_urls": sorted(target_urls),
@@ -859,16 +1115,14 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 try:
                     Path(path_str).unlink(missing_ok=True)
                 except PermissionError:
-                    subprocess.run(
+                    from recon.helpers.docker_helpers import HELPER_IMAGE, run_tool_container
+                    run_tool_container(
                         ["docker", "run", "--rm", "-v", f"{nuclei_temp_dir}:/cleanup",
-                         "alpine", "rm", "-f", f"/cleanup/{Path(path_str).name}"],
-                        capture_output=True,
-                    )
+                         HELPER_IMAGE, "rm", "-f", f"/cleanup/{Path(path_str).name}"],
+                        tool="nuclei-cleanup", timeout=60)
 
-            try:
-                nuclei_temp_dir.rmdir()  # Only removes if empty
-            except Exception:
-                pass
+            # The directory is this run's alone, so whatever is left in it can go.
+            shutil.rmtree(nuclei_temp_dir, ignore_errors=True)
 
     # Run CVE lookup for detected technologies (like Nmap's vulners)
     if CVE_LOOKUP_ENABLED and recon_data.get("http_probe"):
@@ -902,8 +1156,15 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             "direct_ip_https": SECURITY_CHECK_DIRECT_IP_HTTPS,
             "ip_api_exposed": SECURITY_CHECK_IP_API_EXPOSED,
             "waf_bypass": SECURITY_CHECK_WAF_BYPASS,
-            # TLS/SSL checks (only expiring soon - others covered by Nuclei)
+            # TLS/SSL checks
             "tls_expiring_soon": SECURITY_CHECK_TLS_EXPIRING_SOON,
+            # TLS-hygiene checks derived from tlsx/httpx certificate data
+            "tls_expired": settings.get('SECURITY_CHECK_TLS_EXPIRED', True),
+            "tls_self_signed": settings.get('SECURITY_CHECK_TLS_SELF_SIGNED', True),
+            "tls_hostname_mismatch": settings.get('SECURITY_CHECK_TLS_HOSTNAME_MISMATCH', True),
+            "tls_weak_version": settings.get('SECURITY_CHECK_TLS_WEAK_VERSION', True),
+            "tls_weak_cipher": settings.get('SECURITY_CHECK_TLS_WEAK_CIPHER', True),
+            "tls_wildcard_overbroad": settings.get('SECURITY_CHECK_TLS_WILDCARD_OVERBROAD', True),
             # Security Headers checks (only headers not covered by Nuclei)
             "missing_referrer_policy": SECURITY_CHECK_MISSING_REFERRER_POLICY,
             "missing_permissions_policy": SECURITY_CHECK_MISSING_PERMISSIONS_POLICY,
@@ -932,6 +1193,8 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             "insecure_form_action": SECURITY_CHECK_INSECURE_FORM_ACTION,
             # Rate limiting checks
             "no_rate_limiting": SECURITY_CHECK_NO_RATE_LIMITING,
+            # Page Content: titles, Server headers and issuers already collected
+            **page_content_enabled(settings),
         }
 
         # Only run if at least one check is enabled
@@ -946,6 +1209,9 @@ def run_vuln_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 ai_model=AI_PIPELINE_MODEL,
                 ai_user_id=os.environ.get('USER_ID', ''),
                 ai_project_id=os.environ.get('PROJECT_ID', ''),
+                ai_engine=('jev' if WAF_AI_USE_JEV else 'llm'),
+                roe_excluded_hosts=(settings.get('ROE_EXCLUDED_HOSTS') or None)
+                if settings.get('ROE_ENABLED') else None,
             )
 
             # Merge security checks into vuln_scan results
@@ -994,17 +1260,21 @@ def enrich_recon_file(recon_file: Path) -> dict:
 
 
 
-def run_vuln_scan_isolated(combined_result: dict, settings: dict) -> dict:
+def run_vuln_scan_isolated(combined_result: dict, settings: dict) -> TopLevelKeys:
     """
     Thread-safe isolated wrapper for Nuclei vuln scanning.
 
     Deep-copies combined_result, runs the scan on the copy (without incremental
-    file saves), and returns only the resulting vuln_scan dict. Used by Group 6
-    Phase A fan-out in main.py so Nuclei and GraphQL can run concurrently
-    without racing on shared state.
+    file saves), and returns a TopLevelKeys holding vuln_scan and, when the CVE
+    lookup ran, its technology_cves. Used by Group 6 Phase A fan-out in main.py
+    so Nuclei and GraphQL can run concurrently without racing on shared state.
     """
     snapshot = copy.deepcopy(combined_result)
     # output_file=None => skip the function's own incremental saves (main.py
     # persists the merged result after the fan-out completes).
     run_vuln_scan(snapshot, output_file=None, settings=settings)
-    return snapshot.get("vuln_scan", {})
+    result = TopLevelKeys(vuln_scan=snapshot.get("vuln_scan", {}))
+    for key in _VULN_SCAN_RESULT_KEYS[1:]:
+        if key in snapshot:
+            result[key] = snapshot[key]
+    return result

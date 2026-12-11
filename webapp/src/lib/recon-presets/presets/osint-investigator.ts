@@ -21,7 +21,7 @@ OSINT analysts, threat intelligence teams, or red team operators building a targ
 - ParamSpider for historical parameterized URLs
 - Arjun in passive mode for parameter inference
 - All 10 OSINT providers at maximum results:
-  - Shodan: host lookup, reverse DNS, domain DNS, passive CVEs
+  - Shodan: host lookup, reverse DNS, domain DNS, passive CVEs (on an IP project reverse DNS runs only when Hostnames on target IPs records names)
   - URLScan.io: 10000 results
   - OTX AlienVault: threat pulses, passive DNS, malware samples
   - Censys: host info, certificates, autonomous systems
@@ -46,6 +46,7 @@ OSINT analysts, threat intelligence teams, or red team operators building a targ
 - Security checks (some connect to target)
 - Amass active mode and brute force
 - GAU URL verification and method detection (would send requests to target)
+- OpenAPI import (fetches API specification documents from the target)
 
 ### How it works
 1. Subdomain discovery queries certificate transparency, DNS databases, and OSINT APIs
@@ -101,6 +102,9 @@ OSINT analysts, threat intelligence teams, or red team operators building a targ
 
     // --- DISABLE httpx ---
     httpxEnabled: false,
+    // IP attribution stays on with no TLS handshake: it only reads the CDN signals already collected
+    ipAttributionEnabled: true,
+    ipAttributionTlsMaxProbes: 0,
 
     // --- DISABLE Wappalyzer ---
     wappalyzerEnabled: false,
@@ -133,11 +137,13 @@ OSINT analysts, threat intelligence teams, or red team operators building a targ
 
     // --- DISABLE JS Recon (crawls target) ---
     jsReconEnabled: false,
+    jsReconTrufflehogEnabled: false,
 
     aiSurfaceReconEnabled: false,
     // --- DISABLE directory/API fuzzing ---
     ffufEnabled: false,
     kiterunnerEnabled: false,
+    openapiEnabled: false,
 
     // --- Arjun: passive mode only ---
     arjunEnabled: true,
@@ -151,6 +157,7 @@ OSINT analysts, threat intelligence teams, or red team operators building a targ
 
     // --- VHost & SNI: explicitly disabled - preset's identity is "no active scanning" ---
     vhostSniEnabled: false,
+    tlsxEnabled: false,        // zero-packets preset: do not open TLS handshakes (tlsx defaults on)
 
     // --- CVE Lookup: high max ---
     cveLookupEnabled: true,

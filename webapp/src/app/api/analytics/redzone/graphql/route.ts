@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { reportCountable } from '@/lib/triage/reportable'
+import { internalError } from '@/lib/routeErrors'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -11,8 +13,8 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -26,8 +28,9 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
        OPTIONAL MATCH (ep)-[:HAS_VULNERABILITY]->(v:Vulnerability)
          WHERE v.source IN ['graphql_scan','graphql_cop']
-           AND ${notMuted('v')}
-       RETURN ep.full_url                             AS endpointUrl,
+           AND ${notMuted('v')} AND ${reportCountable('v')}
+       RETURN toString(id(ep))                        AS nodeId,
+              ep.full_url                             AS endpointUrl,
               ep.path                                 AS path,
               bu.url                                  AS baseUrl,
               sd.name                                 AS subdomain,
@@ -57,6 +60,7 @@ export async function GET(request: NextRequest) {
     )
 
     const rows = result.records.map(r => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       endpointUrl: r.get('endpointUrl') as string | null,
       path: r.get('path') as string | null,
       baseUrl: r.get('baseUrl') as string | null,
@@ -82,11 +86,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ rows, meta: { totalRows: rows.length } })
   } catch (error) {
-    console.error('Red-zone graphql error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Query failed', { log: 'Red-zone graphql error' })
   } finally {
     await session.close()
   }

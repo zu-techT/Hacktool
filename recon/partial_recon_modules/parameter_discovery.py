@@ -2,15 +2,38 @@ import os
 import sys
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from recon.partial_recon_modules.helpers import _is_valid_url, _is_valid_hostname, _should_include_root_domain
-from recon.partial_recon_modules.graph_builders import _build_http_probe_data_from_graph
+from recon.partial_recon_modules.helpers import (
+    typed_host_ok,
+    root_orgs,
+    _is_valid_hostname,
+    _is_valid_url,
+    _should_include_root_domain,
+    host_in_roots,
+    ip_mode_recon,
+    partial_settings,
+    run_is_ip_mode,
+    scope_roots,
+)
+from recon.partial_recon_modules.graph_builders import (
+    graph_scope_subdomains,
+    _build_http_probe_data_from_graph,
+    declared_only,
+    declared_only_unsafe,
+    quarantined,
+    graph_target_hosts,
+    graph_url_scope,
+    url_host,
+)
 from recon.partial_recon_modules.user_inputs import _create_user_subdomains_in_graph
 from recon.helpers import build_target_urls, extract_targets_from_recon
+from recon.helpers.archive_leaks import report_archive_leaks
+from recon.helpers.auth_profile import merge_auth_headers
 
 
 def run_paramspider(config: dict) -> None:
@@ -25,26 +48,27 @@ def run_paramspider(config: dict) -> None:
     from recon.helpers.resource_enum.paramspider_helpers import (
         run_paramspider_discovery,
         merge_paramspider_into_by_base_url,
+        paramspider_urls_in_scope,
     )
-    from recon.project_settings import get_settings
 
-    domain = config["domain"]
+    roots = scope_roots(config)
+    domain = roots[0] if roots else ""
 
     user_id = os.environ.get("USER_ID", "")
     project_id = os.environ.get("PROJECT_ID", "")
 
     print(f"[*][Partial Recon] Loading project settings...")
-    settings = get_settings()
+    settings = partial_settings(config)
 
     # Force-enable ParamSpider since the user explicitly chose to run it
     settings['PARAMSPIDER_ENABLED'] = True
 
     print(f"\n{'=' * 50}")
     print(f"[*][Partial Recon] ParamSpider Passive Parameter Discovery")
-    print(f"[*][Partial Recon] Domain: {domain}")
+    print(f"[*][Partial Recon] Roots: {', '.join(roots)}")
     print(f"{'=' * 50}\n")
 
-    # Parse user targets -- ParamSpider accepts subdomains
+    # Parse user targets -- ParamSpider accepts subdomains under any root
     user_targets = config.get("user_targets") or {}
     user_subdomains = []
 
@@ -52,7 +76,7 @@ def run_paramspider(config: dict) -> None:
         for entry in user_targets.get("subdomains", []):
             entry = entry.strip().lower()
             if entry and _is_valid_hostname(entry):
-                if entry == domain or entry.endswith("." + domain):
+                if typed_host_ok(entry, roots, config.get("domain_groups")):
                     user_subdomains.append(entry)
                 else:
                     print(f"[!][Partial Recon] Skipping subdomain outside scope: {entry}")
@@ -62,41 +86,24 @@ def run_paramspider(config: dict) -> None:
     if user_subdomains:
         print(f"[+][Partial Recon] Validated {len(user_subdomains)} custom subdomains")
 
-    # Build target_domains from graph subdomains + user subdomains
+    # Build target_domains: every in-scope host across the run's roots, plus the
+    # user's subdomains. A literal batch group contributes only its listed hosts.
     include_graph = config.get("include_graph_targets", True)
-    target_domains = set()
-
-    if include_graph:
-        print(f"[*][Partial Recon] Querying graph for target subdomains...")
-        from graph_db import Neo4jClient
-        with Neo4jClient() as graph_client:
-            if graph_client.verify_connection():
-                driver = graph_client.driver
-                with driver.session() as session:
-                    result = session.run(
-                        """
-                        MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
-                              -[:HAS_SUBDOMAIN]->(s:Subdomain)
-                        RETURN collect(DISTINCT s.name) AS subdomains
-                        """,
-                        domain=domain, uid=user_id, pid=project_id,
-                    )
-                    record = result.single()
-                    if record and record["subdomains"]:
-                        target_domains.update(record["subdomains"])
-            else:
-                print("[!][Partial Recon] Neo4j not reachable, cannot fetch graph subdomains")
-    else:
+    if not include_graph:
         print(f"[*][Partial Recon] Skipping graph targets (user opted out)")
-
-    # Always include the root domain
-    target_domains.add(domain)
-
-    # Add user-provided subdomains
+    target_domains = set(graph_target_hosts(
+        user_id, project_id, roots, config.get("domain_groups"),
+        include_root_domain=_should_include_root_domain(settings), include_graph=include_graph,
+    ))
     for sub in user_subdomains:
         target_domains.add(sub)
 
     print(f"[+][Partial Recon] Total target domains for ParamSpider: {len(target_domains)}")
+    if not target_domains and run_is_ip_mode():
+        # No name whose every address is a target: the archives index names,
+        # and the run's root is the project id (S-6).
+        print("[-][ParamSpider] IP mode: no hostname resolving only to target IPs, nothing to look up")
+        return
 
     # ParamSpider settings
     PARAMSPIDER_PLACEHOLDER = settings.get('PARAMSPIDER_PLACEHOLDER', 'FUZZ')
@@ -104,28 +111,34 @@ def run_paramspider(config: dict) -> None:
 
     # Run ParamSpider discovery
     print(f"[*][Partial Recon] Running ParamSpider on {len(target_domains)} domains...")
+    archive_quarantined: list = []
     paramspider_urls, paramspider_urls_by_domain = run_paramspider_discovery(
         target_domains,
         PARAMSPIDER_PLACEHOLDER,
         PARAMSPIDER_TIMEOUT,
+        settings.get('PARAMSPIDER_WORKERS', 5),
+        quarantined_out=archive_quarantined,
     )
     print(f"[+][Partial Recon] ParamSpider discovered {len(paramspider_urls)} parameterized URLs")
 
     if not paramspider_urls:
         print("[!][Partial Recon] ParamSpider found no URLs. No archived parameters for these domains.")
         if user_subdomains:
-            _create_user_subdomains_in_graph(domain, user_subdomains, user_id, project_id)
+            _create_user_subdomains_in_graph(roots, user_subdomains, user_id, project_id)
         print(f"\n[+][Partial Recon] ParamSpider completed (no results)")
         return
 
     # Merge ParamSpider URLs into by_base_url structure
     print(f"[*][Partial Recon] Merging ParamSpider endpoints...")
+    in_scope_paramspider = paramspider_urls_in_scope(paramspider_urls, target_domains, settings)
     by_base_url = {}
     by_base_url, paramspider_stats = merge_paramspider_into_by_base_url(
-        paramspider_urls,
+        in_scope_paramspider,
         by_base_url,
         target_domains,
     )
+    paramspider_stats["paramspider_total"] = len(paramspider_urls)
+    paramspider_stats["paramspider_out_of_scope"] += len(paramspider_urls) - len(in_scope_paramspider)
 
     print(f"[+][Partial Recon] ParamSpider stats:")
     print(f"[+][Partial Recon]   Total: {paramspider_stats.get('paramspider_total', 0)}")
@@ -135,13 +148,15 @@ def run_paramspider(config: dict) -> None:
     print(f"[+][Partial Recon]   Out of scope: {paramspider_stats.get('paramspider_out_of_scope', 0)}")
 
     # Build resource_enum result structure (same shape as full pipeline)
-    recon_data = {
+    recon_data = ip_mode_recon({
         "domain": domain,
+        "domains": roots,
         "subdomains": list(target_domains),
         "resource_enum": {
             "by_base_url": by_base_url,
             "forms": [],
             "jsluice_secrets": [],
+            "archive_leaks": report_archive_leaks(archive_quarantined, settings, domain),
             "scan_metadata": {
                 "paramspider_stats": paramspider_stats,
             },
@@ -153,7 +168,7 @@ def run_paramspider(config: dict) -> None:
             },
             "external_domains": [],
         },
-    }
+    }, settings)
 
     # Update the graph database
     print(f"[*][Partial Recon] Updating graph database...")
@@ -169,7 +184,7 @@ def run_paramspider(config: dict) -> None:
 
                 # Create Subdomain nodes for user-provided subdomains
                 if user_subdomains:
-                    _create_user_subdomains_in_graph(domain, user_subdomains, user_id, project_id)
+                    _create_user_subdomains_in_graph(roots, user_subdomains, user_id, project_id)
 
                 print(f"[+][Partial Recon] Graph updated successfully")
                 print(f"[+][Partial Recon] Stats: {json.dumps(stats, default=str)}")
@@ -198,22 +213,21 @@ def run_kiterunner(config: dict) -> None:
         merge_kiterunner_into_by_base_url,
         detect_kiterunner_methods,
     )
-    from recon.project_settings import get_settings
 
-    domain = config["domain"]
+    roots = scope_roots(config)
 
     user_id = os.environ.get("USER_ID", "")
     project_id = os.environ.get("PROJECT_ID", "")
 
     print(f"[*][Partial Recon] Loading project settings...")
-    settings = get_settings()
+    settings = partial_settings(config)
 
     # Force-enable Kiterunner since the user explicitly chose to run it
     settings['KITERUNNER_ENABLED'] = True
 
     print(f"\n{'=' * 50}")
     print(f"[*][Partial Recon] Kiterunner API Discovery (only)")
-    print(f"[*][Partial Recon] Domain: {domain}")
+    print(f"[*][Partial Recon] Roots: {', '.join(roots)}")
     print(f"{'=' * 50}\n")
 
     # Parse user targets -- Kiterunner accepts URLs
@@ -247,18 +261,20 @@ def run_kiterunner(config: dict) -> None:
     if include_graph:
         print(f"[*][Partial Recon] Querying graph for targets (BaseURLs)...")
         recon_data = _build_http_probe_data_from_graph(
-            domain, user_id, project_id,
+            roots, user_id, project_id,
             include_root_domain=_should_include_root_domain(settings),
+            domain_groups=config.get("domain_groups"),
         )
     else:
         print(f"[*][Partial Recon] Skipping graph targets (user opted out)")
-        recon_data = {
-            "domain": domain,
+        recon_data = ip_mode_recon({
+            "domain": roots[0] if roots else "",
+            "domains": roots,
             "subdomains": [],
             "http_probe": {
                 "by_url": {},
             },
-        }
+        }, settings)
 
     # Inject user-provided URLs into the target list
     if user_urls:
@@ -277,7 +293,7 @@ def run_kiterunner(config: dict) -> None:
     # Union target-builder: BaseURLs ∪ uncovered Subdomains ∪ user URLs.
     # New subdomains get http(s)://<sub> fallback; httpx-covered hosts keep
     # only the verified scheme.
-    ips, hostnames, _ = extract_targets_from_recon(recon_data)
+    ips, hostnames, _ = extract_targets_from_recon(recon_data, settings)
     target_urls = build_target_urls(hostnames, ips, recon_data, scan_all_ips=False)
 
     target_domains = set()
@@ -313,48 +329,67 @@ def run_kiterunner(config: dict) -> None:
     KITERUNNER_IGNORE_STATUS = settings.get('KITERUNNER_IGNORE_STATUS', ['404', '429', '503'])
     KITERUNNER_MATCH_STATUS = settings.get('KITERUNNER_MATCH_STATUS', [])
     KITERUNNER_MIN_CONTENT_LENGTH = settings.get('KITERUNNER_MIN_CONTENT_LENGTH', 0)
-    KITERUNNER_HEADERS = settings.get('KITERUNNER_HEADERS', [])
+    KITERUNNER_HEADERS = merge_auth_headers(settings.get('KITERUNNER_HEADERS', []), settings, sorted(target_domains))
     KITERUNNER_DETECT_METHODS = settings.get('KITERUNNER_DETECT_METHODS', True)
     KITERUNNER_METHOD_DETECTION_MODE = settings.get('KITERUNNER_METHOD_DETECTION_MODE', 'options')
     KITERUNNER_BRUTEFORCE_METHODS = settings.get('KITERUNNER_BRUTEFORCE_METHODS', ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'])
     KITERUNNER_METHOD_DETECT_TIMEOUT = settings.get('KITERUNNER_METHOD_DETECT_TIMEOUT', 3)
     KITERUNNER_METHOD_DETECT_RATE_LIMIT = settings.get('KITERUNNER_METHOD_DETECT_RATE_LIMIT', 50)
     KITERUNNER_METHOD_DETECT_THREADS = settings.get('KITERUNNER_METHOD_DETECT_THREADS', 20)
-    GAU_VERIFY_DOCKER_IMAGE = settings.get('GAU_VERIFY_DOCKER_IMAGE', 'projectdiscovery/httpx:latest')
+    GAU_VERIFY_DOCKER_IMAGE = settings.get('GAU_VERIFY_DOCKER_IMAGE', 'projectdiscovery/httpx@sha256:f8275a7c6aaec187249df9eaf4ad9196f4677adfc6a51a47b4aaa1d4db4f8ffc')
 
-    # Ensure Kiterunner binary and run discovery for each wordlist
-    kr_results = []
-    for wordlist_name in KITERUNNER_WORDLISTS:
+    # Ensure Kiterunner binary and run discovery for each wordlist, as many
+    # wordlists at once as KITERUNNER_PARALLELISM allows (the full pipeline's
+    # behaviour). The binary is fetched once up front so the parallel calls only
+    # resolve their wordlists.
+    def _run_wordlist(wordlist_name):
         print(f"\n[*][Partial Recon] Processing wordlist: {wordlist_name}")
+        kr_binary_path, wordlist_path = ensure_kiterunner_binary(wordlist_name)
+        if not kr_binary_path or not wordlist_path:
+            print(f"[!][Partial Recon] Could not get binary/wordlist: {wordlist_name}")
+            return []
+        return run_kiterunner_discovery(
+            target_urls,
+            kr_binary_path,
+            wordlist_path,
+            wordlist_name,
+            KITERUNNER_RATE_LIMIT,
+            KITERUNNER_CONNECTIONS,
+            KITERUNNER_TIMEOUT,
+            KITERUNNER_SCAN_TIMEOUT,
+            KITERUNNER_THREADS,
+            KITERUNNER_IGNORE_STATUS,
+            KITERUNNER_MATCH_STATUS,
+            KITERUNNER_MIN_CONTENT_LENGTH,
+            KITERUNNER_HEADERS,
+            settings=settings,
+            recon_data=recon_data,
+        )
+
+    futures = {}
+    if KITERUNNER_WORDLISTS:
         try:
-            kr_binary_path, wordlist_path = ensure_kiterunner_binary(wordlist_name)
-            if not kr_binary_path or not wordlist_path:
-                print(f"[!][Partial Recon] Could not get binary/wordlist: {wordlist_name}")
-                continue
-            wordlist_results = run_kiterunner_discovery(
-                target_urls,
-                kr_binary_path,
-                wordlist_path,
-                wordlist_name,
-                KITERUNNER_RATE_LIMIT,
-                KITERUNNER_CONNECTIONS,
-                KITERUNNER_TIMEOUT,
-                KITERUNNER_SCAN_TIMEOUT,
-                KITERUNNER_THREADS,
-                KITERUNNER_IGNORE_STATUS,
-                KITERUNNER_MATCH_STATUS,
-                KITERUNNER_MIN_CONTENT_LENGTH,
-                KITERUNNER_HEADERS,
-            )
-            # Merge results, avoiding duplicates
-            existing_urls = {(r['url'], r['method']) for r in kr_results}
-            for result in wordlist_results:
-                if (result['url'], result['method']) not in existing_urls:
-                    kr_results.append(result)
-                    existing_urls.add((result['url'], result['method']))
-            print(f"[+][Partial Recon] {wordlist_name}: {len(wordlist_results)} endpoints found, {len(kr_results)} total unique")
+            ensure_kiterunner_binary(KITERUNNER_WORDLISTS[0])
+        except Exception as e:
+            print(f"[!][Partial Recon] Kiterunner binary setup failed: {e}")
+        workers = max(1, min(settings.get('KITERUNNER_PARALLELISM', 2), len(KITERUNNER_WORDLISTS)))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {wl: executor.submit(_run_wordlist, wl) for wl in KITERUNNER_WORDLISTS}
+
+    # Merge in wordlist order, not completion order, so a run is reproducible.
+    kr_results = []
+    existing_urls = set()
+    for wordlist_name in KITERUNNER_WORDLISTS:
+        try:
+            wordlist_results = futures[wordlist_name].result()
         except Exception as e:
             print(f"[!][Partial Recon] Failed for {wordlist_name}: {e}")
+            continue
+        for result in wordlist_results:
+            if (result['url'], result['method']) not in existing_urls:
+                kr_results.append(result)
+                existing_urls.add((result['url'], result['method']))
+        print(f"[+][Partial Recon] {wordlist_name}: {len(wordlist_results)} endpoints found, {len(kr_results)} total unique")
 
     print(f"[+][Partial Recon] Kiterunner found {len(kr_results)} total API endpoints")
 
@@ -452,7 +487,7 @@ def run_kiterunner(config: dict) -> None:
                         elif needs_user_input:
                             user_input_id = str(uuid.uuid4())
                             graph_client.create_user_input_node(
-                                domain=domain,
+                                domain=roots,
                                 user_input_data={
                                     "id": user_input_id,
                                     "input_type": "urls",
@@ -461,6 +496,7 @@ def run_kiterunner(config: dict) -> None:
                                 },
                                 user_id=user_id,
                                 project_id=project_id,
+                                root_orgs=root_orgs(roots),
                             )
                             for url in user_urls:
                                 parsed = _urlparse(url)
@@ -472,7 +508,7 @@ def run_kiterunner(config: dict) -> None:
                                                   b.host = $host,
                                                   b.updated_at = datetime()
                                     WITH b
-                                    MATCH (ui:UserInput {id: $ui_id})
+                                    MATCH (ui:UserInput {id: $ui_id, user_id: $uid, project_id: $pid})
                                     MERGE (ui)-[:PRODUCED]->(b)
                                     """,
                                     ui_id=user_input_id, url=base_url,
@@ -480,7 +516,7 @@ def run_kiterunner(config: dict) -> None:
                                     host=parsed.netloc.split(":")[0],
                                 )
                             graph_client.update_user_input_status(
-                                user_input_id, "completed", stats
+                                user_input_id, "completed", stats, user_id=user_id, project_id=project_id
                             )
                             print(f"[+][Partial Recon] Created UserInput + linked user URLs via PRODUCED")
 
@@ -509,22 +545,21 @@ def run_arjun(config: dict) -> None:
         run_arjun_discovery,
         merge_arjun_into_by_base_url,
     )
-    from recon.project_settings import get_settings
 
-    domain = config["domain"]
+    roots = scope_roots(config)
 
     user_id = os.environ.get("USER_ID", "")
     project_id = os.environ.get("PROJECT_ID", "")
 
     print(f"[*][Partial Recon] Loading project settings...")
-    settings = get_settings()
+    settings = partial_settings(config)
 
     # Force-enable Arjun since the user explicitly chose to run it
     settings['ARJUN_ENABLED'] = True
 
     print(f"\n{'=' * 50}")
     print(f"[*][Partial Recon] Arjun Parameter Discovery (only)")
-    print(f"[*][Partial Recon] Domain: {domain}")
+    print(f"[*][Partial Recon] Roots: {', '.join(roots)}")
     print(f"{'=' * 50}\n")
 
     # Check binary availability
@@ -570,17 +605,26 @@ def run_arjun(config: dict) -> None:
             if graph_client.verify_connection():
                 driver = graph_client.driver
                 with driver.session() as session:
-                    # Get all endpoint full URLs (baseurl + path) from the graph
+                    keep = graph_url_scope(session, user_id, project_id, roots,
+                                           config.get("domain_groups"), apex_filter=False)
+                    # Get all endpoint full URLs (baseurl + path) from the graph.
+                    # Arjun sends its own methods, not the Endpoint's: with any
+                    # method but GET configured, no path known only from an API
+                    # specification is a target (D15).
+                    arjun_methods = {str(m).upper() for m in settings.get('ARJUN_METHODS', ['GET', 'POST']) or []}
+                    skip_declared = (declared_only("e") if arjun_methods - {'GET'}
+                                     else declared_only_unsafe("e"))
                     result = session.run(
                         """
                         MATCH (e:Endpoint {user_id: $uid, project_id: $pid})
+                        WHERE NOT """ + skip_declared + """ AND NOT """ + quarantined("e") + """
                         RETURN DISTINCT e.baseurl + e.path AS url
                         """,
                         uid=user_id, pid=project_id,
                     )
                     for record in result:
                         url = record["url"]
-                        if url:
+                        if url and keep(url_host(url)):
                             arjun_target_urls.append(url)
 
                     # Also add BaseURLs themselves (fallback if no endpoints)
@@ -594,7 +638,9 @@ def run_arjun(config: dict) -> None:
                     for record in result:
                         url = record["url"]
                         host = record["host"] or ""
-                        if url and url not in arjun_target_urls:
+                        if not url or not keep(url_host(url, host)):
+                            continue
+                        if url not in arjun_target_urls:
                             arjun_target_urls.append(url)
                         if host:
                             target_domains.add(host)
@@ -617,9 +663,8 @@ def run_arjun(config: dict) -> None:
             if host:
                 target_domains.add(host)
 
-    # Also add domain itself to target_domains for scope filtering
-    if domain:
-        target_domains.add(domain)
+    # Also add the roots themselves to target_domains for scope filtering
+    target_domains.update(roots)
 
     if not arjun_target_urls:
         print("[!][Partial Recon] No URLs to test (graph has no BaseURLs/Endpoints and no valid user URLs provided).")
@@ -647,7 +692,7 @@ def run_arjun(config: dict) -> None:
     ARJUN_STABLE = settings.get('ARJUN_STABLE', False)
     ARJUN_PASSIVE = settings.get('ARJUN_PASSIVE', False)
     ARJUN_DISABLE_REDIRECTS = settings.get('ARJUN_DISABLE_REDIRECTS', False)
-    ARJUN_CUSTOM_HEADERS = settings.get('ARJUN_CUSTOM_HEADERS', [])
+    ARJUN_CUSTOM_HEADERS = merge_auth_headers(settings.get('ARJUN_CUSTOM_HEADERS', []), settings, sorted(target_domains))
 
     # Run Arjun parameter discovery
     print(f"[*][Partial Recon] Running Arjun parameter discovery on {len(arjun_target_urls)} URLs...")
@@ -664,6 +709,7 @@ def run_arjun(config: dict) -> None:
         ARJUN_DISABLE_REDIRECTS,
         ARJUN_CUSTOM_HEADERS,
         target_domains,
+        settings=settings,
     )
 
     # Merge Arjun results into by_base_url structure
@@ -689,10 +735,11 @@ def run_arjun(config: dict) -> None:
         print("[!][Partial Recon] Arjun found no parameters on any tested endpoint.")
 
     # Build recon_data for graph update (needs domain + subdomains for scope)
-    recon_data = {
-        "domain": domain,
+    recon_data = ip_mode_recon({
+        "domain": roots[0] if roots else "",
+        "domains": roots,
         "subdomains": [],
-    }
+    }, settings)
 
     # Get subdomains for scope filtering
     if include_graph:
@@ -702,17 +749,8 @@ def run_arjun(config: dict) -> None:
                 if graph_client.verify_connection():
                     driver = graph_client.driver
                     with driver.session() as session:
-                        result = session.run(
-                            """
-                            MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
-                                  -[:HAS_SUBDOMAIN]->(s:Subdomain)
-                            RETURN collect(DISTINCT s.name) AS subdomains
-                            """,
-                            domain=domain, uid=user_id, pid=project_id,
-                        )
-                        record = result.single()
-                        if record:
-                            recon_data["subdomains"] = record["subdomains"] or []
+                        recon_data["subdomains"] = graph_scope_subdomains(
+                            session, user_id, project_id, roots, config.get("domain_groups"))
         except Exception:
             pass
 
@@ -780,7 +818,7 @@ def run_arjun(config: dict) -> None:
                         elif needs_user_input:
                             user_input_id = str(uuid.uuid4())
                             graph_client.create_user_input_node(
-                                domain=domain,
+                                domain=roots,
                                 user_input_data={
                                     "id": user_input_id,
                                     "input_type": "urls",
@@ -789,6 +827,7 @@ def run_arjun(config: dict) -> None:
                                 },
                                 user_id=user_id,
                                 project_id=project_id,
+                                root_orgs=root_orgs(roots),
                             )
                             for url in user_urls:
                                 parsed = _urlparse(url)
@@ -800,7 +839,7 @@ def run_arjun(config: dict) -> None:
                                                   b.host = $host,
                                                   b.updated_at = datetime()
                                     WITH b
-                                    MATCH (ui:UserInput {id: $ui_id})
+                                    MATCH (ui:UserInput {id: $ui_id, user_id: $uid, project_id: $pid})
                                     MERGE (ui)-[:PRODUCED]->(b)
                                     """,
                                     ui_id=user_input_id, url=base_url,
@@ -808,7 +847,7 @@ def run_arjun(config: dict) -> None:
                                     host=parsed.netloc.split(":")[0],
                                 )
                             graph_client.update_user_input_status(
-                                user_input_id, "completed", stats
+                                user_input_id, "completed", stats, user_id=user_id, project_id=project_id
                             )
                             print(f"[+][Partial Recon] Created UserInput + linked user URLs via PRODUCED")
 

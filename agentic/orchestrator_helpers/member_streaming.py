@@ -66,6 +66,7 @@ class MemberScopedCallback:
         self._emitted_tool_start_ids: set = set()
         self._emitted_tool_complete_ids: set = set()
         self._emitted_tool_output_ids: set = set()
+        self._emitted_tool_finished_ids: set = set()
         self._emitted_thinking_ids: set = set()
         self._emitted_approval_key: str = ""
         self._emitted_question_key: str = ""
@@ -81,9 +82,14 @@ class MemberScopedCallback:
     async def on_thinking(self, iteration: int, phase: str, thought: str, reasoning: str,
                           action: Optional[str] = None,
                           input_tokens: int = 0,
-                          output_tokens: int = 0):
-        # `action` is root-side only: fireteam_thinking has its own payload
-        # shape and doesn't carry it. Accept and drop.
+                          output_tokens: int = 0,
+                          productivity_score: Optional[float] = None,
+                          productivity_tier: Optional[str] = None,
+                          stall: int = 0):
+        # `action` and the productivity KPIs (the root's status chips) are root-side
+        # only: fireteam_thinking has its own payload shape and doesn't carry them.
+        # Accept and drop; a missing parameter made every member thought a TypeError
+        # that streaming.py logs and swallows, so no member thought reached the UI.
         try:
             await self._real.on_fireteam_thinking(
                 fireteam_id=self._fireteam_id,
@@ -125,7 +131,8 @@ class MemberScopedCallback:
         )
 
     async def on_tool_output_chunk(self, tool_name: str, chunk: str, is_final: bool = False,
-                                   wave_id: Optional[str] = None, step_index: Optional[int] = None):
+                                   wave_id: Optional[str] = None, step_index: Optional[int] = None,
+                                   **kwargs):
         # Emit FIRETEAM_TOOL_OUTPUT_CHUNK so the UI can append to the
         # correct member's tool card instead of showing silence during
         # long-running tools. Persistence is handled by the callback itself.
@@ -174,6 +181,11 @@ class MemberScopedCallback:
             successful=successful,
             failed=failed,
         )
+
+    async def on_tool_finished(self, *args, **kwargs):
+        # Root-only event. Without this override __getattr__ would forward it to
+        # the ROOT callback and a member's step would update a root tool card.
+        return
 
     async def on_plan_analysis(self, *args, **kwargs):
         # Analysis happens at root only; swallow for members to keep UI focused

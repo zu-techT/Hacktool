@@ -19,7 +19,10 @@ export const reconPresetSchema = z.object({
   stealthMode: bool,
   aiInPipeline: bool,
   aiPipelineModel: str,
-  updateGraphDb: bool,
+  // `updateGraphDb` is deliberately absent. Off, a scan still runs and still
+  // reaches the target and writes nothing, so every later read says "nothing
+  // found" where the truth is "nothing was written". A preset that turned it off
+  // would produce a scan that looks clean rather than one that is.
   useBruteforceForSubdomains: bool,
 
   // -- WHOIS / DNS --
@@ -62,6 +65,7 @@ export const reconPresetSchema = z.object({
   naabuThreads: int,
   naabuTimeout: int,
   naabuRetries: int,
+  naabuRunTimeout: int,
   naabuScanType: str,
   naabuExcludeCdn: bool,
   naabuDisplayCdn: bool,
@@ -120,6 +124,7 @@ export const reconPresetSchema = z.object({
   httpxProbeHash: str,
   httpxIncludeResponse: bool,
   httpxIncludeResponseHeaders: bool,
+  httpxJevPageType: bool,
   httpxProbeAsn: bool,
   httpxProbeCdn: bool,
   httpxPaths: strArr,
@@ -131,6 +136,10 @@ export const reconPresetSchema = z.object({
   httpProbeAiFaviconHashEnabled: bool,
   httpProbeAiTitleDetectionEnabled: bool,
   httpProbeAiWappalyzerEnabled: bool,
+
+  // -- IP attribution (shared edge / dedicated / unknown per IP) --
+  ipAttributionEnabled: bool,
+  ipAttributionTlsMaxProbes: int,
 
   // -- Wappalyzer --
   wappalyzerEnabled: bool,
@@ -150,7 +159,7 @@ export const reconPresetSchema = z.object({
   resourceEnumAiPathClassifierEnabled: bool,
   resourceEnumAiRagPathFlagEnabled: bool,
   resourceEnumAiParamInjectableFlagEnabled: bool,
-  resourceEnumAiToolArgPathEnabled: bool,
+  resourceEnumJevToolHealth: bool,
 
   // -- AI Surface Recon (central module: active AI/LLM/MCP fingerprinting) --
   aiSurfaceReconEnabled: bool,
@@ -166,7 +175,6 @@ export const reconPresetSchema = z.object({
   aiSurfaceReconVectorDbReadEnabled: bool,
   aiSurfaceReconJuliusProbePackEnabled: bool,
   aiSurfaceReconLatencyBaselineEnabled: bool,
-  aiSurfaceReconCacheEnabled: bool,
   aiSurfaceReconProbePackVersion: str,
 
   // -- Web Crawling: Katana --
@@ -178,14 +186,20 @@ export const reconPresetSchema = z.object({
   katanaJsCrawl: bool,
   katanaParamsOnly: bool,
   katanaExcludePatterns: strArr,
-  katanaScope: str,
   katanaCustomHeaders: strArr,
   katanaParallelism: int,
   katanaConcurrency: int,
 
+  // Project-specific source URLs and Authenticated Session credentials are intentionally
+  // excluded from generated presets; presets may only tune non-secret controls.
+  openapiEnabled: bool,
+  openapiAutoDiscover: bool,
+  openapiDiscoveryPaths: z.array(z.string()).max(200).optional(),
+  openapiTimeout: z.number().int().min(1).max(60).optional(),
+  openapiMaxDocuments: z.number().int().min(1).max(200).optional(),
+
   // -- Web Crawling: ZAP Ajax Spider --
   zapAjaxSpiderEnabled: bool,
-  zapAjaxSpiderDockerImage: str,
   zapAjaxSpiderSeedMode: str,
   zapAjaxSpiderMaxDuration: int,
   zapAjaxSpiderMaxCrawlDepth: int,
@@ -203,6 +217,7 @@ export const reconPresetSchema = z.object({
   zapAjaxSpiderExcludePatterns: strArr,
   zapAjaxSpiderMaxUrls: int,
   zapAjaxSpiderParallelism: int,
+  zapAjaxSpiderMaxSeeds: int,
 
   // -- Web Crawling: Hakrawler --
   hakrawlerEnabled: bool,
@@ -213,6 +228,7 @@ export const reconPresetSchema = z.object({
   hakrawlerIncludeSubs: bool,
   hakrawlerInsecure: bool,
   hakrawlerParallelism: int,
+  hakrawlerJevSeedOrder: bool,
 
   // -- JS Analysis: jsluice --
   jsluiceEnabled: bool,
@@ -223,7 +239,6 @@ export const reconPresetSchema = z.object({
   jsluiceConcurrency: int,
   jsluiceParallelism: int,
   jsluiceVerifyUrls: bool,
-  jsluiceVerifyDockerImage: str,
   jsluiceVerifyTimeout: int,
   jsluiceVerifyRateLimit: int,
   jsluiceVerifyThreads: int,
@@ -234,6 +249,18 @@ export const reconPresetSchema = z.object({
   supplyChainReconEnabled: bool,
   supplyChainReconEcosystems: str,
   supplyChainReconDeepAnalysisEnabled: bool,
+  // Six fields the catalog already documented but the schema would strip, so a
+  // preset the model wrote naming them applied nothing and said nothing.
+  supplyChainDeepAnalysisEnabled: bool,
+  supplyChainOrgDeepAnalysisEnabled: bool,
+  supplyChainTyposquatEnabled: bool,
+  trufflehogEnabled: bool,
+  githubMaxCommits: int,
+  gauVerifyThreads: int,
+
+  // -- Serialized object scan (passive, in-memory) --
+  serializedScanEnabled: bool,
+  serializedScanJevRank: bool,
 
   // -- JS Analysis: JS Recon --
   jsReconEnabled: bool,
@@ -242,6 +269,8 @@ export const reconPresetSchema = z.object({
   jsReconConcurrency: int,
   jsReconValidateKeys: bool,
   jsReconValidationTimeout: int,
+  jsReconTrufflehogEnabled: bool,
+  jsReconTrufflehogResults: strArr,
   jsReconExtractEndpoints: bool,
   jsReconValidateEndpoints: bool,
   jsReconEndpointAcceptStatus: intArr,
@@ -257,7 +286,6 @@ export const reconPresetSchema = z.object({
   jsReconIncludeFrameworkJs: bool,
   jsReconIncludeArchivedJs: bool,
   jsReconMinConfidence: str,
-  jsReconStandaloneCrawlDepth: int,
   jsReconAiSdkDetectionEnabled: bool,
 
   // -- GraphQL Security Scanner --
@@ -267,7 +295,6 @@ export const reconPresetSchema = z.object({
   graphqlRateLimit: int,
   graphqlConcurrency: int,
   graphqlAuthType: str,
-  graphqlAuthValue: str,
   graphqlAuthHeader: str,
   graphqlEndpoints: str,
   graphqlDepthLimit: int,
@@ -277,7 +304,6 @@ export const reconPresetSchema = z.object({
 
   // -- GraphQL Cop (external Docker-based misconfig scanner) --
   graphqlCopEnabled: bool,
-  graphqlCopDockerImage: str,
   graphqlCopTimeout: int,
   graphqlCopForceScan: bool,
   graphqlCopDebug: bool,
@@ -310,8 +336,11 @@ export const reconPresetSchema = z.object({
   ffufAutoCalibrate: bool,
   ffufFollowRedirects: bool,
   ffufSmartFuzz: bool,
+  ffufSmartFuzzMaxBasePaths: int,
   ffufParallelism: int,
   ffufAiExtensions: bool,
+  ffufAiUseJev: bool,
+  ffufJevBasePaths: bool,
 
   // -- Parameter Discovery: Arjun --
   arjunEnabled: bool,
@@ -368,6 +397,8 @@ export const reconPresetSchema = z.object({
   nucleiConcurrency: int,
   nucleiTimeout: int,
   nucleiRetries: int,
+  nucleiMaxRuntime: int,
+  nucleiMaxHostError: int,
   nucleiTags: strArr,
   nucleiExcludeTags: strArr,
   nucleiDastMode: bool,
@@ -380,6 +411,7 @@ export const reconPresetSchema = z.object({
   nucleiScanAllIps: bool,
   nucleiInteractsh: bool,
   nucleiAiTags: bool,
+  nucleiTagsAiUseJev: bool,
   nucleiAiResponseFilter: bool,
 
   // -- Subdomain Takeover --
@@ -399,9 +431,10 @@ export const reconPresetSchema = z.object({
   takeoverConfidenceThreshold: int,
   takeoverRateLimit: int,
   takeoverManualReviewAutoPublish: bool,
+  takeoverCertValidationEnabled: bool,
   takeoverAiClassifier: bool,
+  takeoverAiUseJev: bool,
   baddnsEnabled: bool,
-  baddnsDockerImage: str,
   baddnsModules: strArr,
   baddnsNameservers: strArr,
   baddnsRunTimeout: int,
@@ -417,10 +450,27 @@ export const reconPresetSchema = z.object({
   vhostSniUseDefaultWordlist: bool,
   vhostSniUseGraphCandidates: bool,
   vhostSniMaxCandidatesPerIp: int,
-  vhostSniCustomWordlist: str,
+
+  // -- tlsx TLS Certificate Grab --
+  tlsxEnabled: bool,
+  tlsxScanMode: str,
+  tlsxConcurrency: int,
+  tlsxTimeout: int,
+  tlsxRunTimeout: int,
+  tlsxRetries: int,
+  tlsxMaxInjectedHostnames: int,
+  tlsxDelay: str,
+  tlsxIncludeHttpPorts: bool,
+  tlsxInjectHostnames: bool,
+  tlsxRevPtrSni: bool,
+  tlsxMaxHostnamesPerIp: int,
+  tlsxProbeJarm: bool,
+  tlsxVersionEnum: bool,
+  tlsxCipherEnum: bool,
+  tlsxCipherConcurrency: int,
+  tlsxMaxTargets: int,
 
   webCachePoisonEnabled: bool,
-  webCachePoisonDockerImage: str,
   webCachePoisonScanProfile: str,
   webCachePoisonTimeout: int,
   webCachePoisonTimeoutPerReq: int,
@@ -438,6 +488,28 @@ export const reconPresetSchema = z.object({
   webCachePoisonBehavioralOracle: bool,
   webCachePoisonBehavioralDelay: float,
   webCachePoisonDifferential: bool,
+  routeExposureEnabled: bool,
+  routeExposureMaxRps: float,
+  routeExposureWorkers: int,
+  routeExposureTimeout: int,
+  routeExposureMaxRoutesPerHost: int,
+  routeExposureMaxRoutesTotal: int,
+  routeExposureSeedPaths: bool,
+  routeExposureVcsFiles: bool,
+  routeExposureBackupFiles: bool,
+  routeExposureVersionVariants: bool,
+  routeExposureCompareLoggedIn: bool,
+  routeExposurePiiDetection: bool,
+  routeExposureSiblings: bool,
+  routeExposureFrameworkSeeds: bool,
+  routeExposureFollowCatalogs: bool,
+  routeExposureGitWalk: bool,
+  routeExposureCrossHost: bool,
+  routeExposureCorsRider: bool,
+  routeExposureCacheRider: bool,
+  routeExposureJevRank: bool,
+  routeExposureJevWallCheck: bool,
+  routeExposureJevAssess: bool,
 
   // -- CVE Lookup --
   cveLookupEnabled: bool,
@@ -461,8 +533,15 @@ export const reconPresetSchema = z.object({
   securityCheckIpApiExposed: bool,
   securityCheckWafBypass: bool,
   wafAiClassifier: bool,
+  wafAiUseJev: bool,
   securityCheckTlsExpiringSoon: bool,
   securityCheckTlsExpiryDays: int,
+  securityCheckTlsExpired: bool,
+  securityCheckTlsSelfSigned: bool,
+  securityCheckTlsHostnameMismatch: bool,
+  securityCheckTlsWeakVersion: bool,
+  securityCheckTlsWeakCipher: bool,
+  securityCheckTlsWildcardOverbroad: bool,
   securityCheckMissingReferrerPolicy: bool,
   securityCheckMissingPermissionsPolicy: bool,
   securityCheckMissingCoop: bool,
@@ -485,6 +564,14 @@ export const reconPresetSchema = z.object({
   securityCheckCspUnsafeInline: bool,
   securityCheckInsecureFormAction: bool,
   securityCheckNoRateLimiting: bool,
+  securityCheckOpenConsoles: bool,
+  securityCheckDebugPages: bool,
+  securityCheckUnfinishedInstallers: bool,
+  securityCheckDevServers: bool,
+  securityCheckDirectoryListing: bool,
+  securityCheckDefacedPages: bool,
+  securityCheckTakeoverErrorPages: bool,
+  securityCheckTestCertificates: bool,
   securityCheckTimeout: int,
   securityCheckMaxWorkers: int,
 
@@ -493,6 +580,7 @@ export const reconPresetSchema = z.object({
   originDiscoveryKeyless: bool,
   originDiscoveryScanners: bool,
   originDiscoveryPassiveDns: bool,
+  originDiscoveryUrlscan: bool,
   originDiscoveryMaxCandidates: int,
   originDiscoveryMaxSearchCalls: int,
   originDiscoveryThreshold: int,
@@ -509,6 +597,16 @@ export const reconPresetSchema = z.object({
   shodanWorkers: int,
   urlscanEnabled: bool,
   urlscanMaxResults: int,
+  urlscanMaxSearches: int,
+  urlscanInjectMaxAgeDays: int,
+  urlscanMaxInjectedHosts: int,
+  urlscanLeakedLinks: bool,
+  urlscanSecretsInUrls: bool,
+  urlscanSensitiveFiles: bool,
+  urlscanDocumentLinks: bool,
+  urlscanRedirectSearch: bool,
+  urlscanTakeoverPages: bool,
+  urlscanProblemPages: bool,
   censysEnabled: bool,
   fofaEnabled: bool,
   fofaMaxResults: int,
@@ -539,11 +637,10 @@ export type ReconPresetParams = z.infer<typeof reconPresetSchema>
 
 export const RECON_PARAMETER_CATALOG = `
 ## Scan Modules & Global
-- scanModules: string[] - Pipeline phases to run. Values: "domain_discovery", "port_scan", "http_probe", "resource_enum", "vuln_scan", "js_recon"
+- scanModules: string[] - Pipeline phases to run. Values: "domain_discovery", "port_scan", "http_probe", "resource_enum", "vuln_scan". JS recon is not one of them: set jsReconEnabled, and keep resource_enum or http_probe on, since it analyzes the JS files those phases found
 - stealthMode: boolean - Reduce scan aggressiveness and network noise
 - aiInPipeline: boolean - Master toggle that enables AI-powered enhancements across all recon modules that support them. Cascades on/off to per-tool AI flags (ffufAiExtensions, nucleiAiTags, wafAiClassifier, nucleiAiResponseFilter, takeoverAiClassifier).
 - aiPipelineModel: string - Model identifier for the AI hooks in recon (e.g. "claude-opus-4-6", "claude-haiku-4-5-20251001"). Independent of agentOpenaiModel.
-- updateGraphDb: boolean - Store results in the graph database
 - useBruteforceForSubdomains: boolean - Enable DNS brute-force for subdomain discovery
 
 ## WHOIS & DNS
@@ -585,6 +682,7 @@ export const RECON_PARAMETER_CATALOG = `
 - naabuThreads: integer
 - naabuTimeout: integer - Timeout in milliseconds
 - naabuRetries: integer
+- naabuRunTimeout: integer - Wall-clock cap on the whole naabu run in seconds. Default 1800.
 - naabuScanType: string - "s" (SYN) or "c" (connect)
 - naabuExcludeCdn: boolean - Skip CDN IPs
 - naabuDisplayCdn: boolean - Show CDN info
@@ -640,6 +738,7 @@ export const RECON_PARAMETER_CATALOG = `
 - httpxProbeHash: string - Hash algo: "md5", "sha256", etc.
 - httpxIncludeResponse: boolean - Store full response body
 - httpxIncludeResponseHeaders: boolean
+- httpxJevPageType: boolean - Label each probed URL (app, login_only, parked, default, placeholder, error) with TypeSafe AI Jev (jev-1.13.0). Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId). Jev's label is written onto the page's Endpoint in the graph (page_class) and changes nothing about what is scanned. Default false.
 - httpxProbeAsn: boolean
 - httpxProbeCdn: boolean
 - httpxPaths: string[] - Additional URL paths to probe
@@ -650,6 +749,10 @@ export const RECON_PARAMETER_CATALOG = `
 - httpProbeAiFaviconHashEnabled: boolean - Match captured favicon MMH3 hash against the AI frontend catalogue (Open WebUI, LibreChat, Flowise, Dify, Gradio, Streamlit, ComfyUI, …) and set BaseURL.ai_frontend_product_guess
 - httpProbeAiTitleDetectionEnabled: boolean - Regex page title against AI frontend products; fills BaseURL.ai_frontend_product_guess when favicon hash is unknown
 - httpProbeAiWappalyzerEnabled: boolean - Local Wappalyzer fingerprint additions for AI frameworks (LangChain JS marker, vLLM cookie, TGI route, …); rides existing Wappalyzer pass
+
+## IP Attribution
+- ipAttributionEnabled: boolean - After the HTTP probe, tag every IP shared_edge (a CDN edge serving many tenants), dedicated (its default certificate covers a target domain) or unknown. Vhost/SNI, origin discovery, the Shodan/Netlas CVE writers and the Priority Board read the tag. Keep true; it costs one TLS handshake per IP with 443 open
+- ipAttributionTlsMaxProbes: integer - 0-5000. Most TLS handshakes without SNI per scan, one per IP with 443 open, paced at the engagement rate ceiling. 0 means no handshake (the tag then uses only CDN signals already collected); stealth presets should use 0
 
 ## Technology Fingerprinting - Wappalyzer
 - wappalyzerEnabled: boolean
@@ -669,7 +772,7 @@ export const RECON_PARAMETER_CATALOG = `
 - resourceEnumAiPathClassifierEnabled: boolean - Stamp Endpoint.ai_interface_type by matching path against the LLM/completion/embedding/tool-call/SSE/MCP/GraphQL catalogue (OpenAI /v1/chat/completions, Anthropic /v1/messages, Ollama /api/chat, Gemini :generateContent, MCP /mcp, LangServe /stream, etc.)
 - resourceEnumAiRagPathFlagEnabled: boolean - Stamp Endpoint.is_ai_rag_ingest=true for known RAG paths (OpenAI Vector Stores, Pinecone /vectors/upsert, Weaviate /v1/objects, Qdrant /collections/.../points). Ambiguous paths (/upload, /search, /query) only fire when parent BaseURL is AI-tagged.
 - resourceEnumAiParamInjectableFlagEnabled: boolean - Stamp Parameter.is_ai_prompt_injectable=true on AI-classified endpoints when the parameter name matches the prompt-injection catalogue (prompt, messages, system, contents, inputs, arguments, etc.)
-- resourceEnumAiToolArgPathEnabled: boolean - Reserved for the future ai_surface_recon central module - resolves Parameter.ai_tool_arg_path against discovered OpenAPI / ai-plugin.json / MCP tools/list specs. No-op today.
+- resourceEnumJevToolHealth: boolean - Ask TypeSafe AI Jev (jev-1.13.0) whether a collection tool's empty result with unexplained error output was a transient failure. Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId). The verdict is kept in the recon output next to the coverage gap; no tool is re-run. Default false.
 
 ## AI Surface Recon (central module, ACTIVE)
 - aiSurfaceReconEnabled: boolean - Master toggle. Active protocol-aware AI/LLM/MCP fingerprinting that runs after resource_enum. Benign shape-probes only (1-token chat ping, MCP handshake, read-only GETs) against hosts already showing an AI signal.
@@ -685,7 +788,6 @@ export const RECON_PARAMETER_CATALOG = `
 - aiSurfaceReconVectorDbReadEnabled: boolean - One benign read to candidate vector-DB ports (Chroma/Qdrant/Weaviate/Milvus) to confirm Technology(category=ai-vector-db). Off in stealth.
 - aiSurfaceReconJuliusProbePackEnabled: boolean - Run the vendored Julius HTTP fingerprint packs to identify AI service software and promote a Technology node.
 - aiSurfaceReconLatencyBaselineEnabled: boolean - Record p50 latency of the chat ping on each LLM endpoint (Endpoint.ai_latency_p50_ms).
-- aiSurfaceReconCacheEnabled: boolean - Cache probe responses on disk so repeat scans skip already-tested payloads.
 - aiSurfaceReconProbePackVersion: string - Pinned probe-pack identifier recorded on every annotation (default "latest").
 
 ## Web Crawling - Katana
@@ -697,14 +799,20 @@ export const RECON_PARAMETER_CATALOG = `
 - katanaJsCrawl: boolean - Crawl JS files
 - katanaParamsOnly: boolean - Only extract parameterized URLs
 - katanaExcludePatterns: string[] - Regex patterns to exclude from crawling
-- katanaScope: string - Scope filter: "dn" (domain), "rdn" (root domain), etc.
 - katanaCustomHeaders: string[] - Custom HTTP headers for crawler
 - katanaParallelism: integer - Targets crawled simultaneously
 - katanaConcurrency: integer - Concurrent fetchers per target
 
+## OpenAPI Ingestion
+- openapiEnabled: boolean - Import supported in-scope operations from OpenAPI documents
+- openapiAutoDiscover: boolean - Discover documents from crawl results and bounded common paths
+- openapiDiscoveryPaths: string[] - Paths probed for specification documents during auto-discovery
+- openapiTimeout: integer - Per-document fetch timeout in seconds (1-60)
+- openapiMaxDocuments: integer - Maximum specification documents to import (1-200)
+OpenAPI source URLs and the project Authenticated Session profile are project-specific and may contain credentials, so they must never appear in generated presets.
+
 ## Web Crawling - ZAP Ajax Spider
 - zapAjaxSpiderEnabled: boolean - Enable browser-driven Ajax Spider crawling for modern SPAs and authenticated apps
-- zapAjaxSpiderDockerImage: string - Docker image used for the ZAP Ajax Spider runner
 - zapAjaxSpiderSeedMode: string - "base_urls" or "base_urls_and_endpoints" seed selection
 - zapAjaxSpiderMaxDuration: integer - Max Ajax Spider duration per seed in minutes
 - zapAjaxSpiderMaxCrawlDepth: integer - Max crawl depth per seed
@@ -722,6 +830,7 @@ export const RECON_PARAMETER_CATALOG = `
 - zapAjaxSpiderExcludePatterns: string[] - Regex patterns to exclude from Ajax crawling
 - zapAjaxSpiderMaxUrls: integer - Max in-scope URLs to ingest
 - zapAjaxSpiderParallelism: integer - Seeds crawled simultaneously
+- zapAjaxSpiderMaxSeeds: integer - Max seed URLs crawled per run (each is a full browser crawl), picked round-robin by host
 
 ## Web Crawling - Hakrawler
 - hakrawlerEnabled: boolean
@@ -732,6 +841,7 @@ export const RECON_PARAMETER_CATALOG = `
 - hakrawlerIncludeSubs: boolean - Include subdomains
 - hakrawlerInsecure: boolean - Skip TLS verification
 - hakrawlerParallelism: integer - Parallel crawler instances
+- hakrawlerJevSeedOrder: boolean - Order Hakrawler's seeds by a TypeSafe AI Jev (jev-1.13.0) score per host instead of alphabetically. Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId). Ordering only: Hakrawler crawls the hosts Jev ranks highest first. Default false.
 
 ## JavaScript Analysis - jsluice
 - jsluiceEnabled: boolean - Run jsluice JS analyzer (active tool, sends HTTP requests)
@@ -742,7 +852,6 @@ export const RECON_PARAMETER_CATALOG = `
 - jsluiceConcurrency: integer
 - jsluiceParallelism: integer - Base URLs analyzed in parallel
 - jsluiceVerifyUrls: boolean - After extraction, run extracted URLs through httpx and a deny-list filter so only live, non-asset URLs reach the graph. Disable to keep all extracted URLs (legacy behavior).
-- jsluiceVerifyDockerImage: string - httpx Docker image used for verification
 - jsluiceVerifyTimeout: integer - Per-request httpx timeout in seconds
 - jsluiceVerifyRateLimit: integer - Max probe requests per second
 - jsluiceVerifyThreads: integer - httpx worker threads
@@ -753,14 +862,21 @@ export const RECON_PARAMETER_CATALOG = `
 - supplyChainReconEnabled: boolean - Harvest the package set the live target serves (source maps, imports, detected technologies) and verdict it against the OFFLINE OSV database. Writes Package / MalPackageFinding nodes. Fully passive and offline: it re-uses data JS Recon already downloaded and sends NO extra traffic to the target, so it is safe even in stealth/passive presets. Best paired with jsReconEnabled + jsReconSourceMaps (source-map mining is the richest source); without JS Recon it still maps detected technologies to packages.
 - supplyChainReconEcosystems: string - Comma-separated OSV ecosystems to report (default "npm"). Matched EXACTLY against the harvested package ecosystem, so use these names verbatim, case included: npm, PyPI, Go, Maven, crates.io, Packagist, RubyGems, NuGet. Empty string means no filter (report every ecosystem)
 - supplyChainReconDeepAnalysisEnabled: boolean - GuardDog behavioural analysis of flagged packages. Downloads untrusted tarballs, so keep false unless explicitly requested
+- supplyChainTyposquatEnabled: boolean - Flag harvested package names one or two characters away from a popular package without being it. Off by default: near-miss matching produces false positives. The exact-match check against known-bad names always runs and is unaffected by this switch
+
+## Serialized object scan (passive, in-memory)
+- serializedScanEnabled: boolean - Scan the response headers, Set-Cookie and enumerated parameters the pipeline already holds for serialized-object signatures (native Java, polymorphic JSON/XML/YAML, PHP, Python pickle, .NET BinaryFormatter/ViewState, Ruby Marshal, Hessian). Passive and in-memory: no extra traffic, never deserializes. Writes info-severity :Vulnerability candidates the agent's deserialization skill confirms out of band. Best paired with the HTTP capture proxy (TrafficMind) so the agent has request-side traffic to confirm against. Good fit for web-app and API presets.
+- serializedScanJevRank: boolean - Ask TypeSafe AI Jev (jev-1.13.0), per distinct flagged blob, which serialization format it is and how likely it is to be an attacker-reachable sink, to rank the serialized-object candidates for the agent. Only when aiInPipeline=true and serializedScanEnabled=true; needs a Jev provider selected for the project (jevProviderId). Annotates and ranks only: never drops a candidate. Default false.
 
 ## JavaScript Analysis - JS Recon (deep)
-- jsReconEnabled: boolean - Run deep JS analysis
+- jsReconEnabled: boolean - Run deep JS analysis. This flag alone switches it on (no scanModules entry); it reads the JS URLs from resource_enum and http_probe
 - jsReconMaxFiles: integer
 - jsReconTimeout: integer - Seconds
 - jsReconConcurrency: integer
 - jsReconValidateKeys: boolean - Validate discovered API keys
 - jsReconValidationTimeout: integer
+- jsReconTrufflehogEnabled: boolean - Also run TruffleHog (isolated container) over the analysed JS and merge its findings, one per key. It verifies keys with their providers only when jsReconValidateKeys is true; otherwise it has no network
+- jsReconTrufflehogResults: string[] - Which TruffleHog-only keys to keep when keys are validated: any of "verified", "unknown", "unverified" (default all three)
 - jsReconExtractEndpoints: boolean
 - jsReconValidateEndpoints: boolean - Probe extracted endpoints and drop confirmed-dead ones before graph ingestion (default off)
 - jsReconEndpointAcceptStatus: integer[] - HTTP status codes treated as live during endpoint verification
@@ -776,7 +892,6 @@ export const RECON_PARAMETER_CATALOG = `
 - jsReconIncludeFrameworkJs: boolean
 - jsReconIncludeArchivedJs: boolean
 - jsReconMinConfidence: string - "low", "medium", "high"
-- jsReconStandaloneCrawlDepth: integer
 - jsReconAiSdkDetectionEnabled: boolean - Adversarial AI Phase 6. Scan every harvested JS bundle for AI/LLM SDK imports (OpenAI, Anthropic, Gemini, LangChain, LlamaIndex, Vercel AI SDK, MCP, vector DBs), hard-coded provider keys (sk-, sk-ant-, hf_, lsv2_, gsk_, r8_, …), dangerouslyAllowBrowser opt-in, and AI-frontend product markers in async-loaded chunks the http_probe Wappalyzer pass cannot see. Writes JsReconFinding nodes with finding_type ai-sdk-client / ai-sdk-key-literal / ai-sdk-browser-allowed / ai-frontend-detected / ai-provider-url and enriches matching Secret nodes with ai_provider. Default true.
 
 ## GraphQL Security Scanner (Group 6 - active, sends introspection probes)
@@ -786,7 +901,6 @@ export const RECON_PARAMETER_CATALOG = `
 - graphqlRateLimit: integer - Requests per second, capped by ROE_GLOBAL_MAX_RPS (default 10)
 - graphqlConcurrency: integer - Parallel endpoint tests (default 5)
 - graphqlAuthType: string - "", "bearer", "basic", "cookie", "custom"
-- graphqlAuthValue: string - Auth credential (token / user:pass / cookie string)
 - graphqlAuthHeader: string - Header name when graphqlAuthType = "custom"
 - graphqlEndpoints: string - Comma-separated custom GraphQL endpoints (empty = auto-discover)
 - graphqlDepthLimit: integer - Max introspection query nesting depth (default 10)
@@ -796,7 +910,6 @@ export const RECON_PARAMETER_CATALOG = `
 
 ## GraphQL Cop (external Docker-based misconfig scanner - Phase 2)
 - graphqlCopEnabled: boolean - Master toggle for graphql-cop (default false, opt-in)
-- graphqlCopDockerImage: string - Pinned image tag (default "dolevf/graphql-cop:1.14")
 - graphqlCopTimeout: integer - Per-endpoint timeout in seconds (default 120)
 - graphqlCopForceScan: boolean - -f flag: scan even if endpoint doesn't look GraphQL-like
 - graphqlCopDebug: boolean - -d flag: adds X-GraphQL-Cop-Test header per request
@@ -829,8 +942,11 @@ export const RECON_PARAMETER_CATALOG = `
 - ffufAutoCalibrate: boolean
 - ffufFollowRedirects: boolean
 - ffufSmartFuzz: boolean
+- ffufSmartFuzzMaxBasePaths: integer - Max crawler-discovered base paths smart fuzz runs the whole wordlist under, per target (1-50). Each one multiplies the request count
 - ffufParallelism: integer - Targets fuzzed in parallel
 - ffufAiExtensions: boolean - When true, FFuf file extensions are picked per-target by AI from response headers (requires aiInPipeline=true). The static ffufExtensions list is ignored.
+- ffufAiUseJev: boolean - Engine for the FFuf extension picker: false uses the LLM in aiPipelineModel, true uses TypeSafe AI Jev (jev-1.13.0). Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId), else the hook uses its static fallback. Jev picks only from a fixed 40-extension catalog.
+- ffufJevBasePaths: boolean - Rank the smart-fuzz base paths with TypeSafe AI Jev (jev-1.13.0) instead of the random pick, per discovered directory. Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId). Same number of paths either way; FFuf fuzzes the directories Jev ranks highest. Default false.
 
 ## Parameter Discovery - Arjun
 - arjunEnabled: boolean - Run Arjun parameter discovery
@@ -854,6 +970,7 @@ export const RECON_PARAMETER_CATALOG = `
 - gauBlacklistExtensions: string[] - File extensions to skip, e.g. [".jpg", ".css"]
 - gauVerbose: boolean
 - gauVerifyUrls: boolean - Verify discovered URLs are alive
+- gauVerifyThreads: integer - Concurrent threads used to verify discovered URLs. Only has an effect when gauVerifyUrls is true
 - gauDetectMethods: boolean - Detect allowed HTTP methods
 - gauFilterDeadEndpoints: boolean
 - gauWorkers: integer - Parallel domain query workers
@@ -885,8 +1002,10 @@ export const RECON_PARAMETER_CATALOG = `
 - nucleiRateLimit: integer - Requests per second
 - nucleiBulkSize: integer
 - nucleiConcurrency: integer
-- nucleiTimeout: integer - Seconds
+- nucleiTimeout: integer - Seconds (per-request timeout)
 - nucleiRetries: integer
+- nucleiMaxRuntime: integer - Seconds; wall-clock cap per nuclei pass (default 24h)
+- nucleiMaxHostError: integer - Stop probing a host after this many errors (-mhe)
 - nucleiTags: string[] - Template tags to include
 - nucleiExcludeTags: string[] - Template tags to exclude, e.g. ["dos", "fuzz"]
 - nucleiDastMode: boolean - Dynamic testing mode
@@ -899,6 +1018,7 @@ export const RECON_PARAMETER_CATALOG = `
 - nucleiScanAllIps: boolean
 - nucleiInteractsh: boolean - Out-of-band interaction detection
 - nucleiAiTags: boolean - Use AI to prune the Nuclei tag list based on detected tech stack (requires aiInPipeline=true). Replaces the static nucleiTags list with a tech-aware subset chosen by the LLM at scan time. Default false.
+- nucleiTagsAiUseJev: boolean - Engine for the Nuclei tag selector: false uses the LLM in aiPipelineModel, true uses TypeSafe AI Jev (jev-1.13.0). Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId), else the hook uses its static fallback.
 - nucleiAiResponseFilter: boolean - Use AI to classify Nuclei response bodies as WAF/rate-limit block pages when the static keyword list misses (requires aiInPipeline=true). Augments is_false_positive(); kicks in only on suspicious status codes (403/406/418/429/503) so cost stays bounded. Default false.
 
 ## Subdomain Takeover (Subjack + Nuclei takeover templates)
@@ -918,9 +1038,10 @@ export const RECON_PARAMETER_CATALOG = `
 - takeoverConfidenceThreshold: integer - 0..100. Findings >= threshold+10 are confirmed, >= threshold are likely, otherwise manual_review
 - takeoverRateLimit: integer - Nuclei requests/second for the takeover pass (default 50)
 - takeoverManualReviewAutoPublish: boolean - Publish manual_review findings into the main Vulnerability stream (default false)
+- takeoverCertValidationEnabled: boolean - Use certificate evidence (issuer/SAN/name-match) to score takeovers, incl. hosts with no CNAME. Reads httpx 443 certs (tlsx off) or more (tlsx on). Default true.
 - takeoverAiClassifier: boolean - Use AI to disambiguate takeover findings from WAF "no host" block pages that match the same static fingerprint (requires aiInPipeline=true). For each finding the scanner probes the host, short-circuits on third-party vendor tokens, and otherwise asks the LLM to classify the body. AI-flagged collisions get score -40 (lands in manual_review). Default false.
+- takeoverAiUseJev: boolean - Engine for the takeover disambiguator: false uses the LLM in aiPipelineModel, true uses TypeSafe AI Jev (jev-1.13.0). Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId), else the hook uses its static fallback.
 - baddnsEnabled: boolean - Run the BadDNS sidecar (AGPL-3.0, isolated Docker container). Requires "docker compose --profile tools build baddns-scanner". Default false.
-- baddnsDockerImage: string - BadDNS image name. Default "redamon-baddns:latest" (built locally from baddns_scan/Dockerfile)
 - baddnsModules: string[] - Subset of BadDNS modules to run. Valid: cname, ns, mx, txt, spf, dmarc, wildcard, nsec, references, zonetransfer. (MTA-STS exists in baddns 2.1.0 but is not CLI-addressable due to an upstream validator regex bug -- omit.) Default: ["cname","ns","mx","txt","spf"]
 - baddnsNameservers: string[] - Optional custom DNS resolvers (e.g. ["1.1.1.1","8.8.8.8"]). Empty = system resolvers.
 - baddnsRunTimeout: integer - Hard wall clock for the BadDNS pass in seconds. Default 1800.
@@ -934,19 +1055,34 @@ export const RECON_PARAMETER_CATALOG = `
 - vhostSniTestL4: boolean - Run the TLS SNI trick via curl --resolve (catches modern reverse proxies, k8s ingress, Cloudflare). Default true.
 - vhostSniInjectDiscovered: boolean - When a hidden vhost is confirmed, create a BaseURL node so a follow-up partial recon (Katana, Nuclei) can scan it. Default true.
 - vhostSniUseDefaultWordlist: boolean - Use the bundled vhost-common.txt wordlist (~2,300 admin/dev/staging/internal/modern-stack prefixes, expanded as {prefix}.{target_apex}). Default true.
-- vhostSniUseGraphCandidates: boolean - Pull hostnames from existing Subdomain, ExternalDomain, TLS SAN list, CNAME targets and reverse-DNS PTR records resolving to each target IP. Highest signal source. Default true.
+- vhostSniUseGraphCandidates: boolean - Pull hostnames already known on each target IP (Subdomain, ExternalDomain, TLS SAN list, CNAME targets). In an IP-mode project they are the hostnames the run recorded on that IP (reverse DNS, certificates, passive DNS), never tried on a shared CDN edge IP, and none when Hostnames on target IPs is ip_only (forced off). Highest signal source. Default true.
 - vhostSniMaxCandidatesPerIp: integer - Hard cap on candidates per IP to bound run time. Default 2000.
-- vhostSniCustomWordlist: string - Optional newline-separated custom prefixes/hostnames (per-project file/text). Bare prefixes expand as {prefix}.{target_apex}; full hostnames are used as-is. Default "".
+- tlsxEnabled: boolean - Master switch for the tlsx TLS certificate grab (GROUP 3.6). One TLS handshake per open non-HTTP port. Active but quiet; net-zero on the 5 SSL ports httpx already dials. Default TRUE. Passive/zero-packet presets MUST set this false.
+- tlsxScanMode: string - TLS stack: ctls|ztls|openssl|auto. Default auto.
+- tlsxConcurrency: integer - Concurrent TLS connections. Default 50 (tlsx's own default is 300).
+- tlsxTimeout: integer - Per-handshake connect timeout in seconds. Default 5.
+- tlsxRunTimeout: integer - Whole-container ceiling in seconds. Default 900.
+- tlsxRetries: integer - Handshake retries. Default 1.
+- tlsxMaxInjectedHostnames: integer - Cap on in-scope hostnames merged back into dns.subdomains as scan targets from certificate SANs and from JavaScript recon, applied to each source separately. Default 200.
+- tlsxDelay: string - Optional -delay between connections (e.g. "200ms"); stealth only. Default "".
+- tlsxIncludeHttpPorts: boolean - Also grab certs on HTTP/HTTPS ports httpx already covers (duplicate handshakes). Default false.
+- tlsxInjectHostnames: boolean - Merge in-scope certificate SAN hostnames into dns.subdomains as new probe targets. Default true.
+- tlsxRevPtrSni: boolean - Reverse-PTR to derive an SNI for bare IPs (extra DNS lookups). Forced off in every IP-mode project: a PTR name there is a recorded hostname, never an SNI. Default false.
+- tlsxMaxHostnamesPerIp: integer - When one IP serves several known hostnames, how many to scan (each may present a different cert). Default 1.
+- tlsxProbeJarm: boolean - Compute JARM + JA3 fingerprints (~10 extra handshakes per target, loud). Default false.
+- tlsxVersionEnum: boolean - Enumerate every supported TLS version (extra connections per target). Default false.
+- tlsxCipherEnum: boolean - Enumerate weak supported ciphers (extra connections per target). Default false.
+- tlsxCipherConcurrency: integer - Per-target cipher-enum concurrency, only used when cipher enum is on. Default 10.
+- tlsxMaxTargets: integer - Hard cap on ip:port pairs tlsx scans. Default 2000.
 
 ## Web Cache Poisoning (WCVS breadth engine + native 5-phase confirmation)
 - webCachePoisonEnabled: boolean - Master switch. Active scan: detects web cache poisoning + web cache deception on live BaseURLs/Endpoints. Sends header/param mutation probes plus repeated baseline/poison/clean fetches per URL. Default false.
-- webCachePoisonDockerImage: string - Docker image for the WCVS breadth engine (Hackmanit Web Cache Vulnerability Scanner), built locally. Default "redamon-wcvs:latest".
 - webCachePoisonScanProfile: string - "safe-confirm" (production, benign canaries, always isolated), "extended" (owned test targets), or "research" (lab only, enables CPDoS if allowed). Default "safe-confirm".
 - webCachePoisonTimeout: integer - WCVS subprocess timeout in seconds. Default 1800.
 - webCachePoisonTimeoutPerReq: integer - Native confirmation per-request timeout in seconds. Default 10.
 - webCachePoisonConcurrency: integer - WCVS threads for the breadth sweep. Higher = faster, louder. Default 10.
 - webCachePoisonConfirmWorkers: integer - Native confirmation parallel workers (how many URLs are tested concurrently; bounds in-flight requests). 1 = fully sequential/stealthiest, up to 16. Default 6.
-- webCachePoisonMaxRpsPerHost: number - Requests/sec cap per host (0 = unlimited). Default 0.
+- webCachePoisonMaxRpsPerHost: number - Requests/sec cap for the whole WCVS sweep (WCVS -rr): one rate shared by every thread and URL, NOT per host despite the name (0 = unlimited). Default 0.
 - webCachePoisonMinConfidence: number - Only findings scoring at or above this (0-1) become Vulnerability nodes. 0.8 keeps Confirmed + Strong. Default 0.8.
 - webCachePoisonAllowFrameworkPacks: boolean - Fire Next.js/Nuxt/Remix-specific vectors only when the tech fingerprint matches. Default true.
 - webCachePoisonAllowDeception: boolean - Web cache deception (path-confusion .css tricks). Default true.
@@ -958,6 +1094,30 @@ export const RECON_PARAMETER_CATALOG = `
 - webCachePoisonBehavioralOracle: boolean - Detect *silent* caches (no cache-status headers, common with default Varnish/nginx or hardened CDNs) via a frozen-Date probe: fetch twice across a short delay; a frozen Date header + identical body implies a cache. Catches caches header detection alone would miss. Default true.
 - webCachePoisonBehavioralDelay: number - Seconds to wait between the two frozen-Date probes. Larger = more reliable on slow origins, but adds latency per silent URL. Default 1.1.
 - webCachePoisonDifferential: boolean - Non-reflective detection. Beyond looking for a benign canary echoed back, also flag a poison that changes the response *behaviour* (a persisted status code / Location redirect / body) with no echoed marker, guarded against false positives by requiring the affected response dimension to be stable across two clean baselines. Catches CPDoS-style status flips, scheme/redirect poisoning, and cache-key confusion. Adds one extra baseline request per vector. Default true.
+
+## Route Exposure (active, GET/HEAD only)
+- routeExposureEnabled: boolean - Request the routes recon found plus generated ones (internal/admin/debug seed paths, .git/.env/web.config, backup copies, older API versions) without credentials, and logged in where the authentication profile covers the host. Writes info-severity leads the agent's access_control skill confirms (a route answering anonymously where auth was expected, or returning sensitive fields / other people's personal data) and signature findings with real severity (exposed .git, .env, backups, debug consoles, actuator env, debug pages). Never requests logout/delete/reset paths. Runs in GROUP 6 whenever active scanning runs. Good fit for API, web-app and bug-bounty presets. Default false.
+- routeExposureMaxRps: number - Requests per second across all hosts (1-50), capped to the RoE ceiling. With no ceiling it runs alongside the other Phase A scanners and adds to their load; under a ceiling Phase A runs one scanner at a time. Default 5.
+- routeExposureWorkers: integer - Routes requested at once (1-16). Default 4.
+- routeExposureTimeout: integer - Seconds to wait for one answer (2-60). Default 10.
+- routeExposureMaxRoutesPerHost: integer - Route budget per host (10-5000); OpenAPI-secured, seen-denied and .git/.env routes go first. Default 300.
+- routeExposureMaxRoutesTotal: integer - Route budget per run across hosts (50-50000). Default 3000.
+- routeExposureSeedPaths: boolean - Request well-known internal/admin/debug paths, at most 60 per host. Default true.
+- routeExposureVcsFiles: boolean - Request .git/.svn/.hg/.env/web.config files at each host and top-level folder, at most 30 per host. Default true.
+- routeExposureBackupFiles: boolean - Guess backup copies of server-side files and root archives/dumps, read with HEAD and a 1 KB Range only. Default true.
+- routeExposureVersionVariants: boolean - Try older API versions of versioned routes (/api/v2/x -> /api/v1/x, /api/x). Default true.
+- routeExposureCompareLoggedIn: boolean - Also request each route logged in where the authentication profile covers the host. Default true.
+- routeExposurePiiDetection: boolean - Detect personal data in answers; stores types and one count, never values. Default true.
+- routeExposureSiblings: boolean - Generate sibling routes from each API route (collection, /export, /all, /list, admin/internal segments), at most 6 per route and 100 per host. Default true.
+- routeExposureFrameworkSeeds: boolean - Request framework debug/management paths from the host's detected technologies (Spring actuator incl. heapdump HEAD-only, Django/Laravel/Rails/Go/.NET/PHP/Apache), at most 30 per host. Default true.
+- routeExposureFollowCatalogs: boolean - When an open route catalog is found (actuator mappings, anonymous OpenAPI/Swagger, rails routes), parse and request its routes once, at most 500 per host. Default true.
+- routeExposureGitWalk: boolean - After an exposed .git/HEAD, fetch the ref and one commit object and inflate it bounded to prove reconstructability; stores only the proof, never the tree or blobs. Default true.
+- routeExposureCrossHost: boolean - Try a path that hit on one host against other in-scope hosts with the same technology or title, at most 50. Default false.
+- routeExposureCorsRider: boolean - On a personalised, sensitive logged-in route, resend with crafted Origin headers to detect a credentialed reflected origin; headers only, never a body. Default true.
+- routeExposureJevRank: boolean - Ask TypeSafe AI Jev (jev-1.13.0) whether each route is meant only for logged-in, internal or admin callers; its answer fills the request budget after the always-requested floor (private-looking routes first) and is saved on each lead. Only when aiInPipeline=true and routeExposureEnabled=true; needs a Jev provider selected for the project (jevProviderId). Never cuts a floor route. Default false.
+- routeExposureJevWallCheck: boolean - Ask Jev whether an HTML lead the deterministic page check kept is really a login wall, error page or placeholder; the page class is saved on the lead and a wall at confidence >= 70 is confirmed last. Never drops a lead. Same gating and token rule. Default false.
+- routeExposureJevAssess: boolean - Ask Jev which kind of route each lead is and how sensitive its answer is, from the evidence alone (never the route class or a value); both are saved on the lead and the agent confirms the most sensitive first, public content last. Never drops a lead or rewrites its route class. Same gating and token rule. Default false.
+- routeExposureCacheRider: boolean - On a personalised, sensitive logged-in route, check whether the answer is cacheable to an anonymous visitor; never plants or fetches from cache. Default true.
 
 ## CVE Lookup
 - cveLookupEnabled: boolean
@@ -980,9 +1140,16 @@ export const RECON_PARAMETER_CATALOG = `
 - securityCheckDirectIpHttps: boolean - Check direct IP HTTPS access
 - securityCheckIpApiExposed: boolean
 - securityCheckWafBypass: boolean
-- wafAiClassifier: boolean - Use AI to classify WAF/CDN presence from response headers/body/latency when the static check misses (requires aiInPipeline=true). Augments _has_cdn_markers and check_waf_bypass; AI-detected bypasses are tagged detection_method=ai_classifier. Default false.
+- wafAiClassifier: boolean - Use AI to classify WAF/CDN presence from response headers/body/latency when the static check misses (requires aiInPipeline=true). Augments _has_cdn_markers and check_waf_bypass; AI-detected bypasses are tagged detection_method=ai_classifier (jev_classifier when wafAiUseJev is on). Default false.
+- wafAiUseJev: boolean - Engine for the WAF classifier: false uses the LLM in aiPipelineModel, true uses TypeSafe AI Jev (jev-1.13.0). Only when aiInPipeline=true; needs a Jev provider selected for the project (jevProviderId), else the hook uses its static fallback.
 - securityCheckTlsExpiringSoon: boolean
 - securityCheckTlsExpiryDays: integer - Days threshold
+- securityCheckTlsExpired: boolean - Flag already-expired certificates (high). Derived from cert data, zero network cost. Default true.
+- securityCheckTlsSelfSigned: boolean - Flag self-signed certificates (medium). Default true.
+- securityCheckTlsHostnameMismatch: boolean - Flag certificates whose name does not match the served host (medium). Default true.
+- securityCheckTlsWeakVersion: boolean - Flag negotiated/supported ssl30/tls10/tls11 (medium). Default true.
+- securityCheckTlsWeakCipher: boolean - Flag weak negotiated/supported ciphers RC4/3DES/NULL/EXPORT (medium). Default true.
+- securityCheckTlsWildcardOverbroad: boolean - Flag wildcard certs naming an excessive number of SAN entries (low). Default true.
 - securityCheckMissingReferrerPolicy: boolean
 - securityCheckMissingPermissionsPolicy: boolean
 - securityCheckMissingCoop: boolean
@@ -1005,6 +1172,14 @@ export const RECON_PARAMETER_CATALOG = `
 - securityCheckCspUnsafeInline: boolean
 - securityCheckInsecureFormAction: boolean
 - securityCheckNoRateLimiting: boolean
+- securityCheckOpenConsoles: boolean - flag live consoles open without login, by page title (open_console). Default true.
+- securityCheckDebugPages: boolean - flag live debug pages that show code or settings, by page title (debug_page). Default true.
+- securityCheckUnfinishedInstallers: boolean - flag live install pages anyone can complete, by page title (unfinished_installer). Default true.
+- securityCheckDevServers: boolean - flag live sites served by a development server, by Server header (dev_server). Default true.
+- securityCheckDirectoryListing: boolean - flag live folder listings, by page title (directory_listing). Default true.
+- securityCheckDefacedPages: boolean - flag a live root page titled Hacked by (defaced_page). Default true.
+- securityCheckTakeoverErrorPages: boolean - flag live hosts showing a cloud provider's deleted-service page (takeover_error_page). Default true.
+- securityCheckTestCertificates: boolean - flag live hosts with a staging or default ingress certificate (test_certificate). Default true.
 - securityCheckTimeout: integer - Seconds
 - securityCheckMaxWorkers: integer
 
@@ -1013,22 +1188,40 @@ export const RECON_PARAMETER_CATALOG = `
 - originDiscoveryKeyless: boolean - Non-CDN subdomains + SPF/MX + crt.sh (no key needed)
 - originDiscoveryScanners: boolean - Favicon/cert pivots via Shodan/Censys/FOFA/ZoomEye/OTX/VirusTotal (each uses its own key)
 - originDiscoveryPassiveDns: boolean - SecurityTrails + ViewDNS DNS history
+- originDiscoveryUrlscan: boolean - Origin Discovery's urlscan source: old addresses from urlscan visits and the visits that loaded the site's own build file (at most 3 searches per scan); skipped while URLScan is off. Default true.
 - originDiscoveryMaxCandidates: integer - Cap on probed candidate IPs per fronted host
 - originDiscoveryMaxSearchCalls: integer - Per-scan budget of keyed scanner-search calls
 - originDiscoveryThreshold: integer - Weighted-similarity confidence (0-100) needed to confirm an origin
 - originDiscoveryTimeout: integer - Per-probe HTTP timeout (seconds)
 - originDiscoveryWorkers: integer - Parallel source + validation workers
 
+## Standalone Scanners (separate jobs, not recon pipeline phases)
+These do not run as part of the recon pipeline and are not gated by scanModules. Each is its own scan, started on its own.
+- trufflehogEnabled: boolean - Allow the Secret Multiscanner (TruffleHog) to be run for this project. A master switch on the capability, not something the recon pipeline triggers
+- githubMaxCommits: integer - Commits scanned per repository by the GitHub Secret Hunt. Scales linearly: 100 is the default, 1000 is roughly ten times slower. Only used when commit scanning is on
+- supplyChainDeepAnalysisEnabled: boolean - GuardDog behavioural analysis in the standalone supply-chain scan. Downloads untrusted package tarballs, so keep false unless explicitly requested
+- supplyChainOrgDeepAnalysisEnabled: boolean - The same GuardDog behavioural analysis for an organisation-wide batch, where it is applied to every repository in the batch
+
 ## OSINT & Threat Intelligence
 - osintEnrichmentEnabled: boolean - Master switch for OSINT enrichment
 - shodanEnabled: boolean - Shodan lookups
 - shodanHostLookup: boolean
-- shodanReverseDns: boolean
+- shodanReverseDns: boolean - Names Shodan knows for each IP. In an IP-mode project forced off when Hostnames on target IPs is ip_only; in the other modes the names are recorded on their IP and scanned only if the mode selects them. A preset never sets that mode
 - shodanDomainDns: boolean
 - shodanPassiveCves: boolean - Passive CVE lookup via Shodan
 - shodanWorkers: integer - Parallel IP lookup workers
 - urlscanEnabled: boolean - URLScan.io
-- urlscanMaxResults: integer
+- urlscanMaxResults: integer - visits read per domain; capped at 10000 with a key, 1000 without
+- urlscanMaxSearches: integer - urlscan searches one scan may send, across every domain
+- urlscanInjectMaxAgeDays: integer - days: urlscan host names seen within this window join the scan like discovered subdomains (default 90)
+- urlscanMaxInjectedHosts: integer - the most urlscan host names joining one scan per domain, newest first; 0 adds none (default 200)
+- urlscanLeakedLinks: boolean - findings for the target's leaked password-reset, invite, payment and login links seen on urlscan (never opened)
+- urlscanSecretsInUrls: boolean - Secrets for passwords, API keys, tokens and JWTs written in URLs seen on urlscan (the URL is never requested)
+- urlscanSensitiveFiles: boolean - findings for sensitive files (.env, .git, dumps, backups, keys, logs, installers, debug consoles) seen on urlscan
+- urlscanDocumentLinks: boolean - marks documents opened by direct link (PDF, Office, CSV, archives, JSON, raw text) on their urlscan endpoints
+- urlscanRedirectSearch: boolean - one extra urlscan search per domain for visits that started on the target and ended on another site (open redirects, leaked links); +1 search
+- urlscanTakeoverPages: boolean - check urlscan's page titles for cloud providers' deleted-service pages, kept only when this scan's DNS and live pages confirm them; no extra searches. Default true.
+- urlscanProblemPages: boolean - check urlscan's titles, server names and certificates for open consoles, debug pages, installers, dev servers, listings, defacements and test certificates; no extra searches. Default true.
 - censysEnabled: boolean
 - fofaEnabled: boolean
 - fofaMaxResults: integer

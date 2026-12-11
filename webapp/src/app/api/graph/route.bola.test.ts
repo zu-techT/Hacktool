@@ -17,10 +17,11 @@ const mockRequireProjectAccess = vi.fn()
 
 vi.mock('./neo4j', () => ({ getGraphSession: () => mockGetGraphSession() }))
 vi.mock('./format', () => ({ formatGraphRecords: () => ({ nodes: [], edges: [] }) }))
-vi.mock('./cache', () => ({ getCached: () => null, setCached: vi.fn(), invalidateCache: vi.fn() }))
+vi.mock('./cache', () => ({ getCached: () => null, loadGraph: async (_p: string, read: () => Promise<{ data: unknown; info?: unknown }>) => ({ ...(await read()), etag: 'e', timestamp: 0, elements: 0 }), invalidateCache: vi.fn() }))
 vi.mock('@/lib/prisma', () => ({
   default: { conversation: { findMany: vi.fn().mockResolvedValue([]) } },
 }))
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overEffectiveUser()))
 vi.mock('@/lib/access', () => ({
   requireEffectiveUser: () => mockRequireEff(),
   requireProjectAccess: (...a: unknown[]) => mockRequireProjectAccess(...a),

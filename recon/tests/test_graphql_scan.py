@@ -39,10 +39,13 @@ class TestGraphQLDiscovery:
         assert 'https://example.com/api/graphql' in endpoints
 
     def test_discover_user_specified_endpoints(self):
-        """Test user-specified endpoint discovery."""
-        combined_result = {'http_probe': {'by_url': {}}}
+        """User-specified endpoints in the project's scope are tested (R-43:
+        one outside it is refused, see test_graphql_typed_endpoint_scope.py)."""
+        combined_result = {'domain': 'example.com', 'http_probe': {'by_url': {}}}
         settings = {
-            'GRAPHQL_ENDPOINTS': 'https://api.example.com/graphql,https://example.com/query'
+            'GRAPHQL_ENDPOINTS': 'https://api.example.com/graphql,https://example.com/query',
+            'SCOPE_GROUPS': [{'scanRoot': 'example.com', 'mode': 'enumerate',
+                              'includeRoot': True, 'exactHosts': []}],
         }
 
         endpoints = discover_graphql_endpoints(combined_result, settings)
@@ -58,16 +61,22 @@ class TestGraphQLDiscovery:
                     'https://example.com': {'status_code': 200}
                 }
             },
+            # js_recon.endpoints, as recon/helpers/js_recon/endpoints.py writes it
+            # (plan 12.12: discovery used to read a `findings` key nothing writes).
             'js_recon': {
-                'findings': [
+                'endpoints': [
                     {
                         'type': 'graphql',
                         'path': '/api/graphql',
+                        'full_url': '/api/graphql',
+                        'source_js': 'https://example.com/static/app.js',
                         'method': 'POST'
                     },
                     {
                         'type': 'graphql_introspection',
                         'path': 'https://example.com/graphiql',
+                        'full_url': 'https://example.com/graphiql',
+                        'source_js': 'https://example.com/static/app.js',
                         'method': 'POST'
                     }
                 ]
@@ -89,19 +98,14 @@ class TestGraphQLDiscovery:
         combined_result = {
             'http_probe': {
                 'by_url': {
+                    # A top-level content_type, as http_probe's by_url carries it.
                     'https://example.com/api': {
                         'status_code': 200,
-                        'headers': {
-                            'content-type': 'application/graphql'
-                        },
-                        'body': 'GraphQL Playground'
+                        'content_type': 'application/graphql',
                     },
                     'https://example.com/normal': {
                         'status_code': 200,
-                        'headers': {
-                            'content-type': 'text/html'
-                        },
-                        'body': 'Normal page'
+                        'content_type': 'text/html',
                     }
                 }
             }

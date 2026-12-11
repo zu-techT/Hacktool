@@ -25,9 +25,10 @@ import httpx
 from langchain_core.messages import SystemMessage
 
 from state import AgentState, FireteamMemberResult, ChainFindingExtract
-from orchestrator_helpers.config import get_identifiers
+from orchestrator_helpers.config import get_identifiers, get_tenant_id
 from project_settings import get_setting, TOOL_MUTEX_GROUPS
 from tools import set_tenant_context, set_phase_context, set_graph_view_context
+import sandbox_router
 
 
 def _system_msg(content: str) -> SystemMessage:
@@ -63,19 +64,39 @@ def _mk_member_id(idx: int) -> str:
 
 def _validate_mutex_groups(plan_members: list) -> Optional[str]:
     """Return None if OK, or a diagnostic string if two members claim the same
-    singleton tool group (e.g. two members both using metasploit)."""
+    singleton tool group (e.g. two members both declaring metasploit_console).
+
+    A member claims a group when its `tools` names one of the group's tools
+    (the canonical TOOL_REGISTRY names the member spec requires) or the group
+    itself.
+    """
     for group, group_tools in TOOL_MUTEX_GROUPS.items():
+        claim_names = {group.lower()} | {t.lower() for t in group_tools}
         claimers = []
         for m in plan_members:
-            # A member "claims" a group if any of its declared tools overlaps the
-            # group name, or if the group's tools are referenced by its tools list.
-            member_tools = [s.lower() for s in (m.get("tools") or [])]
-            tool_keywords = {t.split("_", 1)[-1] for t in group_tools}
-            if group.lower() in member_tools or any(k in member_tools for k in tool_keywords):
+            member_tools = {str(t).strip().lower() for t in (m.get("tools") or [])}
+            if member_tools & claim_names:
                 claimers.append(m.get("name") or "(unnamed)")
         if len(claimers) > 1:
             return f"Multiple members claim mutex group '{group}': {claimers}"
     return None
+
+
+def _tradecraft_seed(parent_state: AgentState) -> dict:
+    """The five Tradecraft run-state fields a member starts from: the values of the run's
+    collector, which the deploy node bound before the members start (a fresh run's, when the
+    parent state still holds an earlier message's), else the parent state's own."""
+    from tradecraft import run_state as _tc_run_state
+
+    collector = _tc_run_state.current()
+    if collector is not None and collector.session_id == str(parent_state.get("session_id") or ""):
+        return collector.drain()
+    seed = _tc_run_state.fresh_values(parent_state.get("tradecraft_run_key"))
+    for field in _tc_run_state.FIELDS:
+        value = parent_state.get(field)
+        if value is not None:
+            seed[field] = list(value) if isinstance(value, list) else value
+    return seed
 
 
 def _build_member_state(
@@ -83,6 +104,7 @@ def _build_member_state(
     spec: dict,
     member_id: str,
     fireteam_id: str,
+    tenant_user_id: Optional[str] = None,
 ) -> dict:
     """Construct a fresh FireteamMemberState dict from parent state + spec.
 
@@ -123,6 +145,9 @@ def _build_member_state(
     )
 
     base: dict = {
+        # The run's Tradecraft pages and counts (TD-13): a member counts against the same
+        # per-run limits as the main agent, and the deploy node returns the merged values.
+        **_tradecraft_seed(parent_state),
         "messages": [],
         "current_iteration": 0,
         "max_iterations": _resolved_max_iter,
@@ -133,6 +158,10 @@ def _build_member_state(
         "current_phase": parent_state.get("current_phase", "informational"),
         "attack_path_type": parent_state.get("attack_path_type", ""),
         "user_id": parent_state.get("user_id", ""),
+        # The graph tenant the deploy node resolved (config.get_tenant_id): the
+        # member writes its chain and runs its tools on the project owner's graph.
+        "tenant_user_id": (tenant_user_id or parent_state.get("tenant_user_id")
+                           or parent_state.get("user_id", "")),
         "project_id": parent_state.get("project_id", ""),
         "session_id": parent_state.get("session_id", ""),
         "parent_target_info": dict(parent_state.get("target_info") or {}),
@@ -280,8 +309,15 @@ def _result_from_final_state(final_state: dict, spec: dict, member_id: str, wall
                 evidence=f.get("evidence", ""),
                 related_cves=f.get("related_cves") or [],
                 related_ips=f.get("related_ips") or [],
+                related_finding_ids=f.get("related_finding_ids") or [],
                 confidence=f.get("confidence", 80),
                 step_iteration=int(f.get("step_iteration") or 0),
+                weakness=f.get("weakness") or "",
+                url=f.get("url") or "",
+                http_method=f.get("http_method") or "",
+                parameter=f.get("parameter") or "",
+                port=f.get("port"),
+                cwe_ids=f.get("cwe_ids") or [],
             ))
         except Exception as e:
             # Per-item try/except: one malformed dict no longer drops the
@@ -465,6 +501,7 @@ async def fireteam_deploy_node(
 ) -> dict:
     """Fan out N fireteam members concurrently. Returns merged results."""
     user_id, project_id, session_id = get_identifiers(state, config)
+    tenant_id = get_tenant_id(state, config)
     plan_data = state.get("_current_fireteam_plan")
     if not plan_data or not plan_data.get("members"):
         logger.error("[%s] fireteam_deploy_node called with empty plan", session_id)
@@ -521,10 +558,12 @@ async def fireteam_deploy_node(
     logger.info(f"{'=' * 80}")
 
     # Propagate ContextVars BEFORE create_task so children inherit them.
-    set_tenant_context(user_id, project_id)
+    set_tenant_context(tenant_id, project_id, session_id)
     set_phase_context(state.get("current_phase", "informational"))
     if graph_view_cyphers:
         set_graph_view_context(graph_view_cyphers.get(session_id))
+    from tradecraft import run_state as _tc_run_state
+    _tc_run_state.bind(state)
 
     # Assign stable member IDs up front (used by UI, DB, Neo4j).
     member_ids = [_mk_member_id(i) for i in range(len(members))]
@@ -584,7 +623,8 @@ async def fireteam_deploy_node(
 
     async def _run_one(spec: dict, member_id: str) -> dict:
         async with sem:
-            member_state = _build_member_state(state, spec, member_id, fireteam_id_key)
+            member_state = _build_member_state(state, spec, member_id, fireteam_id_key,
+                                               tenant_user_id=tenant_id)
             t0 = time.monotonic()
             logger.info(
                 "[%s] wave=%s member=%s (%s) STARTED tools=%s max_iter=%s",
@@ -613,12 +653,14 @@ async def fireteam_deploy_node(
                 # proxy, so execute_tool_node/execute_plan_node lookups emit
                 # FIRETEAM_TOOL_START/COMPLETE instead of TOOL_START/COMPLETE,
                 # scoping all events to the correct member panel in the UI.
+                # The member is a model context of its own: a sandbox restart is told to
+                # it as well as to the chat, not only to whoever calls first.
                 with scoped_member_streaming(
                     streaming_cb,
                     fireteam_id=fireteam_id_key,
                     member_id=member_id,
                     member_name=spec.get("name") or member_id,
-                ) as member_scoped_cb:
+                ) as member_scoped_cb, sandbox_router.note_unit(f"{fireteam_id_key}:{member_id}"):
                     # Track merged state + emit streaming events per yield.
                     # We call emit_streaming_events with the member-scoped proxy
                     # so _current_step / _decision from inner think/execute
@@ -948,4 +990,5 @@ async def fireteam_deploy_node(
         "_current_fireteam_plan": plan_data,
         "_current_fireteam_results": results,
         "_fireteam_id": fireteam_id_key,
+        **_tc_run_state.drain(),
     }

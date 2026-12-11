@@ -5,6 +5,7 @@ Tests the helper functions, merge logic, and settings without making
 real network/Docker calls (all external tools are mocked).
 """
 
+from recon.tests.pinned_images import image
 import pytest
 import sys
 import json
@@ -39,7 +40,7 @@ def test_hakrawler_run_builds_correct_docker_command():
     with mock.patch("subprocess.Popen", side_effect=fake_popen):
         run_hakrawler_crawler(
             target_urls=["https://example.com"],
-            docker_image="jauderho/hakrawler:latest",
+            docker_image=image("jauderho/hakrawler"),
             depth=3,
             threads=10,
             timeout=30,
@@ -53,7 +54,7 @@ def test_hakrawler_run_builds_correct_docker_command():
 
     cmd = captured_cmd['cmd']
     assert "docker" in cmd[0]
-    assert "jauderho/hakrawler:latest" in cmd
+    assert image("jauderho/hakrawler") in cmd
     assert "-d" in cmd and "3" in cmd
     assert "-t" in cmd and "10" in cmd
     assert "-timeout" in cmd and "30" in cmd
@@ -89,7 +90,7 @@ def test_hakrawler_run_filters_out_of_scope():
     with mock.patch("subprocess.Popen", side_effect=fake_popen):
         urls, meta = run_hakrawler_crawler(
             target_urls=["https://example.com"],
-            docker_image="jauderho/hakrawler:latest",
+            docker_image=image("jauderho/hakrawler"),
             depth=2, threads=5, timeout=30, max_urls=500,
             include_subs=False, insecure=False,
             allowed_hosts={"example.com"},
@@ -125,7 +126,7 @@ def test_hakrawler_run_respects_max_urls():
     with mock.patch("subprocess.Popen", side_effect=fake_popen):
         urls, _ = run_hakrawler_crawler(
             target_urls=["https://example.com"],
-            docker_image="jauderho/hakrawler:latest",
+            docker_image=image("jauderho/hakrawler"),
             depth=2, threads=5, timeout=30, max_urls=10,
             include_subs=False, insecure=False,
             allowed_hosts={"example.com"},
@@ -158,7 +159,7 @@ def test_hakrawler_run_applies_exclude_patterns():
     with mock.patch("subprocess.Popen", side_effect=fake_popen):
         urls, _ = run_hakrawler_crawler(
             target_urls=["https://example.com"],
-            docker_image="jauderho/hakrawler:latest",
+            docker_image=image("jauderho/hakrawler"),
             depth=2, threads=5, timeout=30, max_urls=500,
             include_subs=False, insecure=False,
             allowed_hosts={"example.com"},
@@ -173,8 +174,10 @@ def test_hakrawler_run_applies_exclude_patterns():
     print("PASS: test_hakrawler_run_applies_exclude_patterns")
 
 
-def test_hakrawler_stderr_is_devnull():
-    """Verify stderr uses DEVNULL to prevent deadlocks."""
+def test_hakrawler_stderr_can_never_deadlock_the_reader():
+    """stderr must never be a PIPE: stdout is read line by line and nothing drains
+    a second pipe, so a chatty hakrawler would block. It goes to a temporary file,
+    which also keeps it readable to tell a failed seed from an empty one."""
     from recon.helpers.resource_enum.hakrawler_helpers import run_hakrawler_crawler
 
     captured_kwargs = {}
@@ -191,15 +194,16 @@ def test_hakrawler_stderr_is_devnull():
     with mock.patch("subprocess.Popen", side_effect=fake_popen):
         run_hakrawler_crawler(
             target_urls=["https://example.com"],
-            docker_image="jauderho/hakrawler:latest",
+            docker_image=image("jauderho/hakrawler"),
             depth=2, threads=5, timeout=30, max_urls=500,
             include_subs=False, insecure=False,
             allowed_hosts={"example.com"},
             custom_headers=[], exclude_patterns=[],
         )
 
-    assert captured_kwargs.get('stderr') == subprocess.DEVNULL
-    print("PASS: test_hakrawler_stderr_is_devnull")
+    stderr = captured_kwargs.get('stderr')
+    assert stderr is not subprocess.PIPE
+    assert hasattr(stderr, "write") and hasattr(stderr, "seek")
 
 
 # ===========================================================================
@@ -487,7 +491,7 @@ def test_verify_jsluice_urls_filters_noise_and_unverified():
                     "https://example.com/api/missing",
                     "https://example.com/rxjs/static-5.10",
                 ],
-                docker_image="projectdiscovery/httpx:latest",
+                docker_image=image("projectdiscovery/httpx"),
                 threads=10,
                 timeout=5,
                 rate_limit=50,
@@ -514,7 +518,7 @@ def test_verify_jsluice_urls_fails_closed_on_httpx_error():
              mock.patch("subprocess.run", side_effect=RuntimeError("docker failed")):
             verified, stats = verify_jsluice_urls(
                 urls=["https://example.com/api/live"],
-                docker_image="projectdiscovery/httpx:latest",
+                docker_image=image("projectdiscovery/httpx"),
                 threads=10,
                 timeout=5,
                 rate_limit=50,
@@ -566,7 +570,7 @@ def test_verify_jsluice_urls_fails_closed_on_httpx_nonzero_exit():
             return mock.MagicMock(
                 returncode=125,  # docker's "unable to pull image" exit code
                 stdout="",
-                stderr="Unable to find image 'projectdiscovery/httpx:latest' locally",
+                stderr=f"Unable to find image '{image('projectdiscovery/httpx')}' locally",
             )
 
         with mock.patch("recon.helpers.resource_enum.jsluice_helpers._create_temp_dir", return_value=temp_path), \
@@ -574,7 +578,7 @@ def test_verify_jsluice_urls_fails_closed_on_httpx_nonzero_exit():
              mock.patch("subprocess.run", side_effect=fake_run):
             verified, stats = verify_jsluice_urls(
                 urls=["https://example.com/api/live"],
-                docker_image="projectdiscovery/httpx:latest",
+                docker_image=image("projectdiscovery/httpx"),
                 threads=10,
                 timeout=5,
                 rate_limit=50,
@@ -703,7 +707,7 @@ def test_verify_jsluice_urls_empty_input_returns_zero_stats():
     with mock.patch("subprocess.run") as fake_run:
         verified, stats = verify_jsluice_urls(
             urls=[],
-            docker_image="projectdiscovery/httpx:latest",
+            docker_image=image("projectdiscovery/httpx"),
             threads=10, timeout=5, rate_limit=50,
             accept_status=[200], exclude_patterns=[],
         )
@@ -743,7 +747,7 @@ def test_verify_jsluice_urls_dedups_input_urls():
                     "https://example.com/api/live",  # exact dup
                     "https://example.com/api/live",  # exact dup
                 ],
-                docker_image="projectdiscovery/httpx:latest",
+                docker_image=image("projectdiscovery/httpx"),
                 threads=10, timeout=5, rate_limit=50,
                 accept_status=[200], exclude_patterns=[],
             )
@@ -783,7 +787,7 @@ def test_verify_jsluice_urls_handles_missing_or_invalid_status():
                     "https://example.com/api/bad-status",
                     "https://example.com/api/null-status",
                 ],
-                docker_image="projectdiscovery/httpx:latest",
+                docker_image=image("projectdiscovery/httpx"),
                 threads=10, timeout=5, rate_limit=50,
                 accept_status=[200], exclude_patterns=[],
             )
@@ -812,7 +816,7 @@ def test_verify_jsluice_urls_accepts_status_code_with_dash_key():
              mock.patch("subprocess.run", side_effect=fake_run):
             verified, _ = verify_jsluice_urls(
                 urls=["https://example.com/api/live"],
-                docker_image="projectdiscovery/httpx:latest",
+                docker_image=image("projectdiscovery/httpx"),
                 threads=10, timeout=5, rate_limit=50,
                 accept_status=[200], exclude_patterns=[],
             )
@@ -831,7 +835,7 @@ def test_verify_jsluice_urls_all_blacklisted_skips_subprocess():
                 "https://example.com/static/app.js",
                 "https://example.com/static/style.css",
             ],
-            docker_image="projectdiscovery/httpx:latest",
+            docker_image=image("projectdiscovery/httpx"),
             threads=10, timeout=5, rate_limit=50,
             accept_status=[200],
             exclude_patterns=[".js", ".css"],
@@ -928,7 +932,6 @@ def test_prisma_schema_has_jsluice_verify_columns():
     content = schema_path.read_text()
     for field in [
         "jsluiceVerifyUrls",
-        "jsluiceVerifyDockerImage",
         "jsluiceVerifyTimeout",
         "jsluiceVerifyRateLimit",
         "jsluiceVerifyThreads",
@@ -948,7 +951,6 @@ def test_recon_preset_schema_includes_jsluice_verify_fields():
     content = schema_path.read_text()
     for field in [
         "jsluiceVerifyUrls",
-        "jsluiceVerifyDockerImage",
         "jsluiceVerifyTimeout",
         "jsluiceVerifyRateLimit",
         "jsluiceVerifyThreads",
@@ -1104,7 +1106,7 @@ def test_hakrawler_default_settings_exist():
         assert key in DEFAULT_SETTINGS, f"Missing key: {key}"
 
     assert DEFAULT_SETTINGS['HAKRAWLER_ENABLED'] is True
-    assert DEFAULT_SETTINGS['HAKRAWLER_DOCKER_IMAGE'] == 'jauderho/hakrawler:latest'
+    assert DEFAULT_SETTINGS['HAKRAWLER_DOCKER_IMAGE'] == image("jauderho/hakrawler")
     assert isinstance(DEFAULT_SETTINGS['HAKRAWLER_CUSTOM_HEADERS'], list)
     print("PASS: test_hakrawler_default_settings_exist")
 
@@ -1144,7 +1146,6 @@ def test_stealth_overrides_disable_hakrawler():
     print("PASS: test_stealth_overrides_disable_hakrawler")
 
 
-@pytest.mark.xfail(strict=True, reason="Part H triage (bucket-3): behavior/mapping/shape drifted from this assertion post-refactor; correctness unconfirmed - see green-up report")
 def test_settings_camelcase_mapping():
     """fetch_project_settings should map camelCase to SCREAMING_SNAKE_CASE."""
     from recon.project_settings import fetch_project_settings
@@ -1182,7 +1183,8 @@ def test_settings_camelcase_mapping():
     assert settings['HAKRAWLER_MAX_URLS'] == 1000
     assert settings['HAKRAWLER_INCLUDE_SUBS'] is True
     assert settings['HAKRAWLER_INSECURE'] is False
-    assert settings['HAKRAWLER_DOCKER_IMAGE'] == "custom:latest"
+    # Images are fixed: the row's value never reaches the settings.
+    assert settings['HAKRAWLER_DOCKER_IMAGE'] == image("jauderho/hakrawler")
     assert settings['HAKRAWLER_CUSTOM_HEADERS'] == ["X-Custom: test"]
 
     assert settings['JSLUICE_ENABLED'] is False
@@ -1219,6 +1221,53 @@ def test_imports_resolve():
 # ===========================================================================
 # Runner
 # ===========================================================================
+
+def test_auth_header_stays_separate_from_ctx_tag_in_hakrawler_join():
+    """Row 1: hakrawler packs ALL headers into ONE -h argument joined by ';;',
+    and the internal X-Redamon-Ctx tag is appended to that same list. An auth
+    value carrying ';;' (or ordered after the tag) could split or spoof the tag.
+    The profile's lines must lead and stay their own element."""
+    from recon.helpers.resource_enum.hakrawler_helpers import run_hakrawler_crawler
+
+    captured_cmd = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmd['cmd'] = cmd
+        proc = mock.MagicMock()
+        proc.stdin = mock.MagicMock()
+        proc.stdout.readline.return_value = ""
+        proc.poll.return_value = 0
+        proc.wait.return_value = 0
+        return proc
+
+    with mock.patch("subprocess.Popen", side_effect=fake_popen), \
+         mock.patch("helpers.proxy_routing.get_capture_routing",
+                    return_value=("http://proxy:8888", "signed-ctx-token")):
+        run_hakrawler_crawler(
+            target_urls=["https://example.com"],
+            docker_image=image("jauderho/hakrawler"),
+            depth=1,
+            threads=1,
+            timeout=5,
+            max_urls=10,
+            include_subs=False,
+            insecure=True,
+            allowed_hosts={"example.com"},
+            custom_headers=["Cookie: sid=abc123"],
+            exclude_patterns=[],
+            parallelism=1,
+        )
+
+    cmd = captured_cmd['cmd']
+    assert "-h" in cmd, cmd
+    joined = cmd[cmd.index("-h") + 1]
+    parts = joined.split(";;")
+    assert parts[0] == "Cookie: sid=abc123", parts
+    assert "X-Redamon-Ctx: signed-ctx-token" in parts, parts
+    # The auth element must not itself contain the delimiter or the tag.
+    assert ";;" not in parts[0]
+    assert "X-Redamon-Ctx" not in parts[0]
+
 
 if __name__ == "__main__":
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]

@@ -46,14 +46,26 @@ export const isLinkConnectedToNode = (link: GraphLink, nodeId: string): boolean 
   return sourceId === nodeId || targetId === nodeId
 }
 
+/** A ChainFinding to the agent's own Vulnerability it promoted to or re-saw: drawn in the chain-link colour. */
+export const isEvidencesLink = (link: GraphLink): boolean => link.type === 'EVIDENCES'
+
 /**
  * Get link color based on selection state
  */
 export const getLinkColor = (link: GraphLink, selectedNodeId?: string): string => {
-  if (!selectedNodeId) return LINK_COLORS.default
+  const rest = isEvidencesLink(link) ? LINK_COLORS.chainLink : LINK_COLORS.default
+  if (!selectedNodeId) return rest
   return isLinkConnectedToNode(link, selectedNodeId)
     ? LINK_COLORS.highlighted
-    : LINK_COLORS.default
+    : rest
+}
+
+/**
+ * Get link color for the 2D canvas: unselected links are dimmed on the dark background
+ */
+export const getLinkColor2D = (link: GraphLink, selectedNodeId: string | undefined, isDark: boolean): string => {
+  const color = getLinkColor(link, selectedNodeId)
+  return isDark && color === LINK_COLORS.default ? LINK_COLORS.defaultDark2D : color
 }
 
 /**

@@ -20,8 +20,10 @@ const h = vi.hoisted(() => ({
   queueFindMany: vi.fn(),
   envelope: vi.fn(),
   audit: vi.fn(),
+  projectFind: vi.fn(),
 }))
 
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overEffectiveUser()))
 vi.mock('@/lib/access', () => ({
   requireEffectiveUser: () => h.requireEff(),
   requireProjectAccess: (...a: unknown[]) => h.requireProjectAccess(...a),
@@ -33,6 +35,7 @@ vi.mock('@/lib/prisma', () => ({
       findMany: (...a: unknown[]) => h.findMany(...a),
     },
     scanJob: { findMany: (...a: unknown[]) => h.jobFindMany(...a) },
+    project: { findUnique: (...a: unknown[]) => h.projectFind(...a) },
     jobQueue: { findMany: (...a: unknown[]) => h.queueFindMany(...a) },
   },
 }))
@@ -60,6 +63,7 @@ beforeEach(() => {
   h.envelope.mockResolvedValue({ envelopeBytes: 2000 * MB, scanPoolBytes: 8000 * MB })
   h.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
     ({ id: 'sched1', ...data }))
+  h.projectFind.mockResolvedValue({ ipMode: false, domainBatchMode: false, targetDomain: 'example.com', subdomainList: [] })
 })
 
 describe('GET — BOLA', () => {
@@ -128,6 +132,35 @@ describe('GET — BOLA', () => {
       }),
     }))
   })
+
+  // The ScanScheduleTable's "partial — N sources skipped" badge reads this field;
+  // if the handler drops it the badge can never appear.
+  test('a full_recon job carries its degradedSources; a queue run reports null', async () => {
+    h.jobFindMany.mockResolvedValue([
+      { id: 'j1', kind: 'full_recon', trigger: 'manual', mode: 'new', status: 'completed',
+        startedAt: null, finishedAt: null, createdAt: new Date('2026-08-09T10:00:00Z'),
+        nodeCount: 5, ramReason: null, degradedSources: 3, scheduleId: null, version: null },
+    ])
+    h.queueFindMany.mockResolvedValue([
+      { id: 'q1', kind: 'trufflehog', status: 'failed', error: 'exit 2', blockedReason: '',
+        enqueuedAt: new Date('2026-08-09T12:00:00Z'), startedAt: null, finishedAt: null,
+        scheduleId: null },
+    ])
+    const body = await (await GET(get(), params('p1'))).json()
+    const byId = Object.fromEntries(body.jobs.map((j: { id: string }) => [j.id, j]))
+    expect(byId.j1.degradedSources).toBe(3)
+    expect(byId.q1.degradedSources).toBeNull()
+  })
+
+  test('a clean full_recon job reports degradedSources as-is (0 or null)', async () => {
+    h.jobFindMany.mockResolvedValue([
+      { id: 'j0', kind: 'full_recon', trigger: 'manual', mode: 'new', status: 'completed',
+        startedAt: null, finishedAt: null, createdAt: new Date(), nodeCount: 5, ramReason: null,
+        degradedSources: 0, scheduleId: null, version: null },
+    ])
+    const body = await (await GET(get(), params('p1'))).json()
+    expect(body.jobs[0].degradedSources).toBe(0)
+  })
 })
 
 describe('POST — BOLA', () => {
@@ -165,6 +198,28 @@ describe('POST — validation', () => {
     expect(data.nextRunAt).toBeInstanceOf(Date)
     expect(data.estimatedEnvelopeBytes).toBe(BigInt(2000 * MB))
     expect(h.audit).toHaveBeenCalledWith(expect.objectContaining({ action: 'scan-schedule.create' }))
+  })
+})
+
+describe('POST — a scope the current rules refuse (WEB-31)', () => {
+  test('an enabled schedule is refused with 422 scope_invalid, naming the entry', async () => {
+    h.projectFind.mockResolvedValue({
+      ipMode: false, domainBatchMode: true, targetDomain: '', subdomainList: [],
+      domainBatchHosts: ['www.example.com', '*.co.uk'],
+    })
+    const res = await POST(post({ mode: 'interval', intervalMinutes: 60 }), params('p1'))
+    expect(res.status).toBe(422)
+    const body = await res.json()
+    expect(body.code).toBe('scope_invalid')
+    expect(body.error).toContain('*.co.uk')
+    expect(h.create).not.toHaveBeenCalled()
+  })
+
+  test('a disabled one may be created, to enable once the target is fixed', async () => {
+    h.projectFind.mockResolvedValue({ ipMode: false, domainBatchMode: false, targetDomain: 'co.uk', subdomainList: [] })
+    const res = await POST(post({ mode: 'interval', intervalMinutes: 60, enabled: false }), params('p1'))
+    expect(res.status).toBe(200)
+    expect(h.create.mock.calls[0][0].data.enabled).toBe(false)
   })
 })
 

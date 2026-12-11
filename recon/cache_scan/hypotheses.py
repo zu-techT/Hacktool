@@ -71,6 +71,22 @@ _GENERIC_PARAMS = [
     ("callback", "reflected"),   # JSONP
 ]
 
+# Fat GET: params carried in the GET request BODY (not the query). An origin that
+# merges GET body params reflects them while a URL-keyed cache never sees them, so a
+# poisoned body is stored under the bare URL and served to body-less victims. Kept
+# short (this is an unusual request shape) and reflection-only.
+_FAT_GET_PARAMS = [
+    ("q", "reflected"),          # ubiquitous search param, commonly reflected
+    ("utm_source", "reflected"),
+]
+
+# Cache-key normalization abuse: names tried as MATRIX / path parameters (…;name=value).
+# A cache that strips ;params from its key (but whose origin reads them) is poisonable.
+_PATH_PARAM_NAMES = [
+    ("utm_source", "reflected"),
+    ("v", "reflected"),
+]
+
 # Framework packs keyed by a technology-name substring (matched case-insensitively
 # against the recon technology fingerprint).
 _FRAMEWORK_PACKS = {
@@ -92,6 +108,22 @@ _FRAMEWORK_PACKS = {
         ("X-Forwarded-Host", "header", "host", "open_redirect"),
     ],
 }
+
+
+def framework_param_technique(name: str) -> str:
+    """The framework_* technique of a framework pack's PARAM vector, "" for any other name.
+
+    WCVS can surface one of these first, as a generic unkeyed param, and the pack's
+    own copy is then skipped as already covered. Its re-test must still be judged as
+    the framework data-request switch it is (it reshapes the body without echoing
+    anything), not as a tracking parameter.
+    """
+    low = (name or "").lower()
+    for tech_key, pack in _FRAMEWORK_PACKS.items():
+        for vector_name, vector_type, _, _ in pack:
+            if vector_type == "param" and vector_name.lower() == low:
+                return f"framework_{tech_key.replace(' ', '_')}"
+    return ""
 
 
 def _fingerprint_technologies(combined_result: dict) -> set[str]:
@@ -162,6 +194,34 @@ def generate_hypotheses(url: str, combined_result: dict, settings: dict,
             "url": url,
             "technique": "unkeyed_param",
             "vector_type": "param",
+            "vector_name": name,
+            "payload_kind": "value",
+            "impact_hint": impact,
+            "source": "hypothesis",
+        })
+
+    # Fat GET (body-borne parameter cloaking). A distinct TRANSPORT from the query
+    # sweep above (param in the GET body, not the URL), so it is emitted even when
+    # the same name rode the query -- the two exercise different code paths. A WCVS
+    # fat_get candidate is instead re-tested via _wcvs_vector's fat_get branch.
+    for name, impact in _FAT_GET_PARAMS:
+        hypotheses.append({
+            "url": url,
+            "technique": "fat_get",
+            "vector_type": "fat_get",
+            "vector_name": name,
+            "payload_kind": "value",
+            "impact_hint": impact,
+            "source": "hypothesis",
+        })
+
+    # Cache-key normalization abuse (matrix / path parameter). Distinct location from
+    # the query and body sweeps, so always emitted.
+    for name, impact in _PATH_PARAM_NAMES:
+        hypotheses.append({
+            "url": url,
+            "technique": "normalization",
+            "vector_type": "path_param",
             "vector_name": name,
             "payload_kind": "value",
             "impact_hint": impact,

@@ -13,6 +13,8 @@ from state import (
     DeepThinkResult,
     ExecutionStep,
     LLMDecision,
+    NO_APPROVAL_ANSWER,
+    NO_TOOL_CONFIRMATION_ANSWER,
     PhaseHistoryEntry,
     PhaseTransitionRequest,
     TargetInfo,
@@ -30,8 +32,13 @@ import orchestrator_helpers.chain_graph_writer as chain_graph
 from orchestrator_helpers.agent_context import get_agent_context
 from orchestrator_helpers.json_utils import json_dumps_safe, normalize_content
 from orchestrator_helpers.parsing import try_parse_llm_decision
-from orchestrator_helpers.config import get_identifiers, is_session_config_complete
+from orchestrator_helpers.config import get_identifiers, get_tenant_id, is_session_config_complete
+from orchestrator_helpers.finding_guard import unrecorded_confirmations, unrecorded_note
+from code_intel import locations as _code_locations
 from orchestrator_helpers.llm_retry import retry_llm_call
+from orchestrator_helpers.llm_retry import llm_error_reason
+from agent_in_the_loop import is_loop_llm
+from agent_in_the_loop.purpose import llm_purpose
 from orchestrator_helpers.productivity import (
     audit_productivity_claim,
     axis_key,
@@ -50,7 +57,8 @@ from orchestrator_helpers.productivity import (
     downgrade_verdict_to_no_progress,
     is_unproductive,
 )
-from project_settings import get_setting, get_allowed_tools_for_phase, DANGEROUS_TOOLS, get_enabled_builtin_skills, get_enabled_user_skills
+from project_settings import get_setting, get_allowed_tools_for_phase, get_enabled_builtin_skills, get_enabled_user_skills, is_dangerous_call
+from decision_check import authorize_unasked, run_actor_holds, unasked_refusal_text
 
 from prompts import (
     REACT_SYSTEM_PROMPT,
@@ -61,17 +69,28 @@ from prompts import (
     DEEP_THINK_SECTION,
     DEEP_THINK_SELF_REQUEST_INSTRUCTION,
     get_phase_tools,
+    reachable_port_note_needed,
+    session_config_needed,
     build_phase_definitions,
     build_informational_guidance,
     build_attack_path_behavior,
     build_tool_name_enum,
     build_tool_args_section,
 )
-from prompts.base import build_fireteam_prompt_fragments, CACHE_PREFIX_END_MARKER
+from prompts.base import (
+    build_fireteam_prompt_fragments,
+    CACHE_MARKERS,
+    build_workspace_rules_block,
+    build_uploads_inbox_block,
+    build_imports_block,
+    with_step_naming_rule,
+)
+from prompts.skill_part_seam import applied_skill_workflow
 from prompts.classification import build_skill_menu
 from prompt_safety import wrap_untrusted
-from utils import get_session_config_prompt
+from utils import get_reachable_port_note, get_session_config_prompt
 from tools import set_tenant_context, set_phase_context, set_graph_view_context
+from sandbox_router import model_note
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +176,185 @@ def _phase_breadcrumb_trace(state, updates, iteration, phase, *, redundant, coun
     return base + [step.model_dump()]
 
 
+def _refused_transition_trace(state, updates, iteration, phase, to_phase, text):
+    """A transition the project would take unasked, refused for the run's person: in the
+    trace, the channel the think LLM re-reads (see _phase_breadcrumb_trace)."""
+    step = ExecutionStep(
+        iteration=iteration,
+        phase=phase,
+        thought=f"Transition to {to_phase} refused (permission).",
+        reasoning="The project does not ask for this phase approval, and the person running the "
+                  "agent may not give it.",
+        tool_name="phase_transition",
+        tool_args={"to_phase": to_phase, "refused": True},
+        tool_output=f"REFUSED: {text}",
+        success=False,
+        output_analysis=(
+            f"Do NOT request transition_phase to {to_phase} again in this run. Keep working in "
+            f"the {phase} phase with its tools, or complete and report what you found."
+        ),
+    )
+    base = updates["execution_trace"] if "execution_trace" in updates else state.get("execution_trace", [])
+    return base + [step.model_dump()]
+
+
+def _refused_transitions(trace, to_phase) -> int:
+    return sum(1 for s in (trace or []) if isinstance(s, dict)
+               and (s.get("tool_args") or {}).get("refused")
+               and (s.get("tool_args") or {}).get("to_phase") == to_phase)
+
+
+async def _tell_chat_unasked(streaming_callbacks, session_id, check, text) -> None:
+    """Show a refused unasked decision in the chat. The frame names no `answer`: nobody was
+    asked, so the drawer has no card to put back."""
+    cb = (streaming_callbacks or {}).get(session_id)
+    if cb is None:
+        return
+    try:
+        await cb.on_error(text, recoverable=True, code=check.code,
+                          **({"permission": check.permission} if check.permission else {}))
+    except Exception as e:
+        logger.warning(f"[{session_id}] refused decision not shown in the chat: {type(e).__name__}")
+
+
+def build_system_message_content(system_prompt: str, llm, anthropic_caching: bool):
+    """The think prompt as tier blocks, or as one string with the markers removed.
+
+    Anthropic prompt caching: when the LLM is ChatAnthropic, split the
+    assembled system prompt on the THREE tier markers (CACHE_MARKERS) and emit
+    one ephemeral cache_control block per cached tier (0,1,2); the trailing
+    suffix (tier 3) is uncached. Tiers run most-static -> most-volatile, so a
+    phase/skill change only re-caches tier 2, a settings change only tiers 1-2,
+    and the eternal tier 0 keeps hitting. The API allows up to 4 breakpoints;
+    we use at most 3. Empty segments are dropped so we never send a zero-length
+    text block. langchain-anthropic>=0.3 auto-attaches the prompt-caching beta
+    header when it sees cache_control blocks. Gated on
+    ANTHROPIC_PROMPT_CACHING_ENABLED so operators can disable.
+
+    Agent in the Loop gets the same tier blocks WITHOUT cache_control: its
+    driver is sent each unchanged tier once per session instead of every step.
+    """
+    loop_tiers = is_loop_llm(llm)
+    split = (
+        ((anthropic_caching and type(llm).__name__ == 'ChatAnthropic') or loop_tiers)
+        and all(m in system_prompt for m in CACHE_MARKERS)
+    )
+    if split:
+        rest = system_prompt
+        segments = []
+        for marker in CACHE_MARKERS:
+            head, _, rest = rest.partition(marker)
+            segments.append(head)
+        segments.append(rest)  # tier 3 (uncached)
+        blocks = []
+        for i, seg in enumerate(segments):
+            text = seg.rstrip() if i == 0 else seg.strip()
+            if not text:
+                continue
+            block = {"type": "text", "text": text}
+            if i < len(CACHE_MARKERS) and not loop_tiers:  # tiers 0..2 are cached
+                block["cache_control"] = {"type": "ephemeral"}
+            blocks.append(block)
+        if blocks:
+            return blocks
+    # Caching disabled, another LLM, a marker absent, or everything empty:
+    # strip all markers so the LLM never sees a sentinel string.
+    content = system_prompt
+    for marker in CACHE_MARKERS:
+        content = content.replace(marker, "")
+    return content
+
+
+def think_messages(system_message_content, hint_note=None) -> list:
+    """The think call's messages: one system message, then the ask.
+
+    The Tradecraft "Library now" block goes at the end of that one system message, after the
+    cache tiers: a second system message is refused by chat templates that allow a single leading
+    one, and the provider's 400 would end the run.
+    """
+    from tradecraft.library.hints import with_note
+
+    return [
+        SystemMessage(content=with_note(system_message_content, hint_note)),
+        HumanMessage(content="Based on the current state, what is your next action? Output EXACTLY ONE valid JSON object and nothing else. Do NOT simulate tool execution - you will receive actual tool output after submitting your decision. Do NOT output multiple JSON objects or continue the conversation - just ONE decision JSON.")
+    ]
+
+
+def scope_guardrail_section() -> str:
+    """The SCOPE GUARDRAIL block of the system prompt, or '' when there is no
+    scope to show and the guardrail is off.
+
+    The prompt is the only control on which hosts the agent's tools target (the
+    guardrails judge the project, not each call), so the scope itself is listed
+    whenever there is one; an EXACT project's limits exist nowhere else in the
+    agent's view. An IP-mode project lists its target entries and what a
+    hostname on them is in its hostname mode (compact_scope_text).
+    """
+    from project_settings import compact_scope_text
+    scope_text = compact_scope_text()
+    if not scope_text and not get_setting('AGENT_GUARDRAIL_ENABLED', True):
+        return ''
+    section = (
+        "\n\n## SCOPE GUARDRAIL\n\n"
+        "You must ONLY operate against the project's configured target domain/IPs. "
+        "Never scan, exploit, probe, or interact with domains or IPs outside the authorized scope. "
+        "If the user asks you to target something outside the project scope, refuse and explain why."
+    )
+    if scope_text:
+        section += (
+            "\n\nIn scope:\n" + scope_text + "\n\n"
+            "Nothing else is in scope. A Domain node in the graph names the organisation "
+            "(the registrable domain) and is not automatically in scope: neither it nor a "
+            "host under it is a target unless the list above covers it."
+        )
+    return section
+
+
+#: Why the gate asks for each payload value (is_session_config_complete names them).
+_SESSION_PARAM_CONTEXT = {
+    "LHOST": ("LHOST is the address of this RedAmon host that the target can reach (never the "
+              "Kali sandbox's own Docker IP). LPORT is already known: your Kali sandbox's "
+              "reverse-shell port."),
+    "BIND_PORT_ON_TARGET": ("Your Kali sandbox has no reverse-shell port and no tunnel is on, so "
+                            "only a bind payload can work: BIND_PORT_ON_TARGET is the port the "
+                            "target will open (e.g. 4444). For a reverse payload instead, turn on "
+                            "a tunnel in Settings → Tunneling."),
+}
+
+
+def missing_session_params(qa_history) -> list:
+    """The payload values the LHOST/LPORT gate still has to ask for: what
+    is_session_config_complete misses (nothing while the sandbox is not known yet), less
+    what the person already answered in this chat."""
+    config_complete, missing_params = is_session_config_complete()
+    if config_complete:
+        return []
+    answered_params = set()
+    for qa in qa_history or []:
+        answer = qa.get("answer", {})
+        answer_text = answer.get("answer", "") if answer else ""
+        question_obj = qa.get("question", {})
+        question_text = (question_obj.get("question", "") if question_obj else "").upper()
+        if answer_text:
+            if "LHOST" in question_text:
+                answered_params.add("LHOST")
+            if "LPORT" in question_text:
+                answered_params.add("LPORT")
+            if "BIND" in question_text:
+                answered_params.update(("LPORT or BIND_PORT_ON_TARGET", "BIND_PORT_ON_TARGET"))
+    return [p for p in missing_params if p not in answered_params]
+
+
+def session_params_question(missing: list, phase: str) -> dict:
+    context = " ".join(_SESSION_PARAM_CONTEXT[p] for p in missing if p in _SESSION_PARAM_CONTEXT)
+    return UserQuestionRequest(
+        question=f"Please provide the following required parameters for session-based exploitation: {', '.join(missing)}",
+        context=context or "Session-based exploitation requires these parameters to be configured.",
+        format="text",
+        phase=phase,
+    ).model_dump()
+
+
 async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_creds, streaming_callbacks=None, graph_view_cyphers=None) -> dict:
     """
     Core ReAct reasoning node.
@@ -171,6 +369,9 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         neo4j_creds: Tuple of (neo4j_uri, neo4j_user, neo4j_password).
     """
     user_id, project_id, session_id = get_identifiers(state, config)
+    # The project's owner: the graph the tools read and the chain writes below carry
+    # (user_id is the person, for the logs).
+    tenant_id = get_tenant_id(state, config)
     neo4j_uri, neo4j_user, neo4j_password = neo4j_creds
 
     iteration = state.get("current_iteration", 0) + 1
@@ -184,7 +385,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     logger.info(f"[{user_id}/{project_id}/{session_id}] Think node - iteration {iteration}, phase: {phase}")
 
     # Set context for tools
-    set_tenant_context(user_id, project_id)
+    set_tenant_context(tenant_id, project_id, session_id)
     set_phase_context(phase)
     if graph_view_cyphers:
         set_graph_view_context(graph_view_cyphers.get(session_id))
@@ -347,12 +548,8 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             # Build session config (tunnel/LHOST/LPORT) for deep think context
             _attack_path = state.get("attack_path_type", "")
             _is_statefull = get_setting('POST_EXPL_PHASE_TYPE', 'statefull') == 'statefull'
-            _needs_session = (
-                (phase == "exploitation" and _is_statefull)
-                or _attack_path == "phishing_social_engineering"
-            )
             _session_config = ""
-            if _needs_session:
+            if session_config_needed(phase, _is_statefull, _attack_path):
                 _sc = get_session_config_prompt()
                 if _sc:
                     _session_config = f"\n{_sc}\n"
@@ -381,11 +578,20 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 session_config=_session_config,
                 roe_section=_roe_section,
             )
+            # White-box: the code map and the coverage ledger for the strategy step. "" in a
+            # black-box session, so its Deep Think prompt is unchanged.
+            from code_intel import prompting as _dt_code_prompting
+            deep_think_prompt += _dt_code_prompting.deep_think_block(state)
 
-            dt_response = await llm.ainvoke([
-                SystemMessage(content=deep_think_prompt),
-                HumanMessage(content="Produce the deep think analysis JSON now."),
-            ])
+            with llm_purpose("deep_think", iteration=iteration):
+                dt_response = await retry_llm_call(
+                    llm,
+                    [
+                        SystemMessage(content=deep_think_prompt),
+                        HumanMessage(content="Produce the deep think analysis JSON now."),
+                    ],
+                    label=f"{user_id}/{project_id}/{session_id} deep_think iter={iteration}",
+                )
             dt_raw = normalize_content(dt_response.content).strip()
             _dt_usage = getattr(dt_response, "usage_metadata", None) or {}
             _dt_in += int(_dt_usage.get("input_tokens", 0) or 0)
@@ -491,13 +697,26 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
 
     # Get phase tools with attack path type for dynamic routing
     attack_path_type = state.get("attack_path_type", "")
+    # include_session_config=False: the LHOST/LPORT/tunnel block is queried live,
+    # so it is rendered in the uncached suffix below (not in this cached tools
+    # block). The gate is shared via session_config_needed().
+    _post_expl_type = get_setting('POST_EXPL_PHASE_TYPE', 'statefull')
     available_tools = get_phase_tools(
         phase,
         get_setting('ACTIVATE_POST_EXPL_PHASE', True),
-        get_setting('POST_EXPL_PHASE_TYPE', 'statefull'),
+        _post_expl_type,
         attack_path_type,
         execution_trace=state.get("execution_trace", []),
+        include_session_config=False,
     )
+    _session_config_text = ""
+    if session_config_needed(phase, _post_expl_type == "statefull", attack_path_type):
+        _session_config_text = get_session_config_prompt() or ""
+    elif reachable_port_note_needed(phase, _post_expl_type == "statefull", attack_path_type):
+        # The skill still sends the agent to the block for the one port a target reaches.
+        _session_config_text = get_reachable_port_note() or ""
+    # Read now: a later LATS build in this node would overwrite it.
+    skill_workflow = applied_skill_workflow.get()
 
     allowed_tools = get_allowed_tools_for_phase(phase)
 
@@ -507,20 +726,42 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     # saves ~500 tokens per call and avoids the LLM emitting a gated action.
     ft_action_enum, ft_plan_field, ft_example = build_fireteam_prompt_fragments(
         enabled=get_setting("FIRETEAM_ENABLED", False)
-                and get_setting("PERSISTENT_CHECKPOINTER", False),
+                and get_setting("PERSISTENT_CHECKPOINTER", False)
+                and run_actor_holds("agent:fireteam"),
         phase=phase,
         allowed_phases=get_setting("FIRETEAM_ALLOWED_PHASES", ["informational"]),
         max_members=int(get_setting("FIRETEAM_MAX_MEMBERS", 5)),
         propensity=int(get_setting("FIRETEAM_PROPENSITY", 3)),
     )
 
+    # Stealth rules now live in the cached Tier-1 segment (previously prepended
+    # to the whole prompt). Empty string when stealth mode is off.
+    if get_setting('STEALTH_MODE', False):
+        from prompts.stealth_rules import stealth_mode_rules
+        _stealth_rules_text = stealth_mode_rules()
+    else:
+        _stealth_rules_text = ""
+
+    # Tradecraft: the library's lines appear only in a run with an active resource; the rule, and
+    # the step naming line after it, only where Library now runs (its tools offered in this phase,
+    # hints on).
+    from tradecraft.library.hints import library_rule
+    from tradecraft.overlay import args_examples
+    from tradecraft.runtime import bound_catalog
+    # White-box: every block is "" in a black-box session, so its prompt stays byte-identical.
+    from code_intel import prompting as code_prompting
+    from project_settings import code_tools_allowed
+    _code_tools_offered = code_tools_allowed(phase)
+
     system_prompt = REACT_SYSTEM_PROMPT.format(
         current_phase=phase,
+        workspace_rules=build_workspace_rules_block(project_id),
+        stealth_rules=_stealth_rules_text,
         phase_definitions=build_phase_definitions(),
-        informational_guidance=build_informational_guidance(phase),
+        informational_guidance=build_informational_guidance(phase) + code_prompting.tier2_note(_code_tools_offered),
         attack_path_type=attack_path_type,
         attack_path_behavior=build_attack_path_behavior(attack_path_type),
-        skill_selection_guide=build_skill_menu(get_enabled_builtin_skills(), get_enabled_user_skills()),
+        skill_selection_guide=build_skill_menu(get_enabled_builtin_skills(), get_enabled_user_skills()) + code_prompting.tier1(),
         available_tools=available_tools,
         tool_name_enum=build_tool_name_enum(allowed_tools),
         tool_args_section=build_tool_args_section(allowed_tools),
@@ -536,6 +777,8 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         fireteam_action_enum=ft_action_enum,
         fireteam_plan_field=ft_plan_field,
         fireteam_example_section=ft_example,
+        tradecraft_args=args_examples(),
+        library_rule=with_step_naming_rule(library_rule(bound_catalog(), phase)),
     )
 
     # Inject Deep Think section if available (from state or just computed)
@@ -546,38 +789,27 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     # strategic re-evaluation on the next iteration when it senses stagnation.
     system_prompt += DEEP_THINK_SELF_REQUEST_INSTRUCTION
 
-    # Inject the workspace-layout doc on every think step. The block teaches
-    # the agent which folder is for what (notes/ = scratch, tool-outputs/ +
-    # jobs/ = auto-managed, uploads/ = user inbox). The uploads/ section
-    # only appears when files are actually present - keeps the prompt lean
-    # when the user hasn't staged anything.
-    from prompts.base import build_workspace_layout_block
-    workspace_block = build_workspace_layout_block(project_id)
-    system_prompt = workspace_block + "\n\n" + system_prompt
-
-    # Inject stealth mode rules if enabled (prepended for maximum priority)
+    # Workspace rules and stealth rules are now part of the CACHED prefix (via the
+    # template's {workspace_rules}/{stealth_rules}), not prepended here. Only the
+    # VOLATILE environment bits go in the uncached Tier-3 suffix: the live
+    # uploads/ listing and the live LHOST/LPORT/tunnel config. Keeping them out of
+    # the cached blocks means staging a file or bringing up a tunnel no longer
+    # busts the prompt cache.
+    _uploads_block = build_uploads_inbox_block(project_id)
+    if _uploads_block:
+        system_prompt += "\n\n" + _uploads_block
+    # Imports get their own block, never the inbox's "CHECK THESE NOW": they
+    # are third-party content, read only when a task needs them.
+    _imports_block = build_imports_block(project_id)
+    if _imports_block:
+        system_prompt += "\n\n" + _imports_block
+    system_prompt += code_prompting.suffix(state, code_tools_offered=_code_tools_offered)
+    if _session_config_text:
+        system_prompt += "\n\n" + _session_config_text
     if get_setting('STEALTH_MODE', False):
-        from prompts.stealth_rules import STEALTH_MODE_RULES
-        system_prompt = STEALTH_MODE_RULES + "\n\n" + system_prompt
         logger.info(f"[{user_id}/{project_id}/{session_id}] STEALTH MODE active — injected stealth rules into prompt")
 
-    # Scope guardrail: remind agent to stay within authorized targets
-    # Always inject for hard-blocked domains (government/public); also inject when soft guardrail is enabled
-    _inject_scope_guardrail = get_setting('AGENT_GUARDRAIL_ENABLED', True)
-    if not _inject_scope_guardrail:
-        from orchestrator_helpers.hard_guardrail import is_hard_blocked
-        _target_domain = get_setting('TARGET_DOMAIN', '')
-        _ip_mode = get_setting('IP_MODE', False)
-        if not _ip_mode and _target_domain:
-            _inject_scope_guardrail, _ = is_hard_blocked(_target_domain)
-
-    if _inject_scope_guardrail:
-        system_prompt += (
-            "\n\n## SCOPE GUARDRAIL\n\n"
-            "You must ONLY operate against the project's configured target domain/IPs. "
-            "Never scan, exploit, probe, or interact with domains or IPs outside the authorized scope. "
-            "If the user asks you to target something outside the project scope, refuse and explain why."
-        )
+    system_prompt += scope_guardrail_section()
 
     # Rules of Engagement injection
     if get_setting('ROE_ENABLED', False):
@@ -729,6 +961,10 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             "not 'confirmation'.\n"
         )
 
+    _unrecorded = state.get("_unrecorded_confirmation")
+    if _unrecorded:
+        system_prompt += unrecorded_note(_unrecorded)
+
     # CHECK: Is there a pending tool output to analyze?
     pending_step = state.get("_current_step")
     has_pending_output = (
@@ -743,7 +979,8 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             tool_name=pending_step.get("tool_name", "unknown"),
             tool_args=json_dumps_safe(pending_step.get("tool_args") or {}),
             success=pending_step.get("success", False),
-            tool_output=wrap_untrusted(tool_output_raw[:get_setting('TOOL_OUTPUT_MAX_CHARS', 20000)]),
+            tool_output=model_note(pending_step)
+            + wrap_untrusted(tool_output_raw[:get_setting('TOOL_OUTPUT_MAX_CHARS', 20000)]),
         )
         system_prompt = system_prompt + "\n" + output_section
         logger.info(f"[{user_id}/{project_id}/{session_id}] Injected output analysis section for tool: {pending_step.get('tool_name')}")
@@ -770,7 +1007,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             tool_outputs_parts.append(
                 f"### Tool {i+1}: {s.get('tool_name', 'unknown')} ({status})\n"
                 f"Args: {json_dumps_safe(s.get('tool_args', {}))}\n"
-                f"Output:\n{wrap_untrusted(output)}"
+                f"Output:\n{model_note(s)}{wrap_untrusted(output)}"
             )
 
         plan_section = PENDING_PLAN_OUTPUTS_SECTION.format(
@@ -867,36 +1104,16 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             f"(full dump suppressed; set LOG_LLM_VERBOSE=true to emit) ---"
         )
 
-    # Anthropic prompt caching: when the LLM is ChatAnthropic, split the
-    # assembled system prompt at CACHE_PREFIX_END_MARKER and emit two content
-    # blocks. The prefix block (persona + phase definitions + tool registry +
-    # attack skill) is marked cache_control={"type": "ephemeral"} so Anthropic
-    # caches it once and bills subsequent reads at ~10% of base input cost.
-    # The dynamic suffix (current state, chain context, etc.) is uncached.
-    # langchain-anthropic>=0.3 auto-attaches the prompt-caching beta header
-    # when it sees cache_control content blocks; no extra_headers needed.
-    # Gated on ANTHROPIC_PROMPT_CACHING_ENABLED so operators can disable.
-    _caching_enabled = (
-        get_setting('ANTHROPIC_PROMPT_CACHING_ENABLED', True)
-        and type(llm).__name__ == 'ChatAnthropic'
-        and CACHE_PREFIX_END_MARKER in system_prompt
-    )
-    if _caching_enabled:
-        _prefix, _, _suffix = system_prompt.partition(CACHE_PREFIX_END_MARKER)
-        system_message_content = [
-            {"type": "text", "text": _prefix.rstrip(), "cache_control": {"type": "ephemeral"}},
-            {"type": "text", "text": _suffix.lstrip()},
-        ]
-    else:
-        # Caching disabled, non-Anthropic LLM, or marker absent — strip the
-        # marker so the LLM never sees the sentinel string.
-        system_message_content = system_prompt.replace(CACHE_PREFIX_END_MARKER, "")
+    system_message_content = build_system_message_content(
+        system_prompt, llm, get_setting('ANTHROPIC_PROMPT_CACHING_ENABLED', True))
+
+    # Tradecraft, Library now (owner decision 2026-11-17): the library's best pages for the
+    # current goal, searched again only when the goal or the session's facts changed.
+    from tradecraft.library.hints import library_now
+    _tc_note, _tc_hint_updates = await library_now(state, bound_catalog())
 
     # Get LLM decision with retry on parse failures
-    messages = [
-        SystemMessage(content=system_message_content),
-        HumanMessage(content="Based on the current state, what is your next action? Output EXACTLY ONE valid JSON object and nothing else. Do NOT simulate tool execution - you will receive actual tool output after submitting your decision. Do NOT output multiple JSON objects or continue the conversation - just ONE decision JSON.")
-    ]
+    messages = think_messages(system_message_content, _tc_note)
 
     max_retries = get_setting('LLM_PARSE_MAX_RETRIES', 3)
     decision = None
@@ -916,10 +1133,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             ))
 
         try:
-            response = await retry_llm_call(
-                llm, messages,
-                label=f"{user_id}/{project_id}/{session_id} think iter={iteration}",
-            )
+            with llm_purpose("think", iteration=iteration, attempt=attempt):
+                response = await retry_llm_call(
+                    llm, messages,
+                    label=f"{user_id}/{project_id}/{session_id} think iter={iteration}",
+                )
         except Exception as exc:
             logger.error(
                 f"[{user_id}/{project_id}/{session_id}] LLM call failed after retries: {exc}"
@@ -928,7 +1146,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 thought="",
                 reasoning="LLM call failed after transient-error retries",
                 action="complete",
-                completion_reason=f"llm_error: {exc}",
+                completion_reason=llm_error_reason(exc),
                 updated_todo_list=[],
             )
             break
@@ -1050,6 +1268,12 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             _fireteam_gate_note = "persistent checkpointer required (PERSISTENT_CHECKPOINTER=false); fireteam cannot run safely without it"
         elif phase not in allowed_phases:
             _fireteam_gate_note = f"phase '{phase}' not in allowed phases {allowed_phases}"
+        else:
+            # Nobody is asked before a wave starts, so the run's person must hold it (OQ-R6).
+            _ft_check = await authorize_unasked("fireteam_deploy", "agent:fireteam")
+            if not _ft_check.allowed:
+                _fireteam_gate_note = unasked_refusal_text(_ft_check, "start a Fireteam")
+                await _tell_chat_unasked(streaming_callbacks, session_id, _ft_check, _fireteam_gate_note)
         if _fireteam_gate_note:
             logger.warning(f"[{user_id}/{project_id}/{session_id}] deploy_fireteam rejected: {_fireteam_gate_note}")
             decision = decision.model_copy(update={
@@ -1131,7 +1355,9 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         "tokens_used": _new_input_tokens + _new_output_tokens,
         "_input_tokens_this_turn": input_tokens_this_turn,
         "_output_tokens_this_turn": output_tokens_this_turn,
+        "_skill_workflow": skill_workflow,
     }
+    updates.update(_tc_hint_updates)
 
     # LATS state pass-through (declared keys, or LangGraph strips them, §20.1).
     # Only written when LATS_ENABLED so the disabled path is a strict no-op.
@@ -1202,6 +1428,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         updates["_current_step"] = step.model_dump()
         updates["_current_plan"] = None  # Clear any stale plan
         updates["_current_fireteam_plan"] = None
+
+    # Recomputed at every analysis, so the note shows once and clears at the next
+    # analysis that records a chain finding or names no confirmation.
+    if has_pending_output or has_pending_plan_outputs:
+        updates["_unrecorded_confirmation"] = unrecorded_confirmations(decision.output_analysis)
 
     # Process output analysis if we had pending tool output
     if has_pending_output:
@@ -1287,6 +1518,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
 
             # 1. Populate chain_findings_memory
             chain_findings_mem = list(state.get("chain_findings_memory", []))
+            # White-box: keep only the code locations the snapshot holds, and
+            # stamp each finding's evidence basis from this step's tool.
+            _step_tools = [pending_step.get("tool_name")]
+            _code_locations.apply(analysis.chain_findings, _step_tools,
+                                  (state.get("execution_trace") or []) + [pending_step])
             if analysis.chain_findings:
                 for cf in analysis.chain_findings:
                     finding_dict = cf.model_dump() if hasattr(cf, 'model_dump') else (cf if isinstance(cf, dict) else {})
@@ -1329,17 +1565,17 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 })
                 updates["chain_failures_memory"] = chain_failures_mem
 
-            # 3. Write ChainStep to Neo4j (via executor to avoid blocking the event loop)
+            # 3. Write ChainStep to Neo4j on the chain writer thread. Bounded:
+            # the step's tool_complete reaches the UI only when this node
+            # returns, so a write stalled on Neo4j used to freeze the tool card.
             prev_step_id = state.get("_last_chain_step_id")
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(
-                None,
+            step_written = await chain_graph.run_bounded_write(
                 lambda: chain_graph.sync_record_step(
                     neo4j_uri, neo4j_user, neo4j_password,
                     step_id=step_id,
                     chain_id=session_id,
                     prev_step_id=prev_step_id,
-                    user_id=user_id, project_id=project_id,
+                    user_id=tenant_id, project_id=project_id,
                     iteration=step_iteration, phase=phase,
                     tool_name=pending_step.get("tool_name"),
                     tool_args_summary=str(pending_step.get("tool_args", {}))[:500],
@@ -1352,52 +1588,80 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                     extracted_info=analysis.extracted_info.model_dump() if analysis and analysis.extracted_info else {},
                     **get_agent_context(state),
                 ),
+                label=f"ChainStep {step_id}",
             )
-            updates["_last_chain_step_id"] = step_id
+            # A dropped step will never exist; keep linking to the last one that does.
+            if step_written is not None:
+                updates["_last_chain_step_id"] = step_id
 
             # 4. Fire-and-forget: write exploit success (AFTER step so PRODUCED link works)
+            _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+            exploit_queued = False
             if analysis.exploit_succeeded and analysis.exploit_details and phase == "exploitation":
                 details = analysis.exploit_details
+                _exploit_code = _code_locations.for_exploit(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES,
+                                                            details.get("weakness") or "", _step_tools)
                 try:
-                    chain_graph.fire_record_exploit_success(
+                    exploit_queued = bool(chain_graph.fire_record_exploit_success(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=step_id,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         attack_type=details.get("attack_type", state.get("attack_path_type", "cve_exploit")),
                         target_ip=details.get("target_ip", merged_target.primary_target),
                         target_port=details.get("target_port"),
-                        cve_ids=details.get("cve_ids", merged_target.vulnerabilities),
+                        cve_ids=details.get("cve_ids") or [],
                         session_id=details.get("session_id"),
                         username=details.get("username"),
                         password_found=details.get("password"),
                         evidence=details.get("evidence", ""),
                         execution_trace=state.get("execution_trace", []),
                         iteration=step_iteration,
-                    )
+                        **chain_graph.exploit_location(details, analysis.chain_findings),
+                        code_locations=_exploit_code["code_locations"],
+                        evidence_basis=_exploit_code["evidence_basis"],
+                        sibling_finding_ids=chain_graph.confirming_ids(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES),
+                        skill=state.get("attack_path_type", ""),
+                        route_exposure_on=get_setting('ROUTE_EXPOSURE_ENABLED', False),
+                        promote=get_setting('AGENT_VULN_PROMOTION', True),
+                        known_secrets=chain_graph.analysis_secrets(analysis),
+                        chat_secrets=chain_graph.state_secrets(state.get("target_info")),
+                    ))
                     logger.info(f"[{user_id}/{project_id}/{session_id}] Exploit success detected - ChainFinding created")
                 except Exception as e:
                     logger.error(f"[{user_id}/{project_id}/{session_id}] Failed to record exploit success: {e}")
 
-            # 5. Fire-and-forget: write other ChainFindings (skip exploit-related if already recorded)
-            _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+            # 5. Fire-and-forget: write other ChainFindings, skipping the
+            # exploit-related ones only when the exploit success above was
+            # queued: without it they are the step's only record of the outcome.
+            step_ok = pending_step.get("success") is True
             for cf in (analysis.chain_findings or []):
-                if analysis.exploit_succeeded and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
+                if exploit_queued and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
                     continue
                 _ctx = get_agent_context(state)
                 chain_graph.fire_record_finding(
                     neo4j_uri, neo4j_user, neo4j_password,
                     chain_id=session_id, step_id=step_id,
-                    user_id=user_id, project_id=project_id,
+                    user_id=tenant_id, project_id=project_id,
                     finding_type=cf.finding_type, severity=cf.severity,
                     title=cf.title, evidence=cf.evidence,
                     confidence=cf.confidence, phase=phase,
                     iteration=step_iteration,
                     related_cves=cf.related_cves, related_ips=cf.related_ips,
+                    related_finding_ids=getattr(cf, 'related_finding_ids', None),
+                    skill=state.get("attack_path_type", ""),
+                    route_exposure_on=get_setting('ROUTE_EXPOSURE_ENABLED', False),
                     agent_id=_ctx["agent_id"],
                     source_agent=_ctx["agent_name"],
                     fireteam_id=_ctx["fireteam_id"],
+                    weakness=cf.weakness, url=cf.url, http_method=cf.http_method,
+                    parameter=cf.parameter, port=cf.port, cwe_ids=cf.cwe_ids,
+                    code_locations=cf.code_locations, evidence_basis=cf.evidence_basis,
+                    step_success=step_ok,
+                    promote=get_setting('AGENT_VULN_PROMOTION', True),
+                    known_secrets=chain_graph.analysis_secrets(analysis),
+                    chat_secrets=chain_graph.state_secrets(state.get("target_info")),
                 )
 
             # 6. Fire-and-forget: write ChainFailure if failed
@@ -1405,7 +1669,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 chain_graph.fire_record_failure(
                     neo4j_uri, neo4j_user, neo4j_password,
                     chain_id=session_id, step_id=step_id,
-                    user_id=user_id, project_id=project_id,
+                    user_id=tenant_id, project_id=project_id,
                     failure_type="tool_error",
                     tool_name=pending_step.get("tool_name", ""),
                     error_message=pending_step.get("error_message", ""),
@@ -1501,6 +1765,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
     # Process plan wave outputs — uses same output_analysis as single-tool path
     if has_pending_plan_outputs:
         plan_steps = pending_plan.get("steps", [])
+        _wave_tools = [s.get("tool_name") for s in plan_steps if isinstance(s, dict)]
         analysis = decision.output_analysis  # Same field as single-tool
         plan_iteration = iteration - 1
 
@@ -1561,6 +1826,8 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             merged_target = merged_target.merge_from(new_target)
 
             # Chain findings (once, from combined analysis)
+            _code_locations.apply(analysis.chain_findings, _wave_tools,
+                                  (state.get("execution_trace") or []) + [s for s in plan_steps if isinstance(s, dict)])
             if analysis.chain_findings:
                 for cf in analysis.chain_findings:
                     finding_dict = cf.model_dump() if hasattr(cf, 'model_dump') else (cf if isinstance(cf, dict) else {})
@@ -1612,7 +1879,6 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         # Create one ExecutionStep per plan tool (for trace granularity)
         # Use sync writes so each step exists before the next links to it
         prev_chain_step_id = state.get("_last_chain_step_id")
-        loop = asyncio.get_running_loop()
 
         # Combined extracted_info for all wave tools (same for each — wave has one analysis)
         combined_extracted = {}
@@ -1620,7 +1886,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             combined_extracted = analysis.extracted_info.model_dump() if hasattr(analysis.extracted_info, 'model_dump') else {}
 
         for i, plan_step in enumerate(plan_steps):
-            step_id = uuid4().hex[:8]
+            step_id = uuid4().hex
             step_thought = f"[Wave] {plan_step.get('rationale', '')}"
             step_reasoning = pending_plan.get("plan_rationale", "")
             step_output_analysis = analysis.interpretation if analysis else (plan_step.get("tool_output") or "")[:20000]
@@ -1666,8 +1932,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             # Neo4j chain step (sync so prev_step_id linkage is sequential)
             # Capture all loop variables via default args to avoid closure issues
             _ctx = get_agent_context(state)
-            await loop.run_in_executor(
-                None,
+            step_written = await chain_graph.run_bounded_write(
                 lambda _sid=step_id, _prev=prev_chain_step_id, _ps=plan_step,
                        _ei=combined_extracted, _thought=step_thought,
                        _reasoning=step_reasoning, _oa=step_output_analysis,
@@ -1676,7 +1941,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                     step_id=_sid,
                     chain_id=session_id,
                     prev_step_id=_prev,
-                    user_id=user_id, project_id=project_id,
+                    user_id=tenant_id, project_id=project_id,
                     iteration=plan_iteration, phase=phase,
                     tool_name=_ps.get("tool_name", ""),
                     tool_args_summary=str(_ps.get("tool_args", {}))[:500],
@@ -1691,16 +1956,19 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                     agent_name=_c["agent_name"],
                     fireteam_id=_c["fireteam_id"],
                 ),
+                label=f"ChainStep {step_id}",
             )
-            # Update prev for next tool in wave (sequential chain linkage)
-            prev_chain_step_id = step_id
+            # Update prev for next tool in wave (sequential chain linkage),
+            # skipping a dropped step that will never exist.
+            if step_written is not None:
+                prev_chain_step_id = step_id
 
             # Neo4j ChainFailure node for failed tools (mirrors single-tool path)
             if not plan_step.get("success"):
                 chain_graph.fire_record_failure(
                     neo4j_uri, neo4j_user, neo4j_password,
                     chain_id=session_id, step_id=step_id,
-                    user_id=user_id, project_id=project_id,
+                    user_id=tenant_id, project_id=project_id,
                     failure_type="tool_error",
                     tool_name=plan_step.get("tool_name", ""),
                     error_message=plan_step.get("error_message", ""),
@@ -1710,28 +1978,41 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 )
 
         # Neo4j exploit success (mirrors single-tool path)
+        _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+        exploit_queued = False
         if analysis and analysis.exploit_succeeded and analysis.exploit_details and phase == "exploitation":
             last_step_id = new_trace_entries[-1]["step_id"] if new_trace_entries else None
             if last_step_id:
                 details = analysis.exploit_details
+                _exploit_code = _code_locations.for_exploit(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES,
+                                                            details.get("weakness") or "", _wave_tools)
                 try:
-                    chain_graph.fire_record_exploit_success(
+                    exploit_queued = bool(chain_graph.fire_record_exploit_success(
                         neo4j_uri, neo4j_user, neo4j_password,
                         chain_id=session_id,
                         step_id=last_step_id,
-                        user_id=user_id,
+                        user_id=tenant_id,
                         project_id=project_id,
                         attack_type=details.get("attack_type", state.get("attack_path_type", "cve_exploit")),
                         target_ip=details.get("target_ip", merged_target.primary_target),
                         target_port=details.get("target_port"),
-                        cve_ids=details.get("cve_ids", merged_target.vulnerabilities),
+                        cve_ids=details.get("cve_ids") or [],
                         session_id=details.get("session_id"),
                         username=details.get("username"),
                         password_found=details.get("password"),
                         evidence=details.get("evidence", ""),
                         execution_trace=state.get("execution_trace", []) + new_trace_entries,
                         iteration=plan_iteration,
-                    )
+                        **chain_graph.exploit_location(details, analysis.chain_findings),
+                        code_locations=_exploit_code["code_locations"],
+                        evidence_basis=_exploit_code["evidence_basis"],
+                        sibling_finding_ids=chain_graph.confirming_ids(analysis.chain_findings, _EXPLOIT_OVERLAP_TYPES),
+                        skill=state.get("attack_path_type", ""),
+                        route_exposure_on=get_setting('ROUTE_EXPOSURE_ENABLED', False),
+                        promote=get_setting('AGENT_VULN_PROMOTION', True),
+                        known_secrets=chain_graph.analysis_secrets(analysis),
+                        chat_secrets=chain_graph.state_secrets(state.get("target_info")),
+                    ))
                     logger.info(f"[{user_id}/{project_id}/{session_id}] Wave exploit success detected - ChainFinding created")
                 except Exception as e:
                     logger.error(f"[{user_id}/{project_id}/{session_id}] Failed to record wave exploit success: {e}")
@@ -1739,24 +2020,37 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         # Neo4j chain findings (linked to last step — step already exists from sync write)
         if analysis and new_trace_entries:
             last_step_id = new_trace_entries[-1]["step_id"]
-            # Skip exploit-related findings if exploit success already recorded (mirrors single-tool)
-            _EXPLOIT_OVERLAP_TYPES = {"exploit_success", "access_gained", "credential_found"}
+            # Skip exploit-related findings only when the exploit success above
+            # was queued (mirrors single-tool).
             _ctx = get_agent_context(state)
+            # The findings hang off the wave's last step, whichever tool
+            # produced them, so proof reads the whole wave.
+            wave_ok = chain_graph.wave_succeeded(plan_steps)
             for cf in (analysis.chain_findings or []):
-                if analysis.exploit_succeeded and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
+                if exploit_queued and cf.finding_type in _EXPLOIT_OVERLAP_TYPES:
                     continue
                 chain_graph.fire_record_finding(
                     neo4j_uri, neo4j_user, neo4j_password,
                     chain_id=session_id, step_id=last_step_id,
-                    user_id=user_id, project_id=project_id,
+                    user_id=tenant_id, project_id=project_id,
                     finding_type=cf.finding_type, severity=cf.severity,
                     title=cf.title, evidence=cf.evidence,
                     confidence=cf.confidence, phase=phase,
                     iteration=plan_iteration,
                     related_cves=cf.related_cves, related_ips=cf.related_ips,
+                    related_finding_ids=getattr(cf, 'related_finding_ids', None),
+                    skill=state.get("attack_path_type", ""),
+                    route_exposure_on=get_setting('ROUTE_EXPOSURE_ENABLED', False),
                     agent_id=_ctx["agent_id"],
                     source_agent=_ctx["agent_name"],
                     fireteam_id=_ctx["fireteam_id"],
+                    weakness=cf.weakness, url=cf.url, http_method=cf.http_method,
+                    parameter=cf.parameter, port=cf.port, cwe_ids=cf.cwe_ids,
+                    code_locations=cf.code_locations, evidence_basis=cf.evidence_basis,
+                    step_success=wave_ok,
+                    promote=get_setting('AGENT_VULN_PROMOTION', True),
+                    known_secrets=chain_graph.analysis_secrets(analysis),
+                    chat_secrets=chain_graph.state_secrets(state.get("target_info")),
                 )
 
         # Update state
@@ -1767,7 +2061,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         if not (decision.action == "plan_tools" and decision.tool_plan):
             updates["_current_plan"] = None
         if new_trace_entries:
-            updates["_last_chain_step_id"] = new_trace_entries[-1]["step_id"]
+            updates["_last_chain_step_id"] = prev_chain_step_id
         tool_summary = ", ".join(f"{s.get('tool_name')}({'OK' if s.get('success') else 'FAIL'})" for s in plan_steps)
         overall = analysis.interpretation if analysis else "Plan wave completed"
         updates["messages"] = [AIMessage(content=f"**Wave** [{phase}] {tool_summary}\n\n{overall}")]
@@ -1929,6 +2223,20 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                 risks=phase_transition.risks if phase_transition else [],
             ).model_dump()
             updates["awaiting_user_approval"] = True
+            updates.update(NO_APPROVAL_ANSWER)
+        elif not (_phase_check := await authorize_unasked("approval", "agent:approve_phase")).allowed:
+            # The approval the project skips is still the run's person's to give.
+            _text = unasked_refusal_text(_phase_check, f"move to the {to_phase} phase")
+            logger.warning(f"[{user_id}/{project_id}/{session_id}] [rbac] unasked transition refused: "
+                           f"{phase} -> {to_phase} code={_phase_check.code}")
+            updates["_decision"]["tool_name"] = None
+            updates["execution_trace"] = _refused_transition_trace(
+                state, updates, iteration, phase, to_phase, _text)
+            updates["messages"] = [HumanMessage(content=f"[system] {_text}")]
+            if _refused_transitions(state.get("execution_trace"), to_phase) >= 2:
+                updates["task_complete"] = True
+                updates["completion_reason"] = _text
+            await _tell_chat_unasked(streaming_callbacks, session_id, _phase_check, _text)
         else:
             logger.info(f"[{user_id}/{project_id}/{session_id}] Auto-approving phase transition (approval not required): {phase} → {to_phase}")
             updates["current_phase"] = to_phase
@@ -2030,9 +2338,17 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             # required we leave the phase as-is so the agent's own transition_phase
             # drives the proper approval routing (switch_skill routes straight back to
             # think and would otherwise bypass the approval gate).
+            _auto_check = None
             if (get_setting('AUTO_TRANSITION_ON_ATTACK_SKILL', True)
                     and should_auto_transition_on_skill(resolved, phase)
                     and not get_setting('REQUIRE_APPROVAL_FOR_EXPLOITATION', True)):
+                # The approval the project skips is still the run's person's to give.
+                _auto_check = await authorize_unasked("approval", "agent:approve_phase")
+            if _auto_check is not None and not _auto_check.allowed:
+                _auto_text = unasked_refusal_text(_auto_check, "move to the exploitation phase")
+                _switch_msg += f" {_auto_text}"
+                await _tell_chat_unasked(streaming_callbacks, session_id, _auto_check, _auto_text)
+            elif _auto_check is not None:
                 logger.info(
                     f"[{user_id}/{project_id}/{session_id}] Auto-transition to "
                     f"exploitation on attack skill '{resolved}' (was informational)"
@@ -2059,6 +2375,7 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             chain_graph.fire_update_chain_attack_path(
                 neo4j_uri, neo4j_user, neo4j_password,
                 chain_id=session_id, attack_path_type=resolved,
+                user_id=tenant_id, project_id=project_id,
             )
 
     elif decision.action == "ask_user":
@@ -2084,40 +2401,12 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
         decision.tool_name == "metasploit_console" and
         not updates.get("awaiting_user_question")):
 
-        config_complete, missing_params = is_session_config_complete()
-
-        if not config_complete:
-            qa_history = state.get("qa_history", [])
-            answered_params = set()
-            for qa in qa_history:
-                answer = qa.get("answer", {})
-                answer_text = answer.get("answer", "") if answer else ""
-                question_obj = qa.get("question", {})
-                question_text = question_obj.get("question", "") if question_obj else ""
-
-                if answer_text:
-                    if "LHOST" in question_text.upper():
-                        answered_params.add("LHOST")
-                    if "LPORT" in question_text.upper():
-                        answered_params.add("LPORT")
-                    if "BIND" in question_text.upper():
-                        answered_params.add("LPORT or BIND_PORT_ON_TARGET")
-
-            still_missing = [p for p in missing_params if p not in answered_params]
-
-            if still_missing:
-                logger.info(f"[{user_id}/{project_id}/{session_id}] Forcing ask_user: missing session params {still_missing}")
-                updates["_decision"]["action"] = "ask_user"
-                updates["pending_question"] = UserQuestionRequest(
-                    question=f"Please provide the following required parameters for session-based exploitation: {', '.join(still_missing)}",
-                    context="Session-based exploitation requires these parameters to be configured. "
-                            "LHOST is your attacker IP address where the target will connect back. "
-                            "LPORT is the port you will listen on. "
-                            "For bind payloads, BIND_PORT is the port the target will open.",
-                    format="text",
-                    phase=phase,
-                ).model_dump()
-                updates["awaiting_user_question"] = True
+        still_missing = missing_session_params(state.get("qa_history", []))
+        if still_missing:
+            logger.info(f"[{user_id}/{project_id}/{session_id}] Forcing ask_user: missing session params {still_missing}")
+            updates["_decision"]["action"] = "ask_user"
+            updates["pending_question"] = session_params_question(still_missing, phase)
+            updates["awaiting_user_question"] = True
 
     # Tool confirmation gate — only when setting enabled and no other gate active
     if (get_setting('REQUIRE_TOOL_CONFIRMATION', True)
@@ -2125,8 +2414,9 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
             and not updates.get("awaiting_user_question")):
 
         action = decision.action
-        if action == "use_tool" and decision.tool_name in DANGEROUS_TOOLS:
+        if action == "use_tool" and is_dangerous_call(decision.tool_name, decision.tool_args):
             updates["awaiting_tool_confirmation"] = True
+            updates.update(NO_TOOL_CONFIRMATION_ANSWER)
             updates["tool_confirmation_pending"] = ToolConfirmationRequest(
                 mode="single",
                 tools=[{
@@ -2147,10 +2437,11 @@ async def think_node(state: AgentState, config, *, llm, guidance_queues, neo4j_c
                     "rationale": s.rationale,
                 }
                 for s in decision.tool_plan.steps
-                if s.tool_name in DANGEROUS_TOOLS
+                if is_dangerous_call(s.tool_name, s.tool_args)
             ]
             if dangerous:
                 updates["awaiting_tool_confirmation"] = True
+                updates.update(NO_TOOL_CONFIRMATION_ANSWER)
                 updates["tool_confirmation_pending"] = ToolConfirmationRequest(
                     mode="plan",
                     tools=dangerous,

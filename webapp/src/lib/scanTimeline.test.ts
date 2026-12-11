@@ -11,7 +11,10 @@
 import { describe, test, expect, beforeEach, vi } from 'vitest'
 
 const prismaMock = vi.hoisted(() => ({
-  scanVersion: { update: vi.fn(), create: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn() },
+  scanVersion: {
+    update: vi.fn(), updateMany: vi.fn(), create: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(),
+    delete: vi.fn(), findMany: vi.fn(),
+  },
   scanJob: { create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn() },
   $transaction: vi.fn(),
 }))
@@ -40,8 +43,10 @@ import {
   reconcileScanJobStatus,
   nextVersionSeq,
   rotateToNextVersion,
+  rollbackPreparedVersions,
   SnapshotFreezeError,
 } from './scanTimeline'
+import { CurrentVersionMovedError } from './projectGraphLock'
 
 const CURRENT = {
   id: 'vCur', seq: 2, label: 'Scan 2 - 2026-07-01 10:00 UTC',
@@ -54,6 +59,7 @@ beforeEach(() => {
   prismaMock.scanVersion.findFirst.mockResolvedValue({ seq: 2 })
   prismaMock.scanVersion.update.mockImplementation(async ({ where, data }: never) =>
     ({ ...CURRENT, ...(data as object), id: (where as { id: string }).id }))
+  prismaMock.scanVersion.updateMany.mockResolvedValue({ count: 1 })
   prismaMock.scanVersion.create.mockResolvedValue({ ...CURRENT, id: 'vNew', seq: 3, label: 'Scan 3' })
   // Run the transaction body against the same mock client.
   prismaMock.$transaction.mockImplementation(async (fn: (tx: unknown) => unknown) => fn(prismaMock))
@@ -82,8 +88,8 @@ describe("prepareVersionsForFullScan — mode 'new'", () => {
     expect(snapshotMock.storeSnapshot).toHaveBeenCalledWith('vCur', expect.objectContaining({ nodeCount: 100 }))
     // Demote then create, inside one transaction.
     expect(prismaMock.$transaction).toHaveBeenCalled()
-    expect(prismaMock.scanVersion.update).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: 'vCur' }, data: { isCurrent: false } })
+    expect(prismaMock.scanVersion.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'vCur', isCurrent: true }, data: { isCurrent: false } })
     )
     const created = prismaMock.scanVersion.create.mock.calls[0][0].data
     expect(created).toMatchObject({ projectId: 'p1', seq: 3, isCurrent: true, snapshot: null })
@@ -97,7 +103,7 @@ describe("prepareVersionsForFullScan — mode 'new'", () => {
     await expect(prepareVersionsForFullScan('p1', 'new', 'u1'))
       .rejects.toBeInstanceOf(SnapshotFreezeError)
     expect(snapshotMock.storeSnapshot).not.toHaveBeenCalled()
-    expect(prismaMock.scanVersion.update).not.toHaveBeenCalled()
+    expect(prismaMock.scanVersion.updateMany).not.toHaveBeenCalled()
     expect(prismaMock.scanVersion.create).not.toHaveBeenCalled()
   })
 
@@ -108,7 +114,7 @@ describe("prepareVersionsForFullScan — mode 'new'", () => {
     snapshotMock.storeSnapshot.mockRejectedValue(new Error('snapshot too large'))
     await expect(prepareVersionsForFullScan('p1', 'new', 'u1'))
       .rejects.toThrow(/Could not store the snapshot/)
-    expect(prismaMock.scanVersion.update).not.toHaveBeenCalled()
+    expect(prismaMock.scanVersion.updateMany).not.toHaveBeenCalled()
     expect(prismaMock.scanVersion.create).not.toHaveBeenCalled()
   })
 
@@ -192,9 +198,17 @@ describe('rotateToNextVersion — concurrent writers (double-submit)', () => {
     prismaMock.scanVersion.create.mockResolvedValue({ ...CURRENT, id: 'vNew', seq: 3 })
     await rotateToNextVersion('p1', 'vCur')
     expect(prismaMock.$transaction).toHaveBeenCalled()
-    expect(prismaMock.scanVersion.update).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: 'vCur' }, data: { isCurrent: false } })
+    expect(prismaMock.scanVersion.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'vCur', isCurrent: true }, data: { isCurrent: false } })
     )
+  })
+
+  test('a version another writer already demoted is refused, never a second current version (S-4)', async () => {
+    // A writer outside the project graph lock read vCur as current, then lost
+    // the race: the winner demoted vCur and opened its own current version.
+    prismaMock.scanVersion.updateMany.mockResolvedValue({ count: 0 })
+    await expect(rotateToNextVersion('p1', 'vCur')).rejects.toBeInstanceOf(CurrentVersionMovedError)
+    expect(prismaMock.scanVersion.create).not.toHaveBeenCalled()
   })
 })
 
@@ -249,10 +263,39 @@ describe('recordScanStart', () => {
     expect(prismaMock.scanJob.create.mock.calls[0][0].data).toMatchObject({ trigger: 'scheduled', scheduleId: 's1' })
   })
 
+  // The audit record of scope: which roots a multi-root partial run covered.
+  test('the roots a run covers are stored as its targets', async () => {
+    prismaMock.scanJob.create.mockResolvedValue({ id: 'j9' })
+    await recordScanStart({
+      projectId: 'p1', kind: 'partial_recon', runId: 'r1',
+      targets: ['alpha.test', 'beta.test', 'gamma.test'],
+    })
+    expect(prismaMock.scanJob.create.mock.calls[0][0].data.targets)
+      .toEqual(['alpha.test', 'beta.test', 'gamma.test'])
+  })
+
+  test('a kind that reports no roots stores an empty list', async () => {
+    prismaMock.scanJob.create.mockResolvedValue({ id: 'j9' })
+    await recordScanStart({ projectId: 'p1', kind: 'gvm' })
+    expect(prismaMock.scanJob.create.mock.calls[0][0].data.targets).toEqual([])
+  })
+
   // History is a side effect of starting a scan; it must never fail the start.
   test('a DB failure never propagates to the caller', async () => {
     prismaMock.scanJob.create.mockRejectedValue(new Error('db down'))
-    await expect(recordScanStart({ projectId: 'p1', kind: 'gvm' })).resolves.toBeUndefined()
+    await expect(recordScanStart({ projectId: 'p1', kind: 'gvm' })).resolves.toBeNull()
+  })
+
+  // The queue links its row to this id, or the jobs list shows the scan twice.
+  test('returns the id of the row it wrote', async () => {
+    prismaMock.scanJob.create.mockResolvedValue({ id: 'j9' })
+    await expect(recordScanStart({ projectId: 'p1', kind: 'gvm' })).resolves.toBe('j9')
+  })
+
+  test('an unattended start with no schedule can say so', async () => {
+    prismaMock.scanJob.create.mockResolvedValue({ id: 'j9' })
+    await recordScanStart({ projectId: 'p1', kind: 'gvm', trigger: 'scheduled' })
+    expect(prismaMock.scanJob.create.mock.calls[0][0].data).toMatchObject({ trigger: 'scheduled', scheduleId: null })
   })
 })
 
@@ -354,5 +397,65 @@ describe('reconcileScanJobStatus', () => {
   test('swallows DB errors so a status poll never breaks', async () => {
     prismaMock.scanJob.findFirst.mockRejectedValue(new Error('db down'))
     await expect(reconcileScanJobStatus('p1', 'completed')).resolves.toBeUndefined()
+  })
+})
+
+// P0-2. prepareVersionsForFullScan used to run retention itself, so a start the
+// orchestrator went on to refuse still evicted the oldest saved version. It is
+// now the caller's job, after acceptance, and a refusal is undone here.
+describe('P0-2: rollbackPreparedVersions', () => {
+  const prepared = (frozenVersionId: string | null) => ({
+    currentVersion: { ...CURRENT, id: 'vNew', seq: 3 },
+    frozenVersionId,
+    frozenNodeCount: frozenVersionId ? 120 : 0,
+  })
+
+  test('deletes the minted version and makes the frozen one current again', async () => {
+    const ok = await rollbackPreparedVersions('p1', prepared('vCur'))
+
+    expect(ok).toBe(true)
+    expect(prismaMock.scanVersion.delete).toHaveBeenCalledWith({ where: { id: 'vNew' } })
+    expect(prismaMock.scanVersion.update).toHaveBeenCalledWith({
+      where: { id: 'vCur' },
+      data: { isCurrent: true, snapshot: null },
+    })
+  })
+
+  test('clears the stored snapshot bytes so a retry loop cannot accrete copies', async () => {
+    await rollbackPreparedVersions('p1', prepared('vCur'))
+    const call = prismaMock.scanVersion.update.mock.calls.at(-1)![0] as { data: { snapshot: unknown } }
+    expect(call.data.snapshot).toBeNull()
+  })
+
+  test('runs as ONE transaction, so it cannot leave two current versions', async () => {
+    await rollbackPreparedVersions('p1', prepared('vCur'))
+    expect(prismaMock.$transaction).toHaveBeenCalledOnce()
+  })
+
+  test('is a no-op when nothing was rotated (overwrite, or an empty graph)', async () => {
+    const ok = await rollbackPreparedVersions('p1', prepared(null))
+
+    expect(ok).toBe(false)
+    expect(prismaMock.$transaction).not.toHaveBeenCalled()
+    expect(prismaMock.scanVersion.delete).not.toHaveBeenCalled()
+  })
+
+  test('never throws: a start has already failed and must keep its own error', async () => {
+    prismaMock.$transaction.mockRejectedValue(new Error('db down'))
+    await expect(rollbackPreparedVersions('p1', prepared('vCur'))).resolves.toBe(false)
+  })
+})
+
+describe('P0-2: prepare no longer runs retention', () => {
+  test("a 'new' preparation does not touch past versions", async () => {
+    snapshotMock.captureGraphSnapshot.mockResolvedValue({ nodeCount: 5, linkCount: 3, summary: {} })
+    snapshotMock.storeSnapshot.mockResolvedValue({ bytes: 10 })
+    // Retention's first act is to list deletion candidates, so an unused
+    // findMany is the proof that prepare no longer runs it.
+    prismaMock.scanVersion.findMany.mockResolvedValue([])
+
+    await prepareVersionsForFullScan('p1', 'new', 'u1')
+
+    expect(prismaMock.scanVersion.findMany).not.toHaveBeenCalled()
   })
 })

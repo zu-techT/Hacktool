@@ -6,38 +6,17 @@ import { Save, Loader2 } from 'lucide-react'
 import { Modal, WikiInfoButton } from '@/components/ui'
 import { WORKFLOW_TOOLS } from './workflowDefinition'
 
-// Section component imports
-import { SubdomainDiscoverySection } from '../sections/SubdomainDiscoverySection'
-import { UrlscanSection } from '../sections/UrlscanSection'
-import { ShodanSection } from '../sections/ShodanSection'
-import { OriginDiscoverySection } from '../sections/OriginDiscoverySection'
-import { OsintEnrichmentSection } from '../sections/OsintEnrichmentSection'
-import { NaabuSection } from '../sections/NaabuSection'
-import { MasscanSection } from '../sections/MasscanSection'
-import { NmapSection } from '../sections/NmapSection'
-import { HttpxSection } from '../sections/HttpxSection'
-import { KatanaSection } from '../sections/KatanaSection'
-import { ZapAjaxSpiderSection } from '../sections/ZapAjaxSpiderSection'
-import { HakrawlerSection } from '../sections/HakrawlerSection'
-import { JsluiceSection } from '../sections/JsluiceSection'
-import { FfufSection } from '../sections/FfufSection'
-import { GauSection } from '../sections/GauSection'
-import { ParamSpiderSection } from '../sections/ParamSpiderSection'
-import { KiterunnerSection } from '../sections/KiterunnerSection'
-import { ArjunSection } from '../sections/ArjunSection'
-import { ResourceEnumAiSection } from '../sections/ResourceEnumAiSection'
-import { AiSurfaceReconSection } from '../sections/AiSurfaceReconSection'
-import { JsReconSection } from '../sections/JsReconSection'
-import { SupplyChainReconSection } from '../sections/SupplyChainReconSection'
-import { NucleiSection } from '../sections/NucleiSection'
-import { GraphqlScanSection } from '../sections/GraphqlScanSection'
-import { TakeoverSection } from '../sections/TakeoverSection'
-import { VhostSniSection } from '../sections/VhostSniSection'
-import { WebCachePoisonSection } from '../sections/WebCachePoisonSection'
-import { CveLookupSection } from '../sections/CveLookupSection'
-import { MitreSection } from '../sections/MitreSection'
-import { SecurityChecksSection } from '../sections/SecurityChecksSection'
-import { TargetSection } from '../sections/TargetSection'
+// The sections, memoized on the columns each reads: a keystroke renders the one it is in.
+import {
+  SubdomainDiscoverySection, UrlscanSection, ShodanSection, OriginDiscoverySection,
+  OsintEnrichmentSection, NaabuSection, MasscanSection, NmapSection, TlsxSection, HttpxSection,
+  IpAttributionSection, KatanaSection, OpenApiSection, ZapAjaxSpiderSection, HakrawlerSection,
+  JsluiceSection, FfufSection, GauSection, ParamSpiderSection, KiterunnerSection, ArjunSection,
+  ResourceEnumAiSection, AiSurfaceReconSection, JsReconSection, SerializedScanSection,
+  SupplyChainReconSection, NucleiSection, GraphqlScanSection, TakeoverSection, VhostSniSection,
+  WebCachePoisonSection, RouteExposureSection, CveLookupSection, MitreSection,
+  SecurityChecksSection, TargetSection, AuthenticationSection,
+} from '../formSections'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -51,6 +30,7 @@ interface WorkflowNodeModalProps {
   updateField: <K extends keyof FormData>(field: K, value: FormData[K]) => void
   projectId?: string
   mode: 'create' | 'edit'
+  onOpenRoe?: () => void
 }
 
 export function WorkflowNodeModal({
@@ -61,6 +41,7 @@ export function WorkflowNodeModal({
   updateField,
   projectId,
   mode,
+  onOpenRoe,
 }: WorkflowNodeModalProps) {
   const [isSaving, setIsSaving] = useState(false)
 
@@ -101,8 +82,11 @@ export function WorkflowNodeModal({
       case 'Naabu':             return <NaabuSection {...baseProps} />
       case 'Masscan':           return <MasscanSection {...baseProps} />
       case 'Nmap':              return <NmapSection {...baseProps} />
+      case 'Tlsx':              return <TlsxSection {...baseProps} />
       case 'Httpx':             return <HttpxSection {...baseProps} />
+      case 'IpAttribution':     return <IpAttributionSection {...baseProps} />
       case 'Katana':            return <KatanaSection {...baseProps} />
+      case 'OpenAPI':           return <OpenApiSection {...baseProps} projectId={mode === 'edit' ? projectId : undefined} />
       case 'ZapAjaxSpider':     return <ZapAjaxSpiderSection {...baseProps} />
       case 'Hakrawler':         return <HakrawlerSection {...baseProps} />
       case 'Jsluice':           return <JsluiceSection {...baseProps} />
@@ -114,17 +98,36 @@ export function WorkflowNodeModal({
       case 'EndpointAiClassifier': return <ResourceEnumAiSection {...baseProps} />
       case 'AiSurfaceRecon':    return <AiSurfaceReconSection {...baseProps} />
       case 'JsRecon':           return <JsReconSection {...extendedProps} />
+      case 'SerializedScan':    return <SerializedScanSection {...baseProps} />
       case 'SupplyChainRecon':  return <SupplyChainReconSection {...baseProps} />
       case 'Nuclei':            return <NucleiSection {...baseProps} />
       case 'GraphqlScan':       return <GraphqlScanSection {...extendedProps} />
       case 'SubdomainTakeover': return <TakeoverSection {...baseProps} />
       case 'VhostSni':          return <VhostSniSection {...baseProps} />
       case 'WebCachePoison':    return <WebCachePoisonSection {...baseProps} />
+      case 'RouteExposure':     return <RouteExposureSection {...baseProps} />
       case 'CveLookup':         return <CveLookupSection {...baseProps} />
       case 'Mitre':             return <MitreSection {...baseProps} />
       case 'SecurityChecks':    return <SecurityChecksSection {...baseProps} />
-      case 'Uncover':           return <OsintEnrichmentSection {...baseProps} />
-      case 'input':             return <TargetSection {...extendedProps} />
+      case 'input':             return (
+        <>
+          {mode === 'create' && onOpenRoe && (
+            <p style={{ margin: '0 0 12px', fontSize: '0.85rem' }}>
+              Have a Rules of Engagement document?{' '}
+              <button
+                type="button"
+                onClick={onOpenRoe}
+                style={{ background: 'none', border: 'none', padding: 0, color: 'var(--color-accent, #3b82f6)', cursor: 'pointer', textDecoration: 'underline' }}
+              >
+                Upload it in RoE
+              </button>{' '}
+              and its limits fill this form for you to review.
+            </p>
+          )}
+          <TargetSection {...extendedProps} />
+          <AuthenticationSection {...extendedProps} />
+        </>
+      )
       default:                  return <p>No settings available for this module.</p>
     }
   }

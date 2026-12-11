@@ -1,11 +1,17 @@
 'use client'
 
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useMemo } from 'react'
 import { FileText, Download, ExternalLink, Trash2, Loader2, AlertCircle, Sparkles, ChevronDown } from 'lucide-react'
 import { useAllReports, type ReportMeta } from '@/hooks/useReports'
 import { useProjects } from '@/hooks/useProjects'
 import { useProject } from '@/providers/ProjectProvider'
+import { projectTargetLabel } from '@/lib/projectSummary'
 import { useToast, WikiInfoButton } from '@/components/ui'
+import { errorMessage, readApiError, toApiError } from '@/lib/apiError'
+import { FeatureModelLine } from '@/components/shared/FeatureModelGate'
+import { useRefusalCheck } from '@/hooks/useRefusal'
+import { readsOwnerCatalog } from '@/hooks/useProjectOwnerCatalog'
+import type { MyAccess } from '@/lib/authz/projectAccess'
 import styles from './page.module.css'
 
 function formatBytes(bytes: number): string {
@@ -23,6 +29,20 @@ function formatDate(iso: string): string {
   } catch { return iso }
 }
 
+/** Why a report has no narratives, from the route's `narrativesSkipped` code. */
+function skippedReason(code: string): string {
+  if (code === 'use_agent_required') return "AI narratives need Use AI agent on this project and the owner's consent to spend their credentials"
+  if (code === 'owner_model_required') return "the project's owner has not chosen a Report narratives model"
+  if (code.startsWith('agent_')) return 'the agent could not be reached'
+  if (code.startsWith('unreadable_answer')) return "the model's answer could not be read"
+  return 'the model call failed'
+}
+
+/** The list names the target (`targetLabel`); a row added from a generate answer carries the scope instead. */
+function targetOf(project: NonNullable<ReportMeta['project']>): string {
+  return project.targetLabel ?? projectTargetLabel(project)
+}
+
 function riskClass(label?: string): string {
   switch (label?.toLowerCase()) {
     case 'critical': return styles.riskCritical
@@ -37,40 +57,61 @@ export default function ReportsPage() {
   const { userId } = useProject()
   const toast = useToast()
   const {
-    reports, isLoading, generate, isGenerating, generateError,
-    deleteReport, isDeleting,
+    reports, isLoading, error: listError, generate, isGenerating, generateError,
+    deleteReportAsync, isDeleting, hasNextPage, loadMore, isLoadingMore,
   } = useAllReports()
 
-  const { data: projects } = useProjects(userId || undefined)
+  const { data: projects } = useProjects(userId || undefined, { enabled: !!userId })
   const [selectedProjectId, setSelectedProjectId] = useState<string>('')
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
+  // Reports span projects, so each action reads its own project's access from the list rows
+  // (`myAccess`, RBAC_SHARING_ENABLED on): a read share downloads and opens, and neither generates
+  // nor deletes (step 4.11). Without `myAccess` nothing is refused here.
+  const refusalCheck = useRefusalCheck()
+  const accessOf = useMemo(() => {
+    const byId = new Map<string, MyAccess>()
+    for (const p of projects ?? []) if (p.myAccess) byId.set(p.id, p.myAccess)
+    return (projectId: string) => byId.get(projectId) ?? null
+  }, [projects])
+  const generateRefusal = selectedProjectId
+    ? refusalCheck('reports:generate', accessOf(selectedProjectId))?.text ?? null
+    : null
+  // A project the person does not own runs its narratives on the OWNER's model, or none (P5-06),
+  // by the rule the project form and the graph page read the owner's catalog with.
+  const ownerModel = selectedProjectId ? readsOwnerCatalog(accessOf(selectedProjectId)) : false
 
   const handleGenerate = useCallback(async () => {
     if (!selectedProjectId) return
     try {
-      await generate(selectedProjectId)
-      toast.info('Report generation started')
-    } catch {
-      toast.error('Failed to generate report')
-      // error available via generateError
+      // null: the user cancelled the model prompt, so nothing started.
+      const report = await generate(selectedProjectId, { ownerModel })
+      if (!report) return
+      if (report.narrativesSkipped) {
+        toast.warning(`Report generated without AI narratives: ${skippedReason(report.narrativesSkipped)} (${report.narrativesSkipped}).`)
+      } else {
+        toast.info('Report generation started')
+      }
+    } catch (e) {
+      // The same text stays on the page as generateError.
+      toast.error(errorMessage(e, 'Failed to generate report'))
     }
-  }, [generate, selectedProjectId])
+  }, [generate, selectedProjectId, ownerModel, toast])
 
   const handleDelete = useCallback(async (projectId: string, reportId: string) => {
     try {
-      await deleteReport({ projectId, reportId })
+      await deleteReportAsync({ projectId, reportId })
       toast.success('Report deleted')
-    } catch {
-      toast.error('Failed to delete report')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to delete report'))
     }
     setDeleteConfirm(null)
-  }, [deleteReport, toast])
+  }, [deleteReportAsync, toast])
 
   const handleDownload = useCallback(async (report: ReportMeta) => {
     try {
       const url = `/api/projects/${report.projectId}/reports/${report.id}`
       const res = await fetch(url)
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) throw await readApiError(res, 'Failed to download report')
       const blob = await res.blob()
       const a = document.createElement('a')
       a.href = URL.createObjectURL(blob)
@@ -78,8 +119,8 @@ export default function ReportsPage() {
       a.click()
       URL.revokeObjectURL(a.href)
       toast.success('Report downloaded')
-    } catch {
-      toast.error('Failed to download report')
+    } catch (e) {
+      toast.error(toApiError(e, 'Failed to download report').message)
     }
   }, [toast])
 
@@ -93,7 +134,8 @@ export default function ReportsPage() {
         <div className={styles.headerLeft}>
           <FileText size={18} />
           <h2 className={styles.title}>Pentest Reports</h2>
-          <span className={styles.count}>{reports.length}</span>
+          {/* Only the loaded pages are counted, so a list with more to load says so. */}
+          <span className={styles.count}>{reports.length}{hasNextPage ? '+' : ''}</span>
           <WikiInfoButton target="reports" title="Open Pentest Reports wiki page" />
         </div>
 
@@ -106,18 +148,22 @@ export default function ReportsPage() {
               disabled={isGenerating}
             >
               <option value="">Select project...</option>
-              {projects?.map(p => (
-                <option key={p.id} value={p.id}>
-                  {p.name}{p.targetDomain ? ` (${p.targetDomain})` : ''}
-                </option>
-              ))}
+              {projects?.map(p => {
+                const target = projectTargetLabel(p)
+                return (
+                  <option key={p.id} value={p.id}>
+                    {p.name}{target ? ` (${target})` : ''}
+                  </option>
+                )
+              })}
             </select>
             <ChevronDown size={12} className={styles.pickerChevron} />
           </div>
           <button
             className={styles.generateBtn}
             onClick={handleGenerate}
-            disabled={isGenerating || !selectedProjectId}
+            disabled={isGenerating || !selectedProjectId || !!generateRefusal}
+            title={generateRefusal ?? undefined}
           >
             {isGenerating ? (
               <>
@@ -131,8 +177,25 @@ export default function ReportsPage() {
               </>
             )}
           </button>
+          {ownerModel ? (
+            <span
+              className={styles.ownerModelLine}
+              data-feature-model="report_narratives"
+              title="The narratives run on the project owner's Report narratives model, which only the owner changes, in their Global Settings"
+            >
+              Narratives model: the project owner&apos;s
+            </span>
+          ) : (
+            <FeatureModelLine featureId="report_narratives" label="Narratives model" />
+          )}
         </div>
       </div>
+
+      {generateRefusal && (
+        <p className={styles.readOnlyNote} role="note">
+          {generateRefusal}: you can download and open this project&apos;s reports, not generate them.
+        </p>
+      )}
 
       {generateError && (
         <div className={styles.error}>
@@ -146,6 +209,12 @@ export default function ReportsPage() {
           <Loader2 size={20} className={styles.spin} />
           <span>Loading reports...</span>
         </div>
+      ) : listError && reports.length === 0 ? (
+        // A failed list is not an empty one: "No reports generated yet" hid it.
+        <div className={styles.error} role="alert">
+          <AlertCircle size={13} />
+          <span>Failed to load reports: {errorMessage(listError, 'Failed to fetch reports')}</span>
+        </div>
       ) : reports.length === 0 ? (
         <div className={styles.empty}>
           <FileText size={32} className={styles.emptyIcon} />
@@ -156,7 +225,10 @@ export default function ReportsPage() {
         </div>
       ) : (
         <div className={styles.list}>
-          {reports.map(report => (
+          {listError && <div className={styles.error} role="alert">{errorMessage(listError, 'Failed to fetch reports')}</div>}
+          {reports.map(report => {
+            const deleteRefusal = refusalCheck('reports:delete', accessOf(report.projectId))?.text ?? null
+            return (
             <div key={report.id} className={styles.row}>
               <div className={styles.rowMain}>
                 <div className={styles.rowTitle}>
@@ -172,8 +244,8 @@ export default function ReportsPage() {
                   {report.project && (
                     <>
                       <span className={styles.projectName}>{report.project.name}</span>
-                      {report.project.targetDomain && (
-                        <span className={styles.projectDomain}>{report.project.targetDomain}</span>
+                      {targetOf(report.project) && (
+                        <span className={styles.projectDomain}>{targetOf(report.project)}</span>
                       )}
                       <span className={styles.sep}>|</span>
                     </>
@@ -217,6 +289,15 @@ export default function ReportsPage() {
                       <span className={styles.exploitCount}>{report.metrics.exploitableCount} exploitable</span>
                     </>
                   )}
+                  {(report.metrics.agentVulnerabilities ?? 0) > 0 && (
+                    <>
+                      <span className={styles.sep}>|</span>
+                      <span className={styles.agentCount} data-testid="report-agent-findings"
+                        title="Findings the RedAmon agent recorded itself; only the demonstrated ones are proven">
+                        {report.metrics.agentVulnerabilities} by the RedAmon agent · {report.metrics.agentProven ?? 0} demonstrated
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
               <div className={styles.rowActions}>
@@ -254,14 +335,22 @@ export default function ReportsPage() {
                   <button
                     className={`${styles.actionBtn} ${styles.deleteBtn}`}
                     onClick={() => setDeleteConfirm(report.id)}
-                    title="Delete report"
+                    disabled={!!deleteRefusal}
+                    title={deleteRefusal ?? 'Delete report'}
+                    aria-label="Delete report"
                   >
                     <Trash2 size={14} />
                   </button>
                 )}
               </div>
             </div>
-          ))}
+            )
+          })}
+          {hasNextPage && (
+            <button className={styles.generateBtn} onClick={() => loadMore()} disabled={isLoadingMore}>
+              {isLoadingMore ? 'Loading...' : 'Load more'}
+            </button>
+          )}
         </div>
       )}
     </div>

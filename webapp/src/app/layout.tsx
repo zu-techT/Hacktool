@@ -6,7 +6,9 @@ import { AuthProvider } from '@/providers/AuthProvider'
 import { ProjectProvider } from '@/providers/ProjectProvider'
 import { ToastProvider, AlertProvider } from '@/components/ui'
 import { NavigationGuardProvider } from '@/context/NavigationGuardContext'
+import { FeatureModelGateProvider } from '@/components/shared/FeatureModelGate'
 import { AppLayout } from '@/components/layout'
+import { PageSkeleton } from '@/components/layout/AppLayout/RouteSkeleton'
 import { ThemeDbBridge } from '@/components/ThemeDbBridge'
 import { resolveWsHint } from '@/hooks/agentWsUrl'
 
@@ -80,20 +82,25 @@ export default function RootLayout({
       </head>
       <body>
         <QueryProvider>
-          <Suspense fallback={null}>
-            <AuthProvider>
-              <ThemeDbBridge />
-              <ProjectProvider>
-                <ToastProvider>
-                  <AlertProvider>
+          <AuthProvider>
+            <ThemeDbBridge />
+            <ProjectProvider>
+              <ToastProvider>
+                <AlertProvider>
+                  <FeatureModelGateProvider>
                     <NavigationGuardProvider>
-                      <AppLayout>{children}</AppLayout>
+                      <AppLayout>
+                        {/* Around the page only: a page that suspends leaves the header,
+                            footer and providers up. ProjectProvider reads useSearchParams()
+                            outside it, which holds only while this layout is force-dynamic. */}
+                        <Suspense fallback={<PageSkeleton />}>{children}</Suspense>
+                      </AppLayout>
                     </NavigationGuardProvider>
-                  </AlertProvider>
-                </ToastProvider>
-              </ProjectProvider>
-            </AuthProvider>
-          </Suspense>
+                  </FeatureModelGateProvider>
+                </AlertProvider>
+              </ToastProvider>
+            </ProjectProvider>
+          </AuthProvider>
         </QueryProvider>
       </body>
     </html>

@@ -7,7 +7,22 @@
  * Network Topology, Recommendations, Appendix.
  */
 
-import type { ReportData, VulnFinding, CveChain, ExploitRecord } from './reportData'
+import type { ReportData, VulnFinding, CveChain, ExploitRecord, JsReconCoverage } from './reportData'
+import { type ScopeGroup, groupLabel, ipHostnameModeOf, resolveScopeGroups, scopeSummary } from '@/lib/scopeGroups'
+import { IP_HOSTNAME_SECTION_LABEL, ipHostnameModeLabel } from '@/lib/ipHostnameModeLabels'
+import { projectTargetLabel } from '@/lib/projectSummary'
+import { validationLabel } from '@/lib/secrets/validationStatus'
+import { ownershipLabel } from '@/lib/ipOwnership'
+import { affectedAssetLabels, affectedAssetTotal, isAgentVerified } from '@/lib/cypherfix-types'
+import { codeLocationsLine } from '@/lib/codeLocations'
+import {
+  AGENT_FINDING_SOURCE, AGENT_STATUSES, AGENT_STATUS_LABELS, AGENT_STATUS_MEANINGS, agentFindingStatus, agentFindingTarget,
+  dedupedExploitCount, isAgentFinding, selfCountedExploitSuccesses, type AgentFindingStatus,
+} from './agentFindings'
+import {
+  DISPOSITION_LABELS, DISPOSITION_MEANINGS, SCANNER_SEVERITY_LABEL, topBlockers,
+  type DispositionSummary,
+} from '@/lib/triage/disposition'
 
 // ── Narrative types (from LLM summarizer) ──────────────────────────────────
 
@@ -24,7 +39,10 @@ export interface LLMNarratives {
 
 function esc(s: string | null | undefined): string {
   if (!s) return ''
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  // Graph values reach here only cast `as string`; a number stored in one must
+  // not throw on .replace.
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 function sevColor(severity: string): string {
@@ -52,6 +70,19 @@ function sevBadge(severity: string): string {
   const s = severity?.toLowerCase() || 'unknown'
   return `<span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;text-transform:uppercase;color:#fff;background:${sevColor(s)}">${esc(s)}</span>`
 }
+
+const AGENT_STATUS_COLOR: Record<AgentFindingStatus, string> = {
+  demonstrated: '#c2410c',
+  person_confirmed: '#2563eb',
+  candidate: '#6b7280',
+}
+
+/** Same inline shape as sevBadge, so the print rule keeps its background too. */
+function agentStatusBadge(status: AgentFindingStatus): string {
+  return `<span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;color:#fff;background:${AGENT_STATUS_COLOR[status]}">${esc(AGENT_STATUS_LABELS[status])}</span>`
+}
+
+const AGENT_VERIFIED_BADGE = '<span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;color:#fff;background:#c2410c">Agent-verified</span>'
 
 function riskScoreColor(score: number): string {
   if (score >= 80) return '#e53935'
@@ -118,11 +149,14 @@ function computePostureScores(data: ReportData): { metric: string; value: number
   const chainFindingsCount = attackChains.totalChainFindings
   const vulnDensityRaw = totalVulns + totalCves + secretsCount + chainFindingsCount + data.jsRecon.totalFindings
 
-  // Exploitability
+  // Exploitability: each demonstrated exploit once (GVM, a demonstrated agent
+  // finding, or a chain success neither of those holds and no one dismissed).
   const gvmExploits = cveIntelligence.exploits.length
+  const agentProven = data.agentVulnerabilities?.proven ?? 0
+  const chainOnly = selfCountedExploitSuccesses(attackChains.exploitSuccesses).length
   const kevCount = cveIntelligence.exploits.filter(e => e.cisaKev).length
   const cvesWithCapec = new Set(cveIntelligence.cveChains.filter(c => c.capecId).map(c => c.cveId)).size
-  const exploitRaw = gvmExploits + attackChains.exploitSuccesses.length + kevCount + cvesWithCapec
+  const exploitRaw = dedupedExploitCount(gvmExploits, agentProven, attackChains.exploitSuccesses) + kevCount + cvesWithCapec
 
   // Cert Health
   const certTotal = graphOverview.certificateHealth.total
@@ -155,7 +189,7 @@ function computePostureScores(data: ReportData): { metric: string; value: number
   return [
     { metric: 'Attack Surface', value: logNorm(attackSurfaceRaw, 13), raw: attackSurfaceRaw, detail: `${graphOverview.subdomainStats.total} subs, ${graphOverview.infrastructureStats.totalIps} IPs, ${openPorts} ports` },
     { metric: 'Vuln Density', value: logNorm(vulnDensityRaw, 15), raw: vulnDensityRaw, detail: `${totalVulns} vulns, ${totalCves} CVEs` },
-    { metric: 'Exploitability', value: logNorm(exploitRaw, 25), raw: exploitRaw, detail: `${gvmExploits} GVM, ${attackChains.exploitSuccesses.length} chain, ${kevCount} KEV` },
+    { metric: 'Exploitability', value: logNorm(exploitRaw, 25), raw: exploitRaw, detail: `${gvmExploits} GVM, ${agentProven} agent, ${chainOnly} chain, ${kevCount} KEV` },
     { metric: 'Cert Health', value: certScore, raw: certHealthy, detail: `${certHealthy}/${certTotal} healthy` },
     { metric: 'Injectable', value: injectableScore, raw: injectableParams, detail: `${injectableParams}/${totalParams} params` },
     { metric: 'Sec Headers', value: secHeaderScore, raw: secHeaderScore, detail: `weighted coverage` },
@@ -320,6 +354,21 @@ function renderCisaKevCallout(data: ReportData): string {
   </div>`
 }
 
+/**
+ * "N observed, M declared in API specifications". A declared endpoint is
+ * documented by the target, not observed by any tool, so it is never folded
+ * into the observed count.
+ */
+/** A metric card counts what a tool observed; this names what only an API specification declares. */
+function declaredLabel(declared: number | undefined): string {
+  return declared ? ` (+${declared} declared)` : ''
+}
+
+function observedVsDeclared(observed: number, declared: number, noun: string): string {
+  if (declared === 0) return ''
+  return `<p style="margin-bottom:8px;color:#64748b">${observed} ${noun} observed, ${declared} declared in API specifications.</p>`
+}
+
 /** Render Injectable Parameters Breakdown */
 function renderInjectableBreakdown(data: ReportData): string {
   const params = data.attackSurface.parameterAnalysis
@@ -350,6 +399,7 @@ function renderInjectableBreakdown(data: ReportData): string {
     <span style="color:#64748b"> of ${totalParams} parameters (${overallPct}%) are injectable</span>
   </p>
   <div style="margin-bottom:12px">${cssBarGaugeRisk(overallPct, `${totalInjectable} injectable / ${totalParams} total (${overallPct}%)`)}</div>
+  ${observedVsDeclared(totalParams, params.reduce((s, p) => s + (p.declared ?? 0), 0), 'parameters')}
   <table class="data-table">
     <thead><tr><th>Position</th><th>Total</th><th>Injectable</th><th>Rate</th></tr></thead>
     <tbody>${rows}</tbody>
@@ -403,18 +453,50 @@ function renderAttackFlowChains(data: ReportData): string {
   </table>`
 }
 
+// ── Scope ───────────────────────────────────────────────────────────────────
+
+/**
+ * The project's scope groups, derived from the stored target fields. A row
+ * read without its host list (an older snapshot) falls back to the legacy
+ * domainBatchGroups record, so the deliverable never states its scope as N/A.
+ */
+function reportScopeGroups(p: ReportData['project']): ScopeGroup[] {
+  const derivable = p.domainBatchMode ? Array.isArray(p.domainBatchHosts) : Array.isArray(p.subdomainList)
+  if (derivable) return resolveScopeGroups(p).groups
+  if (!p.domainBatchMode) return []
+  const legacy = (Array.isArray(p.domainBatchGroups) ? p.domainBatchGroups : []) as
+    Array<{ rootDomain?: unknown; prefixes?: unknown } | null>
+  const groups: ScopeGroup[] = []
+  for (const g of legacy) {
+    const root = String(g?.rootDomain || '')
+    if (!root) continue
+    const prefixes = Array.isArray(g?.prefixes) ? g.prefixes.map(String) : []
+    groups.push({
+      scanRoot: root, orgDomain: root,
+      mode: prefixes.includes('*') ? 'enumerate' : 'exact',
+      includeRoot: prefixes.includes('.'),
+      exactHosts: prefixes.filter(x => x !== '*' && x !== '.').map(x => `${x}${root}`),
+      entries: [], notes: [],
+    })
+  }
+  return groups
+}
+
 // ── Main Generator ──────────────────────────────────────────────────────────
 
 export function generateReportHtml(data: ReportData, narratives: LLMNarratives | null): string {
   const { project, metrics } = data
   const n = narratives || {} as Partial<LLMNarratives>
   const projectName = project.name || 'Security Assessment'
-  const targetDomain = project.targetDomain || 'N/A'
+  // A batch project's targetDomain is empty: the cover names its scope groups.
+  const targetDomain = (project.domainBatchMode
+    ? scopeSummary(reportScopeGroups(project))
+    : projectTargetLabel(project)) || 'N/A'
   const generatedAt = formatDate(data.generatedAt)
 
   // RoE fields (optional)
-  const clientName = (project as any).roeClientName || ''
-  const engagementType = (project as any).roeEngagementType || ''
+  const clientName = project.roeClientName || ''
+  const engagementType = project.roeEngagementType || ''
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -432,6 +514,7 @@ ${renderCover(projectName, targetDomain, generatedAt, clientName, engagementType
 ${renderTOC(data)}
 ${renderExecutiveSummary(data, n.executiveSummary)}
 ${renderScope(data, n.scopeNarrative)}
+${renderCoverageLimitations(data)}
 ${renderRiskSummary(data, n.riskNarrative)}
 ${renderFindings(data, n.findingsNarrative)}
 ${renderVulnerabilityDetails(data)}
@@ -444,6 +527,7 @@ ${renderJsRecon(data)}
 ${renderSupplyChain(data)}
 ${renderGraphqlScan(data)}
 ${renderVhostSni(data)}
+${renderTlsx(data)}
 ${renderWebCachePoison(data)}
 ${renderAiSurface(data)}
 ${renderOtx(data)}
@@ -462,6 +546,31 @@ ${renderAppendix(data)}
 }
 
 // ── Section Renderers ───────────────────────────────────────────────────────
+
+/**
+ * Coverage limitations (circuit breakers): finding sources the recon run could
+ * not fully re-check. Rendered only when there were any, so a clean run's report
+ * is unchanged. Source and reason are operator-facing data, escaped as text.
+ */
+function renderCoverageLimitations(data: ReportData): string {
+  const gaps = data.coverageLimitations || []
+  if (gaps.length === 0) return ''
+  const rows = gaps
+    .map(g => `<tr><td>${esc(g.source)}</td><td>${esc(g.reason || 'not fully re-checked')}</td></tr>`)
+    .join('')
+  return `
+<section class="section">
+  <h2>Coverage Limitations</h2>
+  <p>The reconnaissance run could not fully re-check the following sources this
+  scan (a data provider was rate-limited or unreachable, a host stopped
+  responding, or a scan was time-capped). Findings from a prior run are retained,
+  but results for these sources may be incomplete.</p>
+  <table class="data-table">
+    <thead><tr><th>Source</th><th>Reason</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>
+</section>`
+}
 
 function renderCover(name: string, domain: string, date: string, client: string, engType: string, riskScore: number, riskLabel: string): string {
   return `
@@ -493,16 +602,16 @@ function renderTOC(data: ReportData): string {
     { id: 'attack-surface', label: 'Attack Surface' },
     { id: 'cve-intelligence', label: 'CVE Intelligence' },
   ]
-  if (data.cveIntelligence.githubSecrets.secrets > 0 || data.cveIntelligence.githubSecrets.sensitiveFiles > 0) {
+  if (hasGithubSecretsSection(data)) {
     dynamicSections.push({ id: 'github-secrets', label: 'GitHub Secrets' })
   }
   if (data.trufflehog.totalFindings > 0) {
     dynamicSections.push({ id: 'trufflehog', label: 'Secret Multiscanner Findings' })
   }
-  if (data.secrets.total > 0) {
+  if (hasSecretsSection(data)) {
     dynamicSections.push({ id: 'secrets', label: 'Secret Detection' })
   }
-  if (data.jsRecon.totalFindings > 0) {
+  if (data.jsRecon.totalFindings > 0 || data.jsRecon.coverage?.recorded) {
     dynamicSections.push({ id: 'js-recon', label: 'JavaScript Reconnaissance' })
   }
   if (data.supplyChain && (data.supplyChain.totalPackages > 0 || data.supplyChain.findings.length > 0)) {
@@ -513,6 +622,9 @@ function renderTOC(data: ReportData): string {
   }
   if (data.vhostSni.totalFindings > 0 || data.vhostSni.ipsTested > 0) {
     dynamicSections.push({ id: 'vhost-sni', label: 'VHost & SNI Enumeration' })
+  }
+  if (data.tlsx && data.tlsx.totalCertificates > 0) {
+    dynamicSections.push({ id: 'tls-certificates', label: 'TLS Certificate Posture' })
   }
   if (data.webCachePoison.totalFindings > 0) {
     dynamicSections.push({ id: 'web-cache-poison', label: 'Web Cache Poisoning' })
@@ -544,15 +656,49 @@ function renderTOC(data: ReportData): string {
 </div>`
 }
 
+const DISPOSITION_BORDER = { reportable: '#16a34a', candidate: '#2563eb', info: '#6b7280' } as const
+
+/**
+ * The report's headline: what is ready to report, what is stuck and why, and
+ * what has no impact. Candidates are grouped by their blocker, the largest
+ * first, so the reader sees what work would turn them into findings.
+ */
+function renderDispositionSummary(d: DispositionSummary): string {
+  const shown = ['reportable', 'candidate', 'info'] as const
+  const cards = shown.map(k =>
+    `<div class="metric-card-sm" style="border-left:3px solid ${DISPOSITION_BORDER[k]}" title="${esc(DISPOSITION_MEANINGS[k])}">` +
+    `<div class="metric-value-sm" data-testid="disposition-${k}">${d[k]}</div>` +
+    `<div class="metric-label-sm">${DISPOSITION_LABELS[k]}</div></div>`).join('')
+  const legend = shown.map(k => `${DISPOSITION_LABELS[k]}: ${DISPOSITION_MEANINGS[k]}`).join(' ')
+  const { top, otherCount, otherBlockers } = topBlockers(d.blockers)
+  const rows = top.map(b => `<tr><td>${esc(b.blocker)}</td><td>${b.count}</td></tr>`).join('') +
+    (otherBlockers > 0
+      ? `<tr><td>${otherBlockers} other blocker${otherBlockers === 1 ? '' : 's'}</td><td>${otherCount}</td></tr>`
+      : '')
+  return `
+  <div data-testid="disposition-summary" style="margin-bottom:12px">
+    <h3 style="margin-top:8px">Can it go in this report?</h3>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${cards}</div>
+    <p style="font-size:11px;color:#6b7280;margin:6px 0">${esc(legend)}</p>
+    ${d.candidate > 0 && rows ? `<table class="data-table">
+      <thead><tr><th>Candidates by blocker</th><th>Count</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>` : ''}
+  </div>`
+}
+
 function renderExecutiveSummary(data: ReportData, narrative?: string): string {
   const m = data.metrics
+  // Unreadable or older data keeps the old headline rather than printing zeros.
+  const disposition = data.disposition ?? null
   return `
 <div class="page-break"></div>
 <div class="section" id="executive-summary">
   <h2 class="section-title">1. Executive Summary</h2>
   ${narrative ? `<div class="narrative">${esc(narrative)}</div>` : ''}
+  ${disposition ? renderDispositionSummary(disposition) : ''}
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-    <div class="metric-card-sm" style="border-left:3px solid #6366f1"><div class="metric-value-sm">${m.totalCves + m.totalVulnerabilities}</div><div class="metric-label-sm">Total Findings</div></div>
+    ${disposition ? '' : `<div class="metric-card-sm" style="border-left:3px solid #6366f1"><div class="metric-value-sm">${m.totalCves + m.totalVulnerabilities}</div><div class="metric-label-sm">Total Findings</div></div>`}
     <div class="metric-card-sm" style="border-left:3px solid ${riskScoreColor(m.riskScore)}"><div class="metric-value-sm">${riskScoreBadge(m.riskScore, m.riskLabel)}</div><div class="metric-label-sm">Risk Score</div></div>
     <div class="metric-card-sm"><div class="metric-value-sm">${m.exploitableCount}</div><div class="metric-label-sm">Confirmed Exploits</div></div>
     <div class="metric-card-sm"><div class="metric-value-sm">${m.cvssAverage}</div><div class="metric-label-sm">Avg CVSS</div></div>
@@ -572,7 +718,7 @@ function renderExecutiveSummary(data: ReportData, narrative?: string): string {
       </div>
     </div>
     <div>
-      <h3 style="margin-top:8px">Other Vulnerabilities (${m.totalVulnerabilities})</h3>
+      <h3 style="margin-top:8px">Other Vulnerabilities (${m.totalVulnerabilities}) · ${SCANNER_SEVERITY_LABEL}</h3>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <div class="metric-card-sm" style="border-left:3px solid #dc2626"><div class="metric-value-sm">${m.criticalCount}</div><div class="metric-label-sm">Critical</div></div>
         <div class="metric-card-sm" style="border-left:3px solid #ea580c"><div class="metric-value-sm">${m.highCount}</div><div class="metric-label-sm">High</div></div>
@@ -585,16 +731,36 @@ function renderExecutiveSummary(data: ReportData, narrative?: string): string {
 </div>`
 }
 
-function renderScope(data: ReportData, narrative?: string): string {
+/** The empty Scanned-hostnames cell, which must not read as "nothing exists":
+ *  IP only never looks a name up, and the other modes record what they find in
+ *  the Recorded column. */
+function scannedEmptyText(mode: string, recordedCount: number): string {
+  if (mode === 'ip_only') return 'IP only: hostnames not looked up'
+  return recordedCount > 0 ? 'None scanned' : 'No hostname found'
+}
+
+/** The hostname mode in the client's words, with what the graph holds. */
+function hostnamePolicyLine(mode: string, totals: { recorded: number; scanned: number } | undefined): string {
+  const label = esc(ipHostnameModeLabel(mode))
+  if (mode === 'ip_only') return `${label} (hostnames not looked up)`
+  return totals ? `${label} · ${totals.recorded} recorded, ${totals.scanned} scanned` : label
+}
+
+export function renderScope(data: ReportData, narrative?: string): string {
   const { project, graphOverview } = data
-  const p = project as any
+  const p = project
   const isIpMode = p.ipMode === true
   const isBatchMode = p.domainBatchMode === true
+  const hostnameMode = ipHostnameModeOf(p.ipHostnameMode)
 
   // Rules of Engagement
   let roeTable = ''
-  if (p.roeClientName || p.roeEngagementType) {
+  const provenance = data.roeProvenance
+  if (p.roeClientName || p.roeEngagementType || provenance) {
     const rows: string[] = []
+    if (provenance?.documentName) {
+      rows.push(`<tr><td>Document</td><td>${esc(provenance.documentName)}${provenance.appliedAt ? ` (applied ${esc(formatDate(provenance.appliedAt))})` : ''}</td></tr>`)
+    }
     if (p.roeClientName) rows.push(`<tr><td>Client</td><td>${esc(p.roeClientName)}</td></tr>`)
     if (p.roeClientContactName) rows.push(`<tr><td>Client Contact</td><td>${esc(p.roeClientContactName)} ${p.roeClientContactEmail ? `(${esc(p.roeClientContactEmail)})` : ''}</td></tr>`)
     if (p.roeEngagementType) rows.push(`<tr><td>Engagement Type</td><td>${esc(p.roeEngagementType.replace(/_/g, ' '))}</td></tr>`)
@@ -603,7 +769,12 @@ function renderScope(data: ReportData, narrative?: string): string {
     if (p.roeExcludedHosts?.length) rows.push(`<tr><td>Excluded Hosts</td><td>${esc(p.roeExcludedHosts.join(', '))}</td></tr>`)
     if (p.roeForbiddenCategories?.length) rows.push(`<tr><td>Forbidden Categories</td><td>${esc(p.roeForbiddenCategories.join(', '))}</td></tr>`)
     if (p.roeComplianceFrameworks?.length) rows.push(`<tr><td>Compliance Frameworks</td><td>${esc(p.roeComplianceFrameworks.join(', '))}</td></tr>`)
-    roeTable = `<h3>Rules of Engagement</h3><table class="data-table"><tbody>${rows.join('')}</tbody></table>`
+    // The rows above are the CURRENT terms. A RoE applied after the newest scan
+    // is not the one those scans ran under, and the reader has to be told.
+    const changedAfterScans = provenance?.appliedAfterNewestScan
+      ? `<p style="border-left:3px solid #d97706;padding:6px 10px;background:#fffbeb"><strong>Note:</strong> these Rules of Engagement were applied on ${esc(formatDate(provenance.appliedAt!))}, after the newest scan in this report (${esc(formatDate(provenance.newestScanAt!))}). The scans ran under the previous document, which is kept in the project's RoE history.</p>`
+      : ''
+    roeTable = `<h3>Rules of Engagement</h3><table class="data-table"><tbody>${rows.join('')}</tbody></table>${changedAfterScans}`
   }
 
   // Subdomain Resolution Map (domain mode)
@@ -617,7 +788,11 @@ function renderScope(data: ReportData, narrative?: string): string {
               const cdn = ip.isCdn && ip.cdnName
                 ? ` <span style="display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;background:#dbeafe;color:#1d4ed8">${esc(ip.cdnName)}</span>`
                 : ''
-              return `${esc(ip.address)}${cdn}`
+              // An unknown or missing tag says nothing worth a client's attention here.
+              const owner = ip.ownership === 'shared_edge' || ip.ownership === 'dedicated'
+                ? ` <span style="color:#6b7280;font-size:10px">${esc(ownershipLabel(ip.ownership).toLowerCase())}</span>`
+                : ''
+              return `${esc(ip.address)}${cdn}${owner}`
             }).join('<br/>')
           : '<span style="color:#9ca3af;font-style:italic">Unresolved</span>'
         const ports = m.ips.length > 0 ? String(m.openPorts) : '<span style="color:#9ca3af">-</span>'
@@ -633,22 +808,30 @@ function renderScope(data: ReportData, narrative?: string): string {
       mappingTable = `<h3>Subdomain Resolution Map</h3><p style="color:#6b7280;font-style:italic">No subdomains discovered.</p>`
     }
   } else {
-    // IP Target Map (IP mode)
+    // IP Target Map (IP mode). Hostnames are the names scanned on the IP under
+    // the current policy (reportData drops placeholders and out-of-policy names);
+    // names only recorded there are a count and a sample, never a target.
     const mappings = graphOverview.ipMappings || []
     if (mappings.length > 0) {
       const rows = mappings.map(m => {
+        const recordedCount = m.recordedCount ?? 0
+        const recordedSample = m.recordedSample ?? []
         const hostnames = m.hostnames.length > 0
           ? m.hostnames.map(h => esc(h)).join('<br/>')
-          : '<span style="color:#9ca3af;font-style:italic">No reverse DNS</span>'
+          : `<span style="color:#9ca3af;font-style:italic">${scannedEmptyText(hostnameMode, recordedCount)}</span>`
+        const recorded = recordedCount > 0
+          ? `${recordedCount}: ${recordedSample.map(h => esc(h)).join(', ')}`
+            + (recordedCount > recordedSample.length ? ` and ${recordedCount - recordedSample.length} more` : '')
+          : '<span style="color:#9ca3af">-</span>'
         const cdn = m.isCdn && m.cdnName
           ? `<span style="display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;background:#dbeafe;color:#1d4ed8">${esc(m.cdnName)}</span>`
           : '<span style="color:#9ca3af">-</span>'
-        return `<tr><td>${esc(m.ip)}</td><td>${esc(m.version || '')}</td><td>${hostnames}</td><td>${cdn}</td><td>${m.openPorts}</td></tr>`
+        return `<tr><td>${esc(m.ip)}</td><td>${esc(m.version || '')}</td><td>${hostnames}</td><td>${recorded}</td><td>${cdn}</td><td>${esc(ownershipLabel(m.ownership))}</td><td>${m.openPorts}</td></tr>`
       }).join('')
       mappingTable = `
   <h3>IP Target Map</h3>
   <table class="data-table">
-    <thead><tr><th>IP Address</th><th>Version</th><th>Hostnames</th><th>CDN</th><th>Open Ports</th></tr></thead>
+    <thead><tr><th>IP Address</th><th>Version</th><th>Scanned hostnames</th><th>Recorded hostnames</th><th>CDN</th><th>Ownership</th><th>Open Ports</th></tr></thead>
     <tbody>${rows}</tbody>
   </table>`
     } else {
@@ -656,19 +839,29 @@ function renderScope(data: ReportData, narrative?: string): string {
     }
   }
 
-  // Target info row. A Domain-batch project has NO targetDomain: its scope is the
-  // derived group roots, so without this branch the client-facing deliverable
-  // would state its scope as "N/A".
-  const batchRoots: string[] = isBatchMode
-    ? ((project.domainBatchGroups as Array<{ rootDomain?: string }> | null) || [])
-        .map(g => String(g?.rootDomain || '')).filter(Boolean)
-    : []
+  // Target rows: one per scope group. A Domain-batch project has NO targetDomain,
+  // and an enumerated group and a listed one differ in what was scanned, so each
+  // group is stated with its mode in the document the client reads.
+  const groups = isIpMode ? [] : reportScopeGroups(project)
+  const groupRows = groups
+    .map((g, i) => `<tr><td>Scope group ${i + 1}</td><td>${esc(groupLabel(g))}</td></tr>`)
+    .join('')
 
   const targetRow = isIpMode
     ? `<tr><td>Target IPs / CIDRs</td><td>${esc((project.targetIps || []).join(', ') || 'N/A')}</td></tr>`
+      + `<tr><td>${IP_HOSTNAME_SECTION_LABEL}</td><td>${hostnamePolicyLine(hostnameMode, graphOverview.ipHostnames)}</td></tr>`
     : isBatchMode
-      ? `<tr><td>Target Domains (batch)</td><td>${esc(batchRoots.join(', ') || 'N/A')}</td></tr>`
+      ? `<tr><td>Target scope (batch)</td><td>${esc(scopeSummary(groups) || 'N/A')}</td></tr>${groupRows}`
       : `<tr><td>Target Domain</td><td>${esc(project.targetDomain || 'N/A')}</td></tr>`
+        + (groups.length ? `<tr><td>Scope</td><td>${esc(groupLabel(groups[0]))}</td></tr>` : '')
+
+  // Multi mutes are inside the people's count (P9) but were confirmed in bulk
+  // from AI suggestions, so they are never worded as reviewed one by one.
+  const byMultiMute = graphOverview.suppressedByMultiMute ?? 0
+  const reviewedOneByOne = Math.max(0, (graphOverview.suppressedByPeople ?? 0) - byMultiMute)
+  // An AI review alone never removes a finding (it reads target-controlled
+  // text), so its line says the finding is still counted.
+  const judged = graphOverview.judged
 
   return `
 <div class="page-break"></div>
@@ -681,8 +874,8 @@ function renderScope(data: ReportData, narrative?: string): string {
     <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.subdomainStats.total}</div><div class="metric-label-sm">Subdomains</div></div>
     <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.infrastructureStats.totalIps}</div><div class="metric-label-sm">Unique IPs</div></div>
     <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.endpointCoverage.baseUrls}</div><div class="metric-label-sm">Base URLs</div></div>
-    <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.endpointCoverage.endpoints}</div><div class="metric-label-sm">Endpoints</div></div>
-    <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.endpointCoverage.parameters}</div><div class="metric-label-sm">Parameters</div></div>
+    <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.endpointCoverage.endpoints}</div><div class="metric-label-sm">Endpoints${declaredLabel(graphOverview.endpointCoverage.declaredEndpoints)}</div></div>
+    <div class="metric-card-sm"><div class="metric-value-sm">${graphOverview.endpointCoverage.parameters}</div><div class="metric-label-sm">Parameters${declaredLabel(graphOverview.endpointCoverage.declaredParameters)}</div></div>
   </div>
 
   <h3>Target Information</h3>
@@ -702,8 +895,32 @@ function renderScope(data: ReportData, narrative?: string): string {
       <tr><td>Base URLs</td><td>${graphOverview.endpointCoverage.baseUrls}</td></tr>
       <tr><td>Endpoints</td><td>${graphOverview.endpointCoverage.endpoints}</td></tr>
       <tr><td>Parameters</td><td>${graphOverview.endpointCoverage.parameters}</td></tr>
-      ${graphOverview.suppressedCount
-        ? `<tr><td>Suppressed as noise</td><td>${graphOverview.suppressedCount} finding(s) reviewed and excluded from this report</td></tr>`
+      ${reviewedOneByOne
+        ? `<tr><td>Suppressed as noise</td><td>${reviewedOneByOne} finding(s) reviewed and excluded from this report</td></tr>`
+        : ''}
+      ${byMultiMute
+        ? `<tr><td>Suppressed in bulk</td><td>${byMultiMute} finding(s) excluded by a person in bulk from AI-suggested groups (Multi mute), not reviewed one by one</td></tr>`
+        : ''}
+      ${graphOverview.suppressedByAgents
+        ? `<tr><td>Suppressed by agents</td><td>${graphOverview.suppressedByAgents} finding(s) hidden by an automated agent through the MCP server, not reviewed by a person</td></tr>`
+        : ''}
+      ${graphOverview.suppressedByRules
+        ? `<tr><td>Suppressed by mute rules</td><td>${graphOverview.suppressedByRules} finding(s) excluded by rule, not reviewed one by one${
+            graphOverview.suppressedRules.length
+              ? ` (${graphOverview.suppressedRules.map(r => `${esc(r.name)}: ${r.count}`).join('; ')})`
+              : ''}</td></tr>`
+        : ''}
+      ${judged?.personFalsePositive
+        ? `<tr><td>Judged false positive by a person</td><td>${judged.personFalsePositive} finding(s) excluded from this report</td></tr>`
+        : ''}
+      ${judged?.personDuplicate
+        ? `<tr><td>Marked by a person as the same as another finding</td><td>${judged.personDuplicate} finding(s) of the RedAmon agent excluded from this report; the finding each names is counted</td></tr>`
+        : ''}
+      ${judged?.resolved
+        ? `<tr><td>Resolved (fixed, gone, inactive)</td><td>${judged.resolved} finding(s) excluded from this report</td></tr>`
+        : ''}
+      ${judged?.aiFlagged
+        ? `<tr><td>Flagged as likely false positive by AI review</td><td>${judged.aiFlagged} finding(s), still counted in this report</td></tr>`
         : ''}
     </tbody>
   </table>
@@ -751,7 +968,8 @@ function renderRiskSummary(data: ReportData, narrative?: string): string {
       </table>` : ''}
     </div>
     <div>
-      <h3>Other Vulnerabilities Severity Distribution</h3>
+      <h3>${SCANNER_SEVERITY_LABEL}</h3>
+      <p style="font-size:11px;color:#6b7280;margin:0 0 6px">Other vulnerabilities that are reportable or candidates. Findings with no impact are left out.</p>
       <table class="data-table">
         <thead><tr><th>Severity</th><th>Count</th><th>%</th></tr></thead>
         <tbody>${sevRows}</tbody>
@@ -794,17 +1012,16 @@ function renderFindings(data: ReportData, narrative?: string): string {
         const fields: string[] = []
         if (r.category) fields.push(`<tr><td>Category</td><td>${esc(r.category)}</td></tr>`)
         if (rx.affectedAssets) {
-          const assets = rx.affectedAssets as Array<Record<string, unknown>>
-          if (Array.isArray(assets) && assets.length > 0) {
-            const assetLines = assets.map(a => {
-              const parts: string[] = []
-              if (a.name) parts.push(String(a.name))
-              if (a.ip) parts.push(String(a.ip))
-              if (a.port) parts.push(`port ${a.port}`)
-              if (a.url) parts.push(String(a.url))
-              return parts.join(', ') || JSON.stringify(a)
+          const assetLines = affectedAssetLabels(rx.affectedAssets)
+          if (assetLines.length > 0) {
+            // A fix item lists at most five hosts; the stored count says how many it covers.
+            const total = affectedAssetTotal({
+              affectedAssets: assetLines,
+              affectedAssetCount: typeof rx.affectedAssetCount === 'number' ? rx.affectedAssetCount : 0,
             })
-            fields.push(`<tr><td>Affected Assets</td><td>${assetLines.map(l => esc(l)).join('<br>')}</td></tr>`)
+            const more = total > assetLines.length
+              ? `<br><span class="muted">${total} hosts, showing ${assetLines.length}</span>` : ''
+            fields.push(`<tr><td>Affected Assets</td><td>${assetLines.map(l => esc(l)).join('<br>')}${more}</td></tr>`)
           }
         }
         if (rx.stepsToReproduce) fields.push(`<tr><td>Steps to Reproduce</td><td><pre class="pre-wrap">${esc(String(rx.stepsToReproduce))}</pre></td></tr>`)
@@ -820,6 +1037,7 @@ function renderFindings(data: ReportData, narrative?: string): string {
             <span class="finding-num">${findingNum}.</span>
             ${sevBadge(sev)}
             <span class="finding-title">${esc(r.title)}</span>
+            ${isAgentVerified({ groupKey: typeof rx.groupKey === 'string' ? rx.groupKey : null }) ? AGENT_VERIFIED_BADGE : ''}
             ${statusBadge}
           </div>
           ${r.description ? `<p class="finding-desc">${esc(r.description)}</p>` : ''}
@@ -851,15 +1069,17 @@ function renderVulnerabilityDetails(data: ReportData): string {
 </div>`
   }
 
-  // Group by source
+  // Group by source; the agent's own findings get their own subsection, first.
+  const agentItems = findings.filter(isAgentFinding)
   const bySource: Record<string, VulnFinding[]> = {}
   for (const f of findings) {
+    if (isAgentFinding(f)) continue
     const src = f.findingSource || 'Unknown'
     if (!bySource[src]) bySource[src] = []
     bySource[src].push(f)
   }
 
-  const sourceSections = Object.entries(bySource).map(([source, items]) => {
+  const sourceSections = (agentItems.length ? renderAgentFindings(agentItems) : '') + Object.entries(bySource).map(([source, items]) => {
     const rows = items.slice(0, 50).map(f => `
       <tr>
         <td>${esc(f.name)}</td>
@@ -885,6 +1105,52 @@ function renderVulnerabilityDetails(data: ReportData): string {
   <p>Total vulnerability nodes: <strong>${findings.length}</strong></p>
   ${sourceSections}
 </div>`
+}
+
+/** "id (POST)": the parameter the agent named, never its value, with the method it used. */
+function agentParameterCell(f: VulnFinding): string {
+  const param = f.agentParameter || f.paramName
+  if (!param) return '-'
+  return f.agentHttpMethod ? `${param} (${f.agentHttpMethod})` : param
+}
+
+/** White-box only: where the agent placed the flaw in the attached source, and a code-only basis said plainly. */
+function agentCodeCell(f: VulnFinding): string {
+  const codeOnly = f.agentEvidenceBasis === 'code' ? 'Source code only, never tested live. ' : ''
+  const locations = f.agentCodeLocations ?? []
+  if (locations.length === 0) return codeOnly.trim() || '-'
+  return codeOnly + codeLocationsLine(locations, 3)
+}
+
+/**
+ * Section 5's RedAmon agent subsection: a subsection, not a numbered section,
+ * so Sections 5-7 keep their numbers. Name, severity, status, target, weakness
+ * and parameter only: no evidence text and no step content, so a report that
+ * holds agent findings needs no raw-data access to open. A white-box session's
+ * findings add where the code places them (file and line, never code); the
+ * column appears only when one does, so a black-box report is unchanged.
+ */
+function renderAgentFindings(items: VulnFinding[]): string {
+  const shown = items.slice(0, 50)
+  const withCode = shown.some(f => (f.agentCodeLocations?.length ?? 0) > 0 || f.agentEvidenceBasis === 'code')
+  const rows = shown.map(f => `
+      <tr>
+        <td>${esc(f.name)}</td>
+        <td>${sevBadge(f.severity)}</td>
+        <td>${agentStatusBadge(agentFindingStatus(f))}</td>
+        <td>${esc(agentFindingTarget(f) || '-')}</td>
+        <td>${esc(f.category || '-')}</td>
+        <td>${esc(agentParameterCell(f))}</td>${withCode ? `
+        <td>${esc(agentCodeCell(f))}</td>` : ''}
+      </tr>`).join('')
+  return `
+    <h3 id="agent-verified">${AGENT_FINDING_SOURCE} (${items.length})</h3>
+    <p class="muted">Weaknesses the RedAmon agent recorded from tests it ran in chat sessions. A Candidate is the agent's claim alone: nothing has demonstrated it and no person has confirmed it, so verify it before acting on it. The status words are defined in Appendix D.</p>
+    <table class="data-table">
+      <thead><tr><th>Name</th><th>Severity</th><th>Status</th><th>Target</th><th>Weakness</th><th>Parameter</th>${withCode ? '<th>Root cause in code</th>' : ''}</tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${items.length > 50 ? `<p class="muted">Showing 50 of ${items.length}.</p>` : ''}`
 }
 
 function renderAttackSurface(data: ReportData, narrative?: string): string {
@@ -980,9 +1246,13 @@ function renderAttackSurface(data: ReportData, narrative?: string): string {
 
   ${attackSurface.endpointCategories.length > 0 ? `
   <h3>Endpoint Categories</h3>
+  ${observedVsDeclared(
+    attackSurface.endpointCategories.reduce((s, c) => s + c.count, 0),
+    attackSurface.endpointCategories.reduce((s, c) => s + (c.declared ?? 0), 0),
+    'endpoints')}
   <table class="data-table">
-    <thead><tr><th>Category</th><th>Count</th></tr></thead>
-    <tbody>${attackSurface.endpointCategories.map(c => `<tr><td>${esc(c.category)}</td><td>${c.count}</td></tr>`).join('')}</tbody>
+    <thead><tr><th>Category</th><th>Observed</th><th>Declared</th></tr></thead>
+    <tbody>${attackSurface.endpointCategories.map(c => `<tr><td>${esc(c.category)}</td><td>${c.count}</td><td>${c.declared ?? 0}</td></tr>`).join('')}</tbody>
   </table>` : ''}
 
   ${renderInjectableBreakdown(data)}
@@ -991,7 +1261,10 @@ function renderAttackSurface(data: ReportData, narrative?: string): string {
 
 function renderCveIntelligence(data: ReportData): string {
   const { cveChains, exploits } = data.cveIntelligence
-  if (cveChains.length === 0 && exploits.length === 0) {
+  // A CVE the agent itself demonstrated on the target is exploited as surely as a GVM active check's.
+  const agentExploited = data.vulnerabilities.findings
+    .filter(f => isAgentFinding(f) && f.agentProven === true && (f.cveIds?.length ?? 0) > 0)
+  if (cveChains.length === 0 && exploits.length === 0 && agentExploited.length === 0) {
     return `
 <div class="page-break"></div>
 <div class="section" id="cve-intelligence">
@@ -1040,6 +1313,16 @@ function renderCveIntelligence(data: ReportData): string {
       <td>${esc(e.targetIp || '-')}${e.targetPort ? `:${e.targetPort}` : ''}</td>
       <td>${e.cisaKev ? '<span style="color:#dc2626;font-weight:600">YES</span>' : 'No'}</td>
       <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '-'}</td>
+      <td>GVM</td>
+    </tr>`).join('') + agentExploited.map(f => `
+    <tr style="background:${sevBg(f.severity)}">
+      <td>${esc(f.name)}</td>
+      <td>${sevBadge(f.severity)}</td>
+      <td>${f.cvssScore != null ? f.cvssScore.toFixed(1) : '-'}</td>
+      <td>${esc(agentFindingTarget(f) || '-')}</td>
+      <td>-</td>
+      <td>${(f.cveIds ?? []).map(id => esc(id)).join(', ')}</td>
+      <td>${AGENT_FINDING_SOURCE}</td>
     </tr>`).join('')
 
   return `
@@ -1066,17 +1349,25 @@ function renderCveIntelligence(data: ReportData): string {
   ${renderAttackFlowChains(data)}
 
   ${exploitRows ? `
-  <h3>Confirmed Exploits (${exploits.length})</h3>
+  <h3>Confirmed Exploits (${exploits.length + agentExploited.length})</h3>
   <table class="data-table">
-    <thead><tr><th>Name</th><th>Severity</th><th>CVSS</th><th>Target</th><th>CISA KEV</th><th>CVEs</th></tr></thead>
+    <thead><tr><th>Name</th><th>Severity</th><th>CVSS</th><th>Target</th><th>CISA KEV</th><th>CVEs</th><th>Source</th></tr></thead>
     <tbody>${exploitRows}</tbody>
   </table>` : ''}
 </div>`
 }
 
+function hasGithubSecretsSection(data: ReportData): boolean {
+  const gh = data.cveIntelligence.githubSecrets
+  return gh.secrets > 0 || gh.sensitiveFiles > 0 || (gh.publicClientKeys ?? 0) > 0
+}
+
 function renderGithubSecrets(data: ReportData): string {
   const gh = data.cveIntelligence.githubSecrets
-  if (gh.secrets === 0 && gh.sensitiveFiles === 0) return ''
+  if (!hasGithubSecretsSection(data)) return ''
+  const publicRow = (gh.publicClientKeys ?? 0) > 0
+    ? `\n      <tr><td>Expected-public client keys (not counted)</td><td>${gh.publicClientKeys}</td></tr>`
+    : ''
 
   return `
 <div class="page-break"></div>
@@ -1089,7 +1380,7 @@ function renderGithubSecrets(data: ReportData): string {
     <tbody>
       <tr><td>Repositories Analyzed</td><td>${gh.repos}</td></tr>
       <tr><td>Secrets Found</td><td style="color:#dc2626;font-weight:600">${gh.secrets}</td></tr>
-      <tr><td>Sensitive Files</td><td style="color:#ea580c;font-weight:600">${gh.sensitiveFiles}</td></tr>
+      <tr><td>Sensitive Files</td><td style="color:#ea580c;font-weight:600">${gh.sensitiveFiles}</td></tr>${publicRow}
     </tbody>
   </table>
 </div>`
@@ -1100,6 +1391,8 @@ function renderGithubSecrets(data: ReportData): string {
  *  whoever reads this report, and merging them would overstate the assurance. */
 const TH_VALIDATION_LABEL: Record<string, { text: string; color: string; weight: string }> = {
   validated: { text: 'LIVE', color: '#dc2626', weight: '600' },
+  rejected: { text: 'Not live', color: '#6b7280', weight: '400' },
+  // Written before `rejected` existed, for the same verdict.
   unvalidated: { text: 'Not live', color: '#6b7280', weight: '400' },
   verify_error: { text: 'Verify failed', color: '#d97706', weight: '500' },
   unverified: { text: 'Not checked', color: '#d97706', weight: '400' },
@@ -1165,9 +1458,33 @@ function renderTrufflehog(data: ReportData): string {
 </div>`
 }
 
+function hasSecretsSection(data: ReportData): boolean {
+  return data.secrets.total > 0 || (data.secrets.publicClientKeys?.total ?? 0) > 0
+}
+
+/** Keys that are public by design (a browser key, a DSN, a publishable key):
+ *  named, but never counted with the exposed secrets. */
+function renderPublicClientKeys(sec: ReportData['secrets']): string {
+  const pub = sec.publicClientKeys
+  if (!pub || pub.total === 0) return ''
+  const types = pub.byType.map(t => `${esc(t.secretType)}: ${t.count}`).join(', ')
+  return `
+  <p class="muted">Expected-public client keys: ${pub.total} (${types}). These ship to every browser
+    that loads the page by design, so they are not counted above; check that each is restricted
+    to its intended use (an unrestricted Google key can still be billed).</p>`
+}
+
 function renderSecrets(data: ReportData): string {
   const sec = data.secrets
-  if (sec.total === 0) return ''
+  if (!hasSecretsSection(data)) return ''
+  if (sec.total === 0) {
+    return `
+<div class="page-break"></div>
+<div class="section" id="secrets">
+  <h2 class="section-title">Secret Detection</h2>
+  <p>No secret was detected beyond keys that are public by design.</p>${renderPublicClientKeys(sec)}
+</div>`
+  }
 
   const sevRows = sec.bySeverity.map(s => `
     <tr><td>${sevBadge(s.severity)}</td><td>${s.count}</td></tr>`).join('')
@@ -1181,7 +1498,7 @@ function renderSecrets(data: ReportData): string {
       <td>${sevBadge(f.severity)}</td>
       <td>${esc(f.source)}</td>
       <td style="font-family:monospace;font-size:11px">${esc(f.sample || '')}</td>
-      <td>${f.validationStatus ? esc(f.validationStatus) : ''}</td>
+      <td>${f.validationStatus ? esc(validationLabel(f.validationStatus)) : ''}</td>
     </tr>`).join('')
 
   return `
@@ -1190,7 +1507,7 @@ function renderSecrets(data: ReportData): string {
   <h2 class="section-title">Secret Detection</h2>
   <div class="alert alert-critical">
     ${sec.total} secret(s) detected across web resources and JavaScript files.
-  </div>
+  </div>${renderPublicClientKeys(sec)}
   <div class="two-col">
     <div>
       <h3>By Severity</h3>
@@ -1216,9 +1533,45 @@ function renderSecrets(data: ReportData): string {
 </div>`
 }
 
+/**
+ * "JavaScript analysis: 3 hosts analyzed, no findings; 1 host served no
+ * JavaScript; 2 hosts not analyzed (host unreachable)." Zero findings means
+ * something only next to the hosts that were actually read.
+ */
+function jsCoverageSentence(cov: JsReconCoverage, totalFindings: number): string {
+  const hosts = (n: number) => `${n} host${n === 1 ? '' : 's'}`
+  const reasonList = (rs: { reason: string; hosts: number }[], counted: boolean) =>
+    rs.map(r => counted ? `${r.hosts} ${esc(r.reason)}` : esc(r.reason)).join(', ')
+  const parts = [`JavaScript analysis: ${hosts(cov.complete + cov.partial)} analyzed${totalFindings === 0 ? ', no findings' : ''}`]
+  if (cov.partial) {
+    const why = reasonList(cov.partialReasons, false)
+    parts.push(`${cov.partial} only partly${why ? ` (${why})` : ''}`)
+  }
+  if (cov.noInput) parts.push(`${hosts(cov.noInput)} served no JavaScript`)
+  if (cov.failed + cov.notScanned) {
+    const why = [
+      reasonList(cov.failedReasons, true),
+      cov.notScanned ? `${cov.notScanned} never looked at` : '',
+    ].filter(Boolean).join(', ')
+    parts.push(`${hosts(cov.failed + cov.notScanned)} not analyzed${why ? ` (${why})` : ''}`)
+  }
+  return `${parts.join('; ')}.`
+}
+
 function renderJsRecon(data: ReportData): string {
   const js = data.jsRecon
-  if (js.totalFindings === 0) return ''
+  const coverage = js.coverage?.recorded
+    ? `<p style="margin-bottom:12px">${jsCoverageSentence(js.coverage, js.totalFindings)}</p>`
+    : ''
+  if (js.totalFindings === 0) {
+    if (!coverage) return ''
+    return `
+<div class="page-break"></div>
+<div class="section" id="js-recon">
+  <h2 class="section-title">JavaScript Reconnaissance</h2>
+  ${coverage}
+</div>`
+  }
 
   const sevRows = js.bySeverity.map(s => `
     <tr><td>${sevBadge(s.severity)}</td><td>${s.count}</td></tr>`).join('')
@@ -1240,6 +1593,7 @@ function renderJsRecon(data: ReportData): string {
 <div class="section" id="js-recon">
   <h2 class="section-title">JavaScript Reconnaissance</h2>
   <p style="margin-bottom:12px">Deep analysis of JavaScript files revealed ${js.totalFindings} finding(s) across dependency confusion risks, source map exposure, DOM sinks, developer comments, framework detection, and AI/LLM SDK exposure (vendor SDK imports, hard-coded provider API keys, the dangerouslyAllowBrowser opt-in, AI-frontend product markers, and provider base URLs visible in shipped JS chunks).</p>
+  ${coverage}
   <div class="two-col">
     <div>
       <h3>By Severity</h3>
@@ -1465,6 +1819,45 @@ function renderVhostSni(data: ReportData): string {
 </div>`
 }
 
+export function renderTlsx(data: ReportData): string {
+  const t = data.tlsx
+  if (!t || t.totalCertificates === 0) return ''
+
+  const issuerRows = t.topIssuers.map(i => `
+    <tr><td style="font-family:monospace;font-size:11px">${esc(i.issuer)}</td><td>${i.count}</td></tr>`).join('')
+
+  const flag = (on: boolean, label: string, color: string) => on
+    ? `<span style="font-size:9px;padding:1px 4px;border-radius:3px;background:${color};margin-left:3px">${label}</span>` : ''
+
+  const findingRows = t.findings.map(f => {
+    const badges =
+      flag(f.expired, 'expired', 'rgba(220,38,38,0.15);color:#dc2626')
+      + flag(f.selfSigned, 'self-signed', 'rgba(217,119,6,0.15);color:#d97706')
+      + flag(f.mismatched, 'mismatch', 'rgba(217,119,6,0.15);color:#d97706')
+      + flag(f.wildcard, 'wildcard', 'rgba(107,114,128,0.15);color:#6b7280')
+    return `
+    <tr>
+      <td style="font-family:monospace;font-size:11px">${esc(f.subjectCn || '(no CN)')}${badges}</td>
+      <td style="font-family:monospace;font-size:11px">${esc(f.issuer || '-')}</td>
+      <td style="text-align:center">${f.sanCount}</td>
+      <td style="font-family:monospace;font-size:10px">${esc(f.notAfter || '-')}</td>
+      <td style="font-size:10px;color:#6b7280">${esc(f.source || '-')}</td>
+    </tr>`
+  }).join('')
+
+  return `
+<div class="page-break"></div>
+<div class="section" id="tls-certificates">
+  <h2 class="section-title">TLS Certificate Posture</h2>
+  <p style="margin-bottom:12px">Observed <strong>${t.totalCertificates}</strong> TLS certificate(s): <strong>${t.expired}</strong> expired, <strong>${t.expiringSoon}</strong> expiring within 30 days, <strong>${t.selfSigned}</strong> self-signed, <strong>${t.mismatched}</strong> hostname-mismatched, <strong>${t.wildcard}</strong> wildcard.</p>
+  ${issuerRows ? `<h3 style="font-size:13px;margin:10px 0 4px">Top Issuers</h3>
+  <table class="data-table"><thead><tr><th>Issuer</th><th>Certificates</th></tr></thead><tbody>${issuerRows}</tbody></table>` : ''}
+  ${findingRows ? `<h3 style="font-size:13px;margin:14px 0 4px">Certificates</h3>
+  <table class="data-table"><thead><tr><th>Subject CN</th><th>Issuer</th><th>SANs</th><th>Expires</th><th>Source</th></tr></thead><tbody>${findingRows}</tbody></table>
+  ${t.findings.length >= 50 ? '<p class="muted">Showing first 50 certificates (posture problems first).</p>' : ''}` : ''}
+</div>`
+}
+
 function renderWebCachePoison(data: ReportData): string {
   const wc = data.webCachePoison
   if (wc.totalFindings === 0) return ''
@@ -1682,6 +2075,29 @@ function renderOtx(data: ReportData): string {
 </div>`
 }
 
+/** What an exploit success is on the Priority Board as: a standing agent finding, a scanner finding, or one since dismissed or resolved. */
+function boardAsCell(e: ReportData['attackChains']['exploitSuccesses'][number]): string {
+  if (e.boardFinding) return esc(e.boardFinding)
+  if (e.confirms) return '(confirms a scanner finding)'
+  return e.onBoard ? '(dismissed or resolved)' : '-'
+}
+
+/** Why top findings leaves some chain findings out, in the three groups the report counts them in. */
+function chainFindingsOnBoardNote(ac: ReportData['attackChains']): string {
+  const promoted = ac.promotedChainFindings ?? 0
+  const confirming = ac.confirmingChainFindings ?? 0
+  const dismissed = ac.dismissedChainFindings ?? 0
+  const total = promoted + confirming + dismissed
+  if (total === 0) return ''
+  const board = ac.boardFindings ?? 0
+  const parts = [
+    promoted ? `${promoted} recorded as ${board} ${AGENT_FINDING_SOURCE} ${board === 1 ? 'vulnerability' : 'vulnerabilities'} (see Section 5)` : '',
+    confirming ? `${confirming} confirming a scanner finding` : '',
+    dismissed ? `${dismissed} evidencing an agent finding since dismissed or resolved on the board` : '',
+  ].filter(Boolean)
+  return `<p class="muted" data-testid="chain-findings-on-board">${total} ${total === 1 ? 'finding' : 'findings'} from these chains ${total === 1 ? 'is' : 'are'} on the Priority Board and not repeated here: ${parts.join(', ')}.</p>`
+}
+
 function renderAttackChains(data: ReportData): string {
   const { chains, exploitSuccesses, topFindings } = data.attackChains
   if (chains.length === 0) return ''
@@ -1692,6 +2108,7 @@ function renderAttackChains(data: ReportData): string {
       <td><span class="chain-status chain-status-${c.status}">${esc(c.status)}</span></td>
       <td>${c.steps}</td>
       <td>${c.findings}</td>
+      <td>${c.boardFindings ?? 0}</td>
       <td>${c.failures}</td>
     </tr>`).join('')
 
@@ -1702,7 +2119,10 @@ function renderAttackChains(data: ReportData): string {
       <td>${esc(e.attackType || '-')}</td>
       <td>${esc(e.module || '-')}</td>
       <td>${e.cveIds.length > 0 ? e.cveIds.map(id => esc(id)).join(', ') : '-'}</td>
+      <td>${boardAsCell(e)}</td>
     </tr>`).join('')
+
+  const onBoardNote = chainFindingsOnBoardNote(data.attackChains)
 
   const findingRows = topFindings.slice(0, 15).map(f => `
     <tr>
@@ -1719,23 +2139,24 @@ function renderAttackChains(data: ReportData): string {
 
   <h3>Chain Summary (${chains.length})</h3>
   <table class="data-table">
-    <thead><tr><th>Title</th><th>Status</th><th>Steps</th><th>Findings</th><th>Failures</th></tr></thead>
+    <thead><tr><th>Title</th><th>Status</th><th>Steps</th><th>Findings</th><th>Board findings</th><th>Failures</th></tr></thead>
     <tbody>${chainRows}</tbody>
   </table>
 
   ${exploitRows ? `
   <h3>Exploit Successes (${exploitSuccesses.length})</h3>
   <table class="data-table">
-    <thead><tr><th>Title</th><th>Target</th><th>Type</th><th>Module</th><th>CVEs</th></tr></thead>
+    <thead><tr><th>Title</th><th>Target</th><th>Type</th><th>Module</th><th>CVEs</th><th>On the board as</th></tr></thead>
     <tbody>${exploitRows}</tbody>
   </table>` : ''}
 
-  ${findingRows ? `
+  ${findingRows || onBoardNote ? `
   <h3>Top Findings</h3>
-  <table class="data-table">
+  ${onBoardNote}
+  ${findingRows ? `<table class="data-table">
     <thead><tr><th>Title</th><th>Severity</th><th>Type</th><th>Target</th></tr></thead>
     <tbody>${findingRows}</tbody>
-  </table>` : ''}
+  </table>` : ''}` : ''}
 </div>`
 }
 
@@ -1851,8 +2272,9 @@ function renderAppendix(data: ReportData): string {
       <tr><td>Reconnaissance</td><td>Subfinder, HTTPX, Katana, Naabu, GAU</td></tr>
       <tr><td>Vulnerability Scanning</td><td>Nuclei, GreenBone (GVM)</td></tr>
       <tr><td>Exploitation</td><td>Metasploit Framework</td></tr>
+      <tr><td>${AGENT_FINDING_SOURCE}</td><td>Agent-led testing in chat sessions; records the weaknesses it demonstrated or confirmed</td></tr>
       <tr><td>Secret Detection</td><td>GitHub Hunt, Secret Multiscanner, jsluice, JS Recon</td></tr>
-      <tr><td>JS Analysis</td><td>JS Recon (dependency confusion, source maps, DOM sinks)</td></tr>
+      <tr><td>JS Analysis</td><td>JS Recon (secret patterns with optional TruffleHog, dependency confusion, source maps, DOM sinks)</td></tr>
       <tr><td>Threat Intelligence</td><td>AlienVault OTX</td></tr>
       <tr><td>Graph Database</td><td>Neo4j</td></tr>
     </tbody>
@@ -1866,6 +2288,15 @@ function renderAppendix(data: ReportData): string {
       <tr><td>${sevBadge('high')}</td><td>7.0 – 8.9</td><td>Significant risk. Exploitation is feasible and could lead to substantial damage.</td></tr>
       <tr><td>${sevBadge('medium')}</td><td>4.0 – 6.9</td><td>Moderate risk. Exploitation requires specific conditions or user interaction.</td></tr>
       <tr><td>${sevBadge('low')}</td><td>0.1 – 3.9</td><td>Minor risk. Limited impact, difficult to exploit, or informational.</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="finding-status">D. Finding status</h3>
+  <p class="muted">The status of each ${AGENT_FINDING_SOURCE} finding in Section 5.</p>
+  <table class="data-table">
+    <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+    <tbody>
+      ${AGENT_STATUSES.map(s => `<tr><td>${agentStatusBadge(s)}</td><td>${esc(AGENT_STATUS_MEANINGS[s])}</td></tr>`).join('\n      ')}
     </tbody>
   </table>
 </div>`
@@ -2036,9 +2467,14 @@ body {
 .data-table td {
   padding: 7px 12px;
   border-bottom: 1px solid #f1f5f9;
+  color: #0f172a;
   vertical-align: top;
 }
-.data-table tbody tr:hover {
+.data-table tbody tr:nth-child(even) {
+  background: rgba(0, 0, 0, 0.022);
+}
+.data-table tbody tr:hover,
+.data-table tbody tr:nth-child(even):hover {
   background: #f8fafc;
 }
 
@@ -2212,11 +2648,16 @@ h3 {
   .cover { page-break-after: always; }
   .finding-card { page-break-inside: avoid; }
   .data-table tr { page-break-inside: avoid; }
+  /* The header band and the zebra stripe are the table's structure here, not
+     decoration, so they have to survive a print that drops backgrounds. */
+  .data-table th, .data-table tbody tr:nth-child(even) { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   .metric-cards { page-break-inside: avoid; }
   a { color: inherit; text-decoration: none; }
   .narrative { border-left-color: #999; }
   svg { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
-  div[style*="background"] { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  /* The badges are inline spans of white text on a coloured background: with
+     "Background graphics" off (the browser default) they would print white on white. */
+  div[style*="background"], span[style*="background"] { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 }
 
 @page {

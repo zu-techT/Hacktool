@@ -2,13 +2,18 @@
 
 Part of the recon_mixin.py split. Methods pasted unchanged.
 """
+import ipaddress
 import json
 import hashlib
+import re
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs
 
+from graph_db import agent_vulnerability
+from graph_db.coverage_stamps import stamp_base_url_coverage
 from graph_db.cpe_resolver import _is_ip_address
-from graph_db.mixins.recon.scope import build_host_scope, host_in_scope
+from graph_db.mixins.recon.scope import build_host_scope, host_in_scope, org_for_scan_root
+from graph_db.endpoint_paths import normalize_endpoint_path
 
 
 def stable_vuln_id(finding_type: str, url: str, ip_or_host: str = "",
@@ -31,7 +36,157 @@ def stable_vuln_id(finding_type: str, url: str, ip_or_host: str = "",
     return hashlib.sha1(unique_key.encode("utf-8", "replace")).hexdigest()[:12]
 
 
+def _authority_host(parsed) -> str:
+    """A parsed URL's host without its port, case kept; an IPv6 literal unbracketed.
+
+    A plain netloc.split(':') cuts "[2001:db8::1]:8080" to "[2001", which no IP
+    node matches.
+    """
+    netloc = parsed.netloc
+    if netloc.startswith("["):
+        return netloc[1:].partition("]")[0]
+    return netloc.split(":")[0]
+
+
+def _ip_port_key(ip: str, port) -> str:
+    """The id key of a finding scoped to one IP (and port): "ip:port", IPv6 bracketed."""
+    if not port:
+        return ip
+    try:
+        bracket = ipaddress.ip_address(ip).version == 6
+    except ValueError:
+        bracket = False
+    return f"[{ip}]:{port}" if bracket else f"{ip}:{port}"
+
+
+#: Security-check fields with no fixed column of their own, copied onto the
+#: node when the check set them: how a waf_bypass was decided and how sure the
+#: classifier was (triage weighs a finding by them), and a port's service.
+_SECURITY_CHECK_EXTRA_FIELDS = (
+    "detection_method", "waf_confidence", "waf_type", "ai_reasoning", "service",
+    "control_check",
+    # Page Content checks (item 5): the catalog row that matched.
+    "family", "matched", "problem", "provider", "outcome",
+)
+
+#: Words nmap and the fingerprinters put after a product name without making
+#: it another product: "Apache httpd", "Microsoft IIS httpd", "Apache HTTP
+#: Server", "Squid http proxy", "PostgreSQL DB", "Node.js Express framework",
+#: "OpenResty web app server", "Elasticsearch REST API", "Golang net/http
+#: server", "Samba smbd". "rest" counts only as "rest api": "Django REST
+#: framework" is a product of its own, not Django.
+_TECH_DESCRIPTOR_WORDS = (
+    "http", "https", "httpd", "server", "web", "webserver", "daemon", "smtpd",
+    "ftpd", "sshd", "imapd", "pop3d", "smbd", "proxy", "accelerator", "framework",
+    "db", "database", "app", "application", r"rest[\s-]+api", "api", "net",
+)
+
+
+def tech_name_regex(product: str) -> str:
+    """The regex a lower-cased Technology.name must fully match to BE `product`.
+
+    `product` is the CVE lookup's normalised name ("apache", "iis", "openssh").
+    The name must be the product's whole words, optionally behind one vendor
+    word and followed by descriptor words, then anything after "/", ":" or "("
+    (version, distro). So "Apache httpd/2.4.41", "Microsoft IIS httpd/10.0",
+    "Apache Tomcat" (for "tomcat") match, while "phpMyAdmin" (php), "Django"
+    (go), "Preact" (react) and "Apache Tomcat" (apache) do not.
+
+    Only constructs Java and Python read alike, so the Cypher `=~` and
+    tech_matches_cve_product decide the same way.
+    """
+    tokens = [t for t in re.split(r"[\s-]+", str(product or "").strip().lower()) if t]
+    if not tokens:
+        return "(?!)"
+    sep = r"[\s-]+"
+    core = sep.join(re.escape(t) for t in tokens)
+    descriptors = "|".join(_TECH_DESCRIPTOR_WORDS)
+    return rf"(?:[^\s/:(-]+{sep})?{core}(?:{sep}(?:{descriptors}))*(?:\s*[/:(].*)?"
+
+
+def tech_version_regex(version: str) -> str:
+    """The regex a Technology.version must fully match to be `version` in another
+    spelling: "8.2p1", "8.2-1ubuntu" and nmap's dotted qualifiers
+    ("9.4.44.v20210927", "5.3.20.RELEASE", "7.1.1.Final") are the version before
+    them, "10.0" is 10; "8.20" and "8.2.1" are not 8.2."""
+    v = re.sub(r"^[vV]", "", str(version or "").strip())
+    v = re.sub(r"(?:\.0)+$", "", v) or v
+    return rf"[vV]?{re.escape(v)}(?:\.0)*(?:[^0-9.].*|\.[^0-9].*)?"
+
+
+def tech_matches_cve_product(tech_name: str, product: str, *exact_names: str) -> bool:
+    """Python mirror of the writer's Technology name predicate (see tech_name_regex).
+
+    An exact, case-insensitive name match on the product or one of
+    `exact_names` (the lookup key with and without its version) always holds.
+    Otherwise the product must sit inside the name (the CONTAINS guard) AND
+    match as a whole product, so it only ever narrows substring matching.
+    """
+    name = str(tech_name or "").lower()
+    if not name:
+        return False
+    if any(name == str(n).lower() for n in (product, *exact_names) if n):
+        return True
+    p = str(product or "").lower()
+    return bool(p) and p in name and re.fullmatch(tech_name_regex(p), name) is not None
+
+
+def nuclei_cve_ids(cves) -> list:
+    """The CVE ids of a parsed nuclei finding, as the `cves` property stores them.
+
+    parse_nuclei_finding hands `cves` over as {id, cvss, url} maps, and Neo4j
+    stores only primitives and arrays of them: a single map fails the whole
+    Vulnerability write, and the per-finding `except` turns that into a silently
+    missing finding. Only the id is kept; the score is already `cvss_score` and
+    the url is built from the id.
+    """
+    ids = []
+    for cve in cves or []:
+        cve_id = cve.get("id") if isinstance(cve, dict) else cve
+        if isinstance(cve_id, str) and cve_id and cve_id not in ids:
+            ids.append(cve_id)
+    return ids
+
+
+_CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
+
+
+def canonical_cve_id(value) -> str:
+    """`value` as an upper-case CVE id, or "" when it is not exactly one.
+
+    CVE is a global node every tenant shares, and a nuclei template's
+    classification is free text: only a well-formed id may name one.
+    """
+    text = value.strip().upper() if isinstance(value, str) else ""
+    return text if _CVE_ID.match(text) else ""
+
+
+def _cvss_or_none(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 class VulnMixin:
+    def reanchor_agent_vulnerabilities(self, user_id: str, project_id: str, *,
+                                       unsettled_only: bool = False, roots=None) -> dict:
+        """Re-attach the project's agent findings (`Vulnerability {source: 'agent'}`)
+        to the recon nodes it holds now: one HAS_VULNERABILITY parent each, FOUND_AT
+        and AFFECTS_PARAMETER where the ladder finds them, `host_gone` on the org
+        Domain for a host recon no longer has. Never deletes one.
+
+        Every full recon run deletes the assets they hang off and a version
+        activation rebuilds them all, so recon, the activation, the import and the
+        triage start call this. `unsettled_only` and `roots` narrow it
+        for the triage start and a partial recon; see agent_vulnerability.reanchor.
+        """
+        with self.driver.session() as session:
+            return agent_vulnerability.reanchor(session, user_id, project_id,
+                                                unsettled_only=unsettled_only, roots=roots)
+
     def _find_cwes_with_capec(self, cwe_node: dict, results: list):
         """
         Recursively traverse CWE hierarchy and collect only CWEs that have non-empty related_capec.
@@ -192,6 +347,97 @@ class VulnMixin:
             )
             stats_mitre["rels"] += 1
 
+    def _link_cve_mitre(self, session, cve_id: str, mitre_attack, user_id: str,
+                        project_id: str, stats_mitre: dict):
+        """CVE -[:HAS_CWE]-> MitreData -[:HAS_CAPEC]-> Capec from one CVE's
+        `mitre_attack` (add_mitre.enrich_cve), for the technology lookup's CVEs
+        and nuclei's alike. The CVE node must already exist."""
+        if not isinstance(mitre_attack, dict) or not mitre_attack.get("enriched"):
+            return
+        hierarchies = [mitre_attack.get("cwe_hierarchy"),
+                       *(mitre_attack.get("additional_cwe_hierarchies") or [])]
+        for hierarchy in hierarchies:
+            if not hierarchy:
+                continue
+            cwes_with_capec = []
+            self._find_cwes_with_capec(hierarchy, cwes_with_capec)
+            for cwe_node in cwes_with_capec:
+                self._process_cwe_with_capec(
+                    session, cwe_node, cve_id, user_id, project_id,
+                    stats_mitre=stats_mitre
+                )
+
+    def _link_nuclei_finding_cves(self, session, vuln_id: str, cves, user_id: str,
+                                  project_id: str) -> list:
+        """Link a nuclei finding to the CVEs it cites; returns the linked ids.
+
+        The finding's INCLUDES_CVE edges become exactly these CVEs, so this
+        runs for a finding that cites none too: a template that dropped its
+        CVEs loses their edges. Only edges go; the CVE nodes are shared.
+
+        Only fields the CVE lacks are filled: the NVD lookup (technology_cves)
+        owns cvss and the rest, and may have written them first.
+        """
+        rows = {}
+        for cve in cves or []:
+            cve_id = canonical_cve_id(cve.get("id") if isinstance(cve, dict) else cve)
+            if cve_id and cve_id not in rows:
+                rows[cve_id] = {
+                    "id": cve_id,
+                    "cvss": _cvss_or_none(cve.get("cvss")) if isinstance(cve, dict) else None,
+                    "url": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
+                }
+        session.run(
+            """
+            MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
+            // A template whose classification changed no longer cites that CVE.
+            OPTIONAL MATCH (v)-[stale:INCLUDES_CVE]->(old:CVE)
+            WHERE NOT old.id IN $cve_ids
+            DELETE stale
+            WITH DISTINCT v
+            UNWIND $cves AS row
+            // Global reference node: keyed on its id alone, no tenant stamp.
+            MERGE (c:CVE {id: row.id})
+              ON CREATE SET c.cve_id = row.id, c.name = row.id, c.source = 'nuclei'
+            SET c.cvss = coalesce(c.cvss, row.cvss),
+                c.url = coalesce(c.url, row.url),
+                c.updated_at = datetime()
+            MERGE (v)-[:INCLUDES_CVE]->(c)
+            """,
+            vuln_id=vuln_id, cve_ids=list(rows), cves=list(rows.values()),
+            user_id=user_id, project_id=project_id,
+        )
+        return list(rows)
+
+    def backfill_security_check_domains(self, user_id: str, project_id: str) -> int:
+        """Give older domain-level security_check findings the `domain` they now store.
+
+        SPF, DMARC, DNSSEC and zone-transfer findings name no url, host or
+        IP: their org is their only host field, and the prune deletes one
+        only on an org its check re-checked. One written before the field
+        existed would never match, so it would never be pruned once its
+        record is fixed. The org is the Domain it hangs off, picked the way
+        the writer picks a domain-level finding. Run before the prune. Never
+        writes `updated_at`; idempotent.
+        """
+        with self.driver.session() as session:
+            record = session.run(
+                """
+                MATCH (d:Domain {user_id: $uid, project_id: $pid})-[:HAS_VULNERABILITY]->
+                      (v:Vulnerability {user_id: $uid, project_id: $pid, source: 'security_check'})
+                WHERE v.domain IS NULL AND coalesce(v.url, '') = ''
+                  AND v.matched_ip IS NULL AND v.hostname IS NULL
+                WITH v, min(toLower(d.name)) AS org
+                SET v.domain = org
+                RETURN count(v) AS backfilled
+                """,
+                uid=user_id, pid=project_id,
+            ).single()
+        count = int((record["backfilled"] if record else 0) or 0)
+        if count:
+            print(f"[*][graph-db] Backfilled domain on {count} older DNS security finding(s)")
+        return count
+
     def update_graph_from_vuln_scan(self, recon_data: dict, user_id: str, project_id: str) -> dict:
         """
         Update the Neo4j graph database with vulnerability scan data.
@@ -203,6 +449,9 @@ class VulnMixin:
         - Relationships: BaseURL -[:HAS_ENDPOINT]-> Endpoint -[:HAS_PARAMETER]-> Parameter
         - Relationships: Vulnerability -[:AFFECTS_PARAMETER]-> Parameter, Vulnerability -[:FOUND_AT]-> Endpoint
         - Relationships: BaseURL -[:HAS_VULNERABILITY]-> Vulnerability
+        - Relationships: Vulnerability -[:INCLUDES_CVE]-> CVE for the CVEs a nuclei
+          finding cites, and CVE -[:HAS_CWE]-> MitreData -[:HAS_CAPEC]-> Capec once
+          add_mitre has enriched vuln_scan.all_cves or technology_cves
 
         Args:
             recon_data: The recon JSON data containing vuln_scan results
@@ -245,6 +494,7 @@ class VulnMixin:
             created_endpoints = set()  # (baseurl, path, method)
             created_parameters = set()  # (endpoint_path, param_name, param_position)
             skipped_out_of_scope = 0  # Track skipped URLs
+            nuclei_cves_linked = set()
 
             # Process discovered URLs with parameters (from Katana crawling)
             dast_urls = discovered_urls.get("dast_urls_with_params", [])
@@ -258,7 +508,7 @@ class VulnMixin:
                     # Determine scheme, host, path
                     scheme = parsed.scheme or "http"
                     host = parsed.netloc
-                    path = parsed.path or "/"
+                    path = normalize_endpoint_path(parsed.path or "/")
                     query_string = parsed.query
 
                     # Skip URLs that are not in scan scope (discovered subdomains only)
@@ -286,6 +536,7 @@ class VulnMixin:
                                 e.full_url = $full_url,
                                 e.source = 'katana_crawl',
                                 e.updated_at = datetime()
+                            SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
                             """,
                             path=path, method=method, baseurl=base_url,
                             user_id=user_id, project_id=project_id,
@@ -315,23 +566,22 @@ class VulnMixin:
                     # Parse and create Parameter nodes from query string
                     if query_string:
                         params = parse_qs(query_string, keep_blank_values=True)
-                        for param_name, param_values in params.items():
+                        for param_name in params:
                             param_key = (path, param_name, "query")
                             if param_key not in created_parameters:
-                                sample_value = param_values[0] if param_values else ""
-
+                                # No value: a DAST URL can be an archived one (urlscan's
+                                # are masked, GAU's are raw) and the resource writer owns
+                                # `sample_values` for what a crawler saw (B10, B15).
                                 session.run(
                                     """
                                     MERGE (p:Parameter {name: $name, position: $position, endpoint_path: $endpoint_path, baseurl: $baseurl, user_id: $user_id, project_id: $project_id})
                                     SET p.user_id = $user_id,
                                         p.project_id = $project_id,
-                                        p.sample_value = $sample_value,
-                                        p.is_injectable = false,
+                                        p.is_injectable = coalesce(p.is_injectable, false),
                                         p.updated_at = datetime()
                                     """,
                                     name=param_name, position="query", endpoint_path=path, baseurl=base_url,
                                     user_id=user_id, project_id=project_id,
-                                    sample_value=sample_value
                                 )
                                 stats["parameters_created"] += 1
                                 created_parameters.add(param_key)
@@ -369,15 +619,31 @@ class VulnMixin:
                         raw_info = raw.get("info", {})
                         raw_metadata = raw_info.get("metadata", {})
 
-                        # Generate unique vulnerability ID
+                        # G1: a STABLE id for this finding.
+                        #
+                        # This used to end in `hash(matched_at) % 10000`, and
+                        # Python's builtin hash() is randomised per process
+                        # unless PYTHONHASHSEED is pinned, which it is not here.
+                        # So the same nuclei finding got a different id on every
+                        # single scan: the MERGE missed, a duplicate node was
+                        # created, and the operator's mute, their verdict and
+                        # the AI's cached review all stayed behind on a node
+                        # nothing pointed at any more.
+                        #
+                        # sha1 of the natural key instead: same finding, same
+                        # id, for ever. (sha1 for length, not for security -
+                        # there is nothing to forge here.)
                         template_id = finding.get("template_id", "unknown")
                         matched_at = finding.get("matched_at", "")
                         fuzzing_param = raw.get("fuzzing_parameter", "")
-                        vuln_id = f"{template_id}-{target_host}-{fuzzing_param}-{hash(matched_at) % 10000}"
+                        vuln_id = "nuclei-" + hashlib.sha1(
+                            f"{template_id}|{target_host}|{fuzzing_param}|{matched_at}"
+                            .encode("utf-8", "replace")
+                        ).hexdigest()[:16]
 
                         # Extract path from matched_at URL
                         matched_parsed = urlparse(matched_at)
-                        vuln_path = matched_parsed.path or "/"
+                        vuln_path = normalize_endpoint_path(matched_parsed.path or "/")
                         vuln_scheme = matched_parsed.scheme or "http"
                         vuln_host = matched_parsed.netloc or target_host
 
@@ -408,7 +674,7 @@ class VulnMixin:
 
                             # Classification
                             "cwe_ids": finding.get("cwe_id", []),
-                            "cves": finding.get("cves", []),
+                            "cves": nuclei_cve_ids(finding.get("cves")),
                             "cvss_score": finding.get("cvss_score"),
                             "cvss_metrics": finding.get("cvss_metrics"),
 
@@ -453,7 +719,8 @@ class VulnMixin:
 
                         session.run(
                             """
-                            MERGE (v:Vulnerability {id: $id})
+                            MERGE (v:Vulnerability {id: $id, user_id: $props.user_id,
+                                                    project_id: $props.project_id})
                             SET v += $props,
                                 v.updated_at = datetime()
                             """,
@@ -480,6 +747,7 @@ class VulnMixin:
                                     e.has_parameters = true,
                                     e.source = 'vuln_scan',
                                     e.updated_at = datetime()
+                                SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
                                 """,
                                 path=vuln_path, method=fuzzing_method, baseurl=vuln_base_url,
                                 user_id=user_id, project_id=project_id
@@ -505,7 +773,7 @@ class VulnMixin:
                         # Create relationship: Vulnerability -[:FOUND_AT]-> Endpoint
                         session.run(
                             """
-                            MATCH (v:Vulnerability {id: $vuln_id})
+                            MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                             MATCH (e:Endpoint {path: $path, method: $method, baseurl: $baseurl, user_id: $user_id, project_id: $project_id})
                             MERGE (v)-[:FOUND_AT]->(e)
                             """,
@@ -554,7 +822,7 @@ class VulnMixin:
                             # Create relationship: Vulnerability -[:AFFECTS_PARAMETER]-> Parameter
                             session.run(
                                 """
-                                MATCH (v:Vulnerability {id: $vuln_id})
+                                MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                 MATCH (p:Parameter {name: $param_name, position: $position, endpoint_path: $path, baseurl: $baseurl, user_id: $user_id, project_id: $project_id})
                                 MERGE (v)-[:AFFECTS_PARAMETER]->(p)
                                 """,
@@ -564,8 +832,32 @@ class VulnMixin:
                             )
                             stats["relationships_created"] += 1
 
+                        linked = self._link_nuclei_finding_cves(
+                            session, vuln_id, finding.get("cves"), user_id, project_id)
+                        nuclei_cves_linked.update(linked)
+                        stats["relationships_created"] += len(linked)
+
                     except Exception as e:
                         stats["errors"].append(f"Finding {finding.get('template_id', 'unknown')} processing failed: {e}")
+
+            mitre_stats = {"nodes": 0, "capec": 0, "rels": 0}  # Shared stats for MITRE processing
+
+            # The CWE / CAPEC chain of the CVEs written findings cite, from the
+            # enrichment add_mitre puts on vuln_scan.all_cves. The full pipeline
+            # writes before that enrichment (Group 6 Phase A) and again after it
+            # (Phase B), so the chain lands on the second pass; every write here
+            # is a MERGE, so the repeat duplicates nothing.
+            nuclei_mitre = {}
+            for cve in vuln_scan_data.get("all_cves") or []:
+                cve_id = canonical_cve_id(cve.get("id")) if isinstance(cve, dict) else ""
+                if cve_id in nuclei_cves_linked and cve_id not in nuclei_mitre:
+                    nuclei_mitre[cve_id] = cve.get("mitre_attack")
+            for cve_id, mitre_attack in nuclei_mitre.items():
+                try:
+                    self._link_cve_mitre(session, cve_id, mitre_attack, user_id, project_id,
+                                         mitre_stats)
+                except Exception as e:
+                    stats["errors"].append(f"MITRE data of {cve_id} processing failed: {e}")
 
             # =========================================================================
             # Process technology_cves - CVE, MitreData, and Capec nodes
@@ -574,7 +866,6 @@ class VulnMixin:
             by_technology = technology_cves.get("by_technology", {})
 
             cves_created = 0
-            mitre_stats = {"nodes": 0, "capec": 0, "rels": 0}  # Shared stats for MITRE processing
             cve_relationships_created = 0
 
             for tech_name, tech_data in by_technology.items():
@@ -636,17 +927,28 @@ class VulnMixin:
                         # Matching strategies (in order):
                         # 1. Exact match by clean name (key without version suffix)
                         # 2. Exact match by NVD product name or raw key
-                        # 3. CONTAINS fallback (product name within technology name)
+                        # 3. The product as a whole name inside the technology name
+                        #    (tech_name_regex): "Apache httpd/2.4.41" for "apache",
+                        #    but not "phpMyAdmin" for "php" nor "Apache Tomcat" for
+                        #    "apache". The CONTAINS guard keeps it a narrowing of
+                        #    substring matching: a name without the product never matches.
                         # Version matching:
                         # - First try exact version match
-                        # - Then fallback to version-less match (handles httpx detecting
+                        # - Then fall back to nodes with no version, or the same
+                        #   version spelled differently ("8.2p1" for 8.2) - never a
+                        #   node of another version (handles httpx detecting
                         #   "Apache Tomcat" without version while NVD uses "Apache-Coyote/1.1")
                         name_where = """
                             (toLower(t.name) = toLower($tech_name_clean)
                              OR toLower(t.name) = toLower($tech_product)
                              OR toLower(t.name) = toLower($tech_key)
-                             OR toLower(t.name) CONTAINS toLower($tech_product))
+                             OR (toLower(t.name) CONTAINS toLower($tech_product)
+                                 AND toLower(t.name) =~ $tech_name_regex))
                         """
+                        name_params = dict(
+                            tech_name_clean=tech_name_clean, tech_product=tech_product,
+                            tech_key=tech_name, tech_name_regex=tech_name_regex(tech_product),
+                        )
 
                         matched = 0
 
@@ -660,58 +962,35 @@ class VulnMixin:
                                 MERGE (t)-[:HAS_KNOWN_CVE]->(c)
                                 RETURN count(*) as matched
                                 """,
-                                user_id=user_id, project_id=project_id, tech_name_clean=tech_name_clean,
-                                tech_product=tech_product, tech_key=tech_name,
+                                user_id=user_id, project_id=project_id, **name_params,
                                 tech_version=tech_version, cve_id=cve_id
                             )
                             matched = result.single()["matched"]
 
                         if matched == 0:
-                            # Try 2: name match ignoring version (fallback for version mismatch)
+                            # Try 2: a node whose version is unknown, or this one in another spelling
+                            version_where = ("AND (coalesce(t.version, '') = '' "
+                                             "OR t.version =~ $tech_version_regex)"
+                                             if tech_version else "")
                             result = session.run(
                                 f"""
                                 MATCH (t:Technology {{user_id: $user_id, project_id: $project_id}})
-                                WHERE {name_where}
+                                WHERE {name_where} {version_where}
                                 MATCH (c:CVE {{id: $cve_id}})
                                 MERGE (t)-[:HAS_KNOWN_CVE]->(c)
                                 RETURN count(*) as matched
                                 """,
-                                user_id=user_id, project_id=project_id, tech_name_clean=tech_name_clean,
-                                tech_product=tech_product, tech_key=tech_name, cve_id=cve_id
+                                user_id=user_id, project_id=project_id, **name_params,
+                                tech_version_regex=tech_version_regex(tech_version or ""),
+                                cve_id=cve_id
                             )
                             matched = result.single()["matched"]
 
                         if matched > 0:
                             cve_relationships_created += 1
 
-                        # Process MITRE data if available
-                        mitre_attack = cve.get("mitre_attack", {})
-                        if mitre_attack.get("enriched"):
-                            cwe_hierarchy = mitre_attack.get("cwe_hierarchy")
-
-                            if cwe_hierarchy:
-                                # Find all CWEs that have related_capec (traverse hierarchy)
-                                cwes_with_capec = []
-                                self._find_cwes_with_capec(cwe_hierarchy, cwes_with_capec)
-
-                                # Create MitreData and Capec nodes for each CWE with CAPEC
-                                for cwe_node in cwes_with_capec:
-                                    self._process_cwe_with_capec(
-                                        session, cwe_node, cve_id, user_id, project_id,
-                                        stats_mitre=mitre_stats
-                                    )
-
-                            # Process additional CWE hierarchies if present
-                            additional_hierarchies = mitre_attack.get("additional_cwe_hierarchies", [])
-                            for add_hierarchy in additional_hierarchies:
-                                cwes_with_capec = []
-                                self._find_cwes_with_capec(add_hierarchy, cwes_with_capec)
-
-                                for cwe_node in cwes_with_capec:
-                                    self._process_cwe_with_capec(
-                                        session, cwe_node, cve_id, user_id, project_id,
-                                        stats_mitre=mitre_stats
-                                    )
+                        self._link_cve_mitre(session, cve_id, cve.get("mitre_attack"),
+                                             user_id, project_id, mitre_stats)
 
                     except Exception as e:
                         stats["errors"].append(f"CVE {cve.get('id', 'unknown')} processing failed: {e}")
@@ -719,6 +998,8 @@ class VulnMixin:
             if cves_created > 0:
                 print(f"[+][graph-db] Created {cves_created} CVE nodes")
                 print(f"[+][graph-db] Created {cve_relationships_created} Technology-CVE relationships")
+            if nuclei_cves_linked:
+                print(f"[+][graph-db] Linked {len(nuclei_cves_linked)} CVEs to nuclei findings")
             if mitre_stats["nodes"] > 0:
                 print(f"[+][graph-db] Created {mitre_stats['nodes']} MitreData (CWE) nodes")
             if mitre_stats["capec"] > 0:
@@ -795,7 +1076,8 @@ class VulnMixin:
 
                         session.run(
                             """
-                            MERGE (v:Vulnerability {id: $id})
+                            MERGE (v:Vulnerability {id: $id, user_id: $props.user_id,
+                                                    project_id: $props.project_id})
                             SET v += $props,
                                 v.updated_at = datetime()
                             """,
@@ -818,7 +1100,7 @@ class VulnMixin:
                             session.run(
                                 """
                                 MATCH (i:IP {address: $ip_addr, user_id: $user_id, project_id: $project_id})
-                                MATCH (v:Vulnerability {id: $vuln_id})
+                                MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                 MERGE (i)-[:HAS_VULNERABILITY]->(v)
                                 """,
                                 ip_addr=ip_address, vuln_id=vuln_id,
@@ -834,10 +1116,13 @@ class VulnMixin:
                                 """
                                 MATCH (s:Subdomain {name: $subdomain, user_id: $user_id, project_id: $project_id})
                                 MATCH (i:IP {address: $ip_addr, user_id: $user_id, project_id: $project_id})
-                                MERGE (s)-[:WAF_BYPASS_VIA {
-                                    discovered_at: datetime(),
-                                    evidence: $evidence
-                                }]->(i)
+                                // K12: `datetime()` inside the MERGE pattern is
+                                // part of the KEY, so every run produced a
+                                // different key and a brand-new relationship.
+                                // The timestamp belongs in ON CREATE.
+                                MERGE (s)-[w:WAF_BYPASS_VIA {evidence: $evidence}]->(i)
+                                ON CREATE SET w.discovered_at = datetime()
+                                SET w.last_seen_at = datetime()
                                 """,
                                 subdomain=target_host, ip_addr=ip_address,
                                 evidence=evidence or "",
@@ -858,6 +1143,7 @@ class VulnMixin:
             # =========================================================================
             top_level_security_checks = vuln_scan_data.get("security_checks", {})
             security_findings = top_level_security_checks.get("findings", [])
+            domain_batch = bool((recon_data.get("metadata") or {}).get("domain_batch"))
 
             for finding in security_findings:
                 try:
@@ -875,10 +1161,29 @@ class VulnMixin:
                     missing_header = finding.get("missing_header")
                     port = finding.get("port")
 
+                    # Port/service checks report the scanned host as `ip`, with no
+                    # url, hostname or matched_ip. Keyed on those alone, every IP's
+                    # finding of a type would hash to one unlinked node; key it on
+                    # ip:port and treat the ip as matched_ip (property + IP link).
+                    ip_port_key = ""
+                    if not (url or matched_ip or hostname) and finding.get("ip"):
+                        matched_ip = finding["ip"]
+                        ip_port_key = _ip_port_key(matched_ip, port)
+
                     # Deterministic, tenant-scoped id: converges with
                     # origin_discovery on the same (type, url, ip/host) exposure
                     # within this tenant and survives re-runs.
-                    vuln_id = stable_vuln_id(finding_type, url, matched_ip or hostname or "", user_id, project_id)
+                    # A domain-level finding (SPF, DMARC, DNSSEC, zone transfer)
+                    # has no url, host or ip, so every org of a Domain batch
+                    # would hash to one node; a batch keys it on its org. A
+                    # single-domain project keeps the id its fix items and mute
+                    # exemptions already reference (D-23).
+                    org = (org_for_scan_root(finding.get("domain") or "", recon_data)
+                           if not (url or matched_ip or hostname) else "")
+                    finding_domain = org if domain_batch else ""
+                    vuln_id = stable_vuln_id(finding_type, url,
+                                             ip_port_key or matched_ip or hostname or finding_domain,
+                                             user_id, project_id)
 
                     # Create Vulnerability node
                     vuln_props = {
@@ -891,7 +1196,10 @@ class VulnMixin:
                         "name": name,
                         "description": description,
                         "url": url,
-                        "matched_at": url,
+                        # Recon Delta keys a Vulnerability on template_id/
+                        # matched_at/name; with no url, every IP's port finding
+                        # of a name would share one key without the ip:port.
+                        "matched_at": ip_port_key or url,
                         "is_dast_finding": False,
                     }
 
@@ -899,6 +1207,10 @@ class VulnMixin:
                         vuln_props["matched_ip"] = matched_ip
                     if hostname:
                         vuln_props["hostname"] = hostname
+                    if org:
+                        # The org is a domain-level finding's only host: the
+                        # prune keeps or deletes it by org (_KEEP_HOST_FIELDS).
+                        vuln_props["domain"] = org.strip().lower().rstrip(".")
                     if evidence:
                         vuln_props["evidence"] = evidence
                     if status_code:
@@ -911,12 +1223,18 @@ class VulnMixin:
                         vuln_props["missing_header"] = missing_header
                     if port:
                         vuln_props["port"] = port
+                    for extra in _SECURITY_CHECK_EXTRA_FIELDS:
+                        value = finding.get(extra)
+                        # Primitives only: one map value fails the whole node write.
+                        if isinstance(value, (str, int, float, bool)) and value != "":
+                            vuln_props[extra] = value
 
                     vuln_props = {k: v for k, v in vuln_props.items() if v is not None}
 
                     session.run(
                         """
-                        MERGE (v:Vulnerability {id: $id})
+                        MERGE (v:Vulnerability {id: $id, user_id: $props.user_id,
+                                                project_id: $props.project_id})
                         SET v += $props,
                             v.updated_at = datetime()
                         """,
@@ -935,7 +1253,7 @@ class VulnMixin:
                     # For URL-based findings
                     if url and (url.startswith("http://") or url.startswith("https://")):
                         parsed = urlparse(url)
-                        url_host = parsed.netloc.split(':')[0]  # Remove port if present
+                        url_host = _authority_host(parsed)
                         
                         # If URL host is an IP address, connect to IP node (not BaseURL)
                         # This keeps the vulnerability connected to the existing IP node in the graph
@@ -943,7 +1261,7 @@ class VulnMixin:
                             result = session.run(
                                 """
                                 MATCH (i:IP {address: $address, user_id: $user_id, project_id: $project_id})
-                                MATCH (v:Vulnerability {id: $vuln_id})
+                                MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                 MERGE (i)-[:HAS_VULNERABILITY]->(v)
                                 RETURN count(*) as matched
                                 """,
@@ -958,7 +1276,7 @@ class VulnMixin:
                             result = session.run(
                                 """
                                 MATCH (bu:BaseURL {url: $baseurl, user_id: $user_id, project_id: $project_id})
-                                MATCH (v:Vulnerability {id: $vuln_id})
+                                MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                 MERGE (bu)-[:HAS_VULNERABILITY]->(v)
                                 RETURN count(*) as matched
                                 """,
@@ -972,7 +1290,7 @@ class VulnMixin:
                                 result = session.run(
                                     """
                                     MATCH (s:Subdomain {name: $hostname, user_id: $user_id, project_id: $project_id})
-                                    MATCH (v:Vulnerability {id: $vuln_id})
+                                    MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                     MERGE (s)-[:HAS_VULNERABILITY]->(v)
                                     RETURN count(*) as matched
                                     """,
@@ -983,16 +1301,18 @@ class VulnMixin:
                                     relationship_created = True
                                 else:
                                     # Try Domain
-                                    session.run(
+                                    result = session.run(
                                         """
                                         MATCH (d:Domain {name: $hostname, user_id: $user_id, project_id: $project_id})
-                                        MATCH (v:Vulnerability {id: $vuln_id})
+                                        MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                         MERGE (d)-[:HAS_VULNERABILITY]->(v)
+                                        RETURN count(*) as matched
                                         """,
                                         hostname=url_host, user_id=user_id, project_id=project_id, vuln_id=vuln_id
                                     )
-                                    stats["relationships_created"] += 1
-                                    relationship_created = True
+                                    if result.single()["matched"] > 0:
+                                        stats["relationships_created"] += 1
+                                        relationship_created = True
 
                     # For hostname-only findings (no URL): connect to Subdomain/Domain
                     elif hostname and not relationship_created:
@@ -1000,7 +1320,7 @@ class VulnMixin:
                         result = session.run(
                             """
                             MATCH (s:Subdomain {name: $hostname, user_id: $user_id, project_id: $project_id})
-                            MATCH (v:Vulnerability {id: $vuln_id})
+                            MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                             MERGE (s)-[:HAS_VULNERABILITY]->(v)
                             RETURN count(*) as matched
                             """,
@@ -1011,23 +1331,25 @@ class VulnMixin:
                             relationship_created = True
                         else:
                             # Try Domain node if not a subdomain
-                            session.run(
+                            result = session.run(
                                 """
                                 MATCH (d:Domain {name: $hostname, user_id: $user_id, project_id: $project_id})
-                                MATCH (v:Vulnerability {id: $vuln_id})
+                                MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                 MERGE (d)-[:HAS_VULNERABILITY]->(v)
+                                RETURN count(*) as matched
                                 """,
                                 hostname=hostname, user_id=user_id, project_id=project_id, vuln_id=vuln_id
                             )
-                            stats["relationships_created"] += 1
-                            relationship_created = True
+                            if result.single()["matched"] > 0:
+                                stats["relationships_created"] += 1
+                                relationship_created = True
 
                     # For IP-only findings (no URL, no hostname): connect to IP
                     elif matched_ip and not relationship_created:
                         session.run(
                             """
                             MATCH (i:IP {address: $address, user_id: $user_id, project_id: $project_id})
-                            MATCH (v:Vulnerability {id: $vuln_id})
+                            MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                             MERGE (i)-[:HAS_VULNERABILITY]->(v)
                             """,
                             address=matched_ip, user_id=user_id, project_id=project_id, vuln_id=vuln_id
@@ -1035,14 +1357,17 @@ class VulnMixin:
                         stats["relationships_created"] += 1
                         relationship_created = True
 
-                    # For domain-only findings (e.g., SPF/DMARC missing): connect to Domain
+                    # For domain-only findings (e.g., SPF/DMARC missing): connect to
+                    # the org Domain (the checks run on the org; a legacy file
+                    # names its scan root, which maps to the org).
                     if not relationship_created:
                         finding_domain = finding.get("domain")
                         if finding_domain:
+                            finding_domain = org_for_scan_root(finding_domain, recon_data)
                             result = session.run(
                                 """
                                 MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
-                                MATCH (v:Vulnerability {id: $vuln_id})
+                                MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                 MERGE (d)-[:HAS_VULNERABILITY]->(v)
                                 RETURN count(*) as matched
                                 """,
@@ -1058,9 +1383,12 @@ class VulnMixin:
             if security_checks_created > 0:
                 print(f"[+][graph-db] Created {security_checks_created} SecurityCheck Vulnerability nodes")
 
-            # Update Domain node with vuln_scan metadata
+            # Update the org Domain node with vuln_scan metadata (flat, latest
+            # group wins; §4.11.3)
             metadata = recon_data.get("metadata", {})
             root_domain = metadata.get("root_domain", "")
+            if root_domain:
+                root_domain = metadata.get("org_domain") or org_for_scan_root(root_domain, recon_data)
             summary = vuln_scan_data.get("summary", {})
 
             if root_domain:
@@ -1149,6 +1477,14 @@ class VulnMixin:
                     stats["relationships_created"] += apex_linked
             except Exception as e:
                 stats["errors"].append(f"Apex BaseURL cleanup failed: {e}")
+
+            coverage = scan_metadata.get("coverage")
+            if coverage:
+                try:
+                    stats["coverage_stamped"] = stamp_base_url_coverage(
+                        session, "nuclei", coverage, user_id, project_id, in_scope=is_in_scope)
+                except Exception as e:
+                    stats["errors"].append(f"Nuclei coverage stamp failed: {e}")
 
             print(f"[+][graph-db] Created {stats['endpoints_created']} Endpoint nodes")
             print(f"[+][graph-db] Created {stats['parameters_created']} Parameter nodes")

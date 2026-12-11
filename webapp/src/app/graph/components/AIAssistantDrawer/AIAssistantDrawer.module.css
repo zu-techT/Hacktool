@@ -315,7 +315,9 @@
   top: 100%;
   right: 0;
   margin-top: 4px;
-  min-width: 160px;
+  /* Anchored to the small gear button, so its width collapses to this floor. Sized to keep
+     "Improve skill from this session" (~161px at 12px) on one line beside its icon. */
+  min-width: 224px;
   background: var(--bg-secondary);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-default);
@@ -344,6 +346,48 @@
 
 .settingsDropdownItem + .settingsDropdownItem {
   border-top: 1px solid var(--border-default);
+}
+
+.settingsDropdownItem:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Plugin groups in the gear menu (design §6.7): a divider, a plugin label, then its items.
+   Labelled by the plugin's name with the plugin badge, never the bare word "Plugins" (the
+   same menu already names "MCP Tool Plugins"). */
+.pluginGroup {
+  border-top: 1px solid var(--border-strong, var(--border-default));
+}
+
+.pluginGroupLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px 2px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.pluginUpdating {
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+/* The global reset makes every svg a block, so an inline icon landed on its own line above
+   the label. A flex row keeps it beside the label; flex-start plus a 2px nudge centres the
+   12px icon on the first 16px line if a long plugin label still wraps. Must follow
+   .settingsDropdownItem so this display wins. */
+.pluginItem {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 16px;
+}
+
+.pluginItemIcon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-tertiary);
 }
 
 /* Settings Modal */
@@ -557,6 +601,11 @@
   margin-top: 1px;
 }
 
+.modelListOptionWiki {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .title {
   font-size: var(--text-sm);
   font-weight: var(--font-semibold);
@@ -581,6 +630,33 @@
   flex-wrap: wrap;
   min-width: 0;
   row-gap: var(--space-1);
+}
+
+.connectionDetail {
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--status-error, #ef4444);
+  overflow-wrap: anywhere;
+}
+
+.connectionDetailMuted {
+  color: var(--text-tertiary);
+}
+
+.skillDataNotice {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px var(--space-3, 12px);
+  font-size: 10px;
+  color: var(--status-warning, #f59e0b);
+  overflow-wrap: anywhere;
+}
+
+.decisionNotConnected {
+  margin: 0 var(--space-3, 12px) var(--space-2, 8px);
+  font-size: 11px;
+  color: var(--status-error, #ef4444);
 }
 
 .sessionCode {
@@ -1029,18 +1105,19 @@
 .messageText th,
 .messageText td {
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--table-border);
   text-align: left;
   white-space: nowrap;
 }
 
 .messageText th {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--table-header-bg);
+  color: var(--table-header-fg);
   font-weight: var(--font-semibold);
 }
 
-.messageText tr:nth-child(even) {
-  background: rgba(255, 255, 255, 0.02);
+.messageText tbody tr:nth-child(even) {
+  background: var(--table-row-zebra-bg);
 }
 
 /* Syntax Highlighter container styling */
@@ -1324,6 +1401,50 @@
   margin-bottom: 4px;
 }
 
+.nodeContextBadge {
+  display: inline-flex;
+  align-items: center;
+  /* Only user messages carry it; sit flush right over the right-aligned bubble. */
+  align-self: flex-end;
+  padding: 1px 6px;
+  background: var(--accent-primary-subtle);
+  border: 1px solid var(--accent-primary);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: 10px;
+  font-weight: 600;
+  margin-bottom: 4px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodeContextDetails {
+  margin-top: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.nodeContextDetails > summary {
+  cursor: pointer;
+  color: var(--text-tertiary);
+  user-select: none;
+}
+
+.nodeContextPre {
+  margin: 6px 0 0;
+  padding: var(--space-2);
+  background: var(--bg-hover);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+}
+
 /* =============================================================================
    REPORT HEADER & PDF DOWNLOAD
    ============================================================================= */
@@ -1515,12 +1636,44 @@ td:hover .tableCellCopyButton {
 
 .phaseIndicator {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1) var(--space-2);
   padding: var(--space-2) var(--space-4);
   background: var(--bg-tertiary);
   border-bottom: 1px solid var(--border-default);
   flex-shrink: 0;
+}
+
+/* A narrow drawer wraps the bar onto a second line; no badge shrinks or breaks its own text. */
+.phaseIndicator > * {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Stays on the first line while ~260px are free (the model name shortens first), then moves
+   down whole; it grows to fill its line, so its items sit at the right edge. */
+.phaseIndicator > .phaseIndicatorRight {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex: 1 1 260px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.phaseIndicatorRight > * {
+  flex-shrink: 0;
+}
+
+/* The only part that gives way: a long model name ends in an ellipsis (its title has it whole). */
+.phaseIndicatorRight > .modelBadge {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .phaseBadge {
@@ -2445,3 +2598,101 @@ td:hover .tableCellCopyButton {
   cursor: not-allowed;
 }
 
+
+/* Agent in the Loop notices: under the chat, wrap at the drawer's narrowest width. */
+/* Older items of a long timeline, shown on scroll (ChatArea's window). */
+.earlierItems {
+  display: flex;
+  justify-content: center;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.earlierItemsButton {
+  padding: var(--space-1) var(--space-3);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-default);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.earlierItemsButton:hover {
+  color: var(--text-primary);
+}
+
+.loopNotices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+}
+
+.loopNotice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--status-info);
+  border-radius: var(--radius-default);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.loopNotice_warning {
+  border-left-color: var(--status-warning);
+}
+
+.loopNotice_error {
+  border-left-color: var(--status-error);
+}
+
+.loopNoticeLinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.loopNoticeLinks a {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+/* Step 5.8: the notice in place of the composer while a read-only session is on screen. */
+.readOnlyNotice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-top: 1px solid var(--border-default);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+}
+
+.readOnlyNoticeText {
+  flex: 1;
+  min-width: 0;
+}
+
+.readOnlyNoticeButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 0.75rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.readOnlyNoticeButton:hover {
+  background: var(--bg-hover);
+}

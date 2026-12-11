@@ -61,6 +61,9 @@ unset REDAMON_MIN_RAM_MB
 STUB_MEM=0   # undetectable -> do not block
 preflight_ram_gate; eq "undetectable RAM does not block" "$?" "0"
 
+# An operator's pin is in the shell from the start of a run, so the gates above,
+# which exported both variables themselves, must not count as this run's.
+_MEM_SELF_EXPORTED=" "
 STUB_MEM=5120; SERVICE_BASELINE_MEM=2g; OS_HEADROOM_MEM=1g  # required 3072
 preflight_ram_gate; eq "custom baseline+headroom passes" "$?" "0"
 unset SERVICE_BASELINE_MEM OS_HEADROOM_MEM
@@ -75,7 +78,7 @@ echo "== allocate_memory: the proportional allocator =="
 # pin and the allocator correctly declines to overwrite it - which looks like an
 # allocator bug but is a leaky harness.
 MEM_VARS=(NEO4J_HEAP NEO4J_PAGECACHE NEO4J_MEM AGENT_MEM KB_REFRESH_MEM
-          RECON_ORCHESTRATOR_MEM WEBAPP_MEM POSTGRES_MEM KALI_MEM CAPTURE_PROXY_MEM
+          RECON_ORCHESTRATOR_MEM WEBAPP_MEM POSTGRES_MEM CAPTURE_PROXY_MEM
           DOCKER_BROKER_MEM TRAFFIC_INGEST_MEM OS_HEADROOM_MEM SERVICE_BASELINE_MEM
           GVMD_MEM GVM_OSPD_MEM GVM_REDIS_MEM GVM_POSTGRES_MEM GVM_DATA_MEM)
 
@@ -203,12 +206,12 @@ BURST_FACTOR=1.75 alloc_at 16384; first="$(sum_alloc)"
 BURST_FACTOR=1.75 alloc_at 16384; eq "allocation is idempotent" "$(sum_alloc)" "$first"
 
 # --- per-service weight override changes only that service's SHARE.
-BURST_FACTOR=1.75 alloc_at 16384; base_web="$(mb "$WEBAPP_MEM")"; base_kali="$(mb "$KALI_MEM")"
+BURST_FACTOR=1.75 alloc_at 16384; base_web="$(mb "$WEBAPP_MEM")"; base_agent="$(mb "$AGENT_MEM")"
 REDAMON_WEIGHT_WEBAPP=400 BURST_FACTOR=1.75 alloc_at 16384
-if [[ "$(mb "$WEBAPP_MEM")" -gt "$base_web" && "$(mb "$KALI_MEM")" -lt "$base_kali" ]]; then
+if [[ "$(mb "$WEBAPP_MEM")" -gt "$base_web" && "$(mb "$AGENT_MEM")" -lt "$base_agent" ]]; then
     ok "REDAMON_WEIGHT_WEBAPP raises webapp and renormalises the rest down"
 else
-    bad "REDAMON_WEIGHT_WEBAPP renormalises" "web $base_web->$(mb "$WEBAPP_MEM") kali $base_kali->$(mb "$KALI_MEM")" "web up, kali down"
+    bad "REDAMON_WEIGHT_WEBAPP renormalises" "web $base_web->$(mb "$WEBAPP_MEM") agent $base_agent->$(mb "$AGENT_MEM")" "web up, agent down"
 fi
 unset REDAMON_WEIGHT_WEBAPP
 
@@ -233,6 +236,60 @@ else
     bad "orchestrator's scan_pool formula reproduces ours" \
         "$(( 16384 - _ALLOC_OS_MB - _ALLOC_SERVICES_MB ))" "$_ALLOC_SCAN_MB"
 fi
+
+echo "== the Kali share moves to the scan pool (tier p) =="
+# The per-user Kali sandboxes are admitted from the scan pool like scans (one
+# envelope each), so KALI's fair share leaves the services budget for the pool:
+# every other service keeps its share, nothing exports KALI_MEM, and a host whose
+# pool cannot hold one sandbox is refused like one whose services do not fit.
+# full_split <MB>: "<services before the move> <scan pool before> <KALI's share> <sum of weights>"
+full_split() {
+    local t="$1" os usable svc wsum=0 kali=0 spec name weight
+    os=$(( t * 8 / 100 )); usable=$(( t - os )); svc=$(( usable * 65 / 100 ))
+    for spec in $(_mem_specs); do
+        IFS=':' read -r name weight _ _ <<< "$spec"
+        wsum=$(( wsum + weight )); [[ "$name" == KALI ]] && kali="$weight"
+    done
+    printf '%s %s %s %s' "$svc" "$(( usable - svc ))" "$(( svc * kali / wsum ))" "$wsum"
+}
+for t in 8192 16384 65536; do
+    BURST_FACTOR=1.0 alloc_at "$t"
+    read -r svc_full scan_full share wsum <<< "$(full_split "$t")"
+    eq "${t}MB: the services budget loses KALI's share" "$_ALLOC_SERVICES_MB" "$(( svc_full - share ))"
+    eq "${t}MB: the scan pool gains it" "$_ALLOC_SCAN_MB" "$(( scan_full + share ))"
+    eq "${t}MB: SERVICE_BASELINE_MEM is the reduced figure" "$SERVICE_BASELINE_MEM" "$(( svc_full - share ))m"
+    # Every other service keeps exactly the fair share it had (no burst; from 16GB,
+    # where no floor binds and moves a deficit around).
+    if [[ "$t" -ge 16384 ]]; then
+        for i in "${!_ALLOC_NAMES[@]}"; do
+            [[ "${_ALLOC_NAMES[$i]}" == WEBAPP ]] && \
+                eq "${t}MB: WEBAPP keeps its share" "${_ALLOC_MB[$i]}" "$(( svc_full * 180 / wsum ))"
+        done
+    fi
+    eq "${t}MB: KALI_MEM is not exported" "${KALI_MEM:-<unset>}" "<unset>"
+    if [[ " ${_ALLOC_NAMES[*]} " != *" KALI "* ]]; then ok "${t}MB: KALI is no service"; else bad "${t}MB: KALI is no service" "listed" "absent"; fi
+done
+if [[ " $(_mem_managed_vars | tr '\n' ' ') " != *" KALI_MEM "* ]]; then ok "the managed block never holds KALI_MEM"
+else bad "the managed block never holds KALI_MEM" "listed" "absent"; fi
+# The pool floor (one 1 GiB sandbox envelope) is checked after the move.
+alloc_at 8192; eq "8GB base: the pool holds one sandbox (rc)" "$?" "0"
+SERVICES_PCT=95 REDAMON_WEIGHT_KALI=20 alloc_at 8192; rc=$?
+eq "a pool below one sandbox is infeasible (rc)" "$rc" "1"
+eq "and flagged infeasible" "$_ALLOC_FEASIBLE" "0"
+if [[ "$_ALLOC_SHORTFALL_MB" -gt 0 && $(( _ALLOC_SCAN_MB + _ALLOC_SHORTFALL_MB )) -eq 1024 ]]; then
+    ok "with the pool's own shortfall (${_ALLOC_SHORTFALL_MB}MB)"
+else
+    bad "with the pool's own shortfall" "scan ${_ALLOC_SCAN_MB} short ${_ALLOC_SHORTFALL_MB}" "scan + short = 1024"
+fi
+unset "${MEM_VARS[@]}"
+STUB_MEM=8192 SERVICES_PCT=95 REDAMON_WEIGHT_KALI=20 BURST_FACTOR=1.75 preflight_ram_gate
+eq "preflight_ram_gate refuses that host by the same path" "$?" "1"
+# A KALI_MEM an operator pinned changes nothing (and is said to be ignored).
+BURST_FACTOR=1.75 alloc_at 16384; ref_sum="$(sum_alloc)"; ref_scan="$_ALLOC_SCAN_MB"
+_MEM_SELF_EXPORTED=" "; unset "${MEM_VARS[@]}"; KALI_MEM=6g STUB_MEM=16384 BURST_FACTOR=1.75 allocate_memory
+eq "a pinned KALI_MEM leaves the services as they were" "$(sum_alloc)" "$ref_sum"
+eq "and the scan pool" "$_ALLOC_SCAN_MB" "$ref_scan"
+if [[ " ${_ALLOC_OWNED[*]-} " != *" KALI_MEM "* ]]; then ok "and is not owned"; else bad "a pinned KALI_MEM is not owned" "owned" "absent"; fi
 
 echo "== operator pins are never overwritten =="
 # The bug this suite exists to prevent: redamon.sh does not source .env, so
@@ -280,6 +337,48 @@ eq "a second pass in the same process still owns every var" "${#_ALLOC_OWNED[@]}
 
 # --- a host whose RAM cannot be read must FAIL OPEN, never block.
 alloc_at 0; eq "undetectable RAM does not fail" "$?" "0"
+
+echo "== the gate after the dispatch's own exports (install, update, up) =="
+# The dispatch runs export_resource_caps before install, update and up reach their
+# preflight_ram_gate, so both budget variables are exported by then. Read as an
+# operator's pin, they passed every host; the cases above call the gate alone and
+# never see that order. The hook is read from the dispatch, not retyped here.
+DISPATCH_HOOK="$(sed -n '/^case "\${1:-help}" in$/,/^esac$/p' "$REPO_ROOT/redamon.sh" \
+    | grep -E '^[[:space:]]*install\|update\|up\)' \
+    | sed -E 's/^[[:space:]]*install\|update\|up\)[[:space:]]*//; s/[[:space:]]*;;[[:space:]]*$//')"
+eq "the dispatch exports the caps before install, update and up run" \
+    "$([[ "$DISPATCH_HOOK" == *export_resource_caps* ]] && echo yes)" "yes"
+# gate_after_dispatch <MB> [VAR=value ...]: the gate's status in one fresh run, after
+# the hook; each VAR=value is the operator's shell. GATE_ENV is the .env, if any.
+gate_after_dispatch() {
+    local mb="$1"; shift
+    ( fresh_process; STUB_MEM="$mb"
+      rm -f "$MEM_TMP/.env"; [[ -n "${GATE_ENV:-}" ]] && printf '%s\n' "$GATE_ENV" > "$MEM_TMP/.env"
+      local a; for a in "$@"; do export "$a"; done
+      prune_removed_containers() { :; }; _kali_image_tag_once() { :; }; export_host_lan_ip() { :; }
+      eval "$DISPATCH_HOOK"
+      preflight_ram_gate )
+}
+gate_after_dispatch 4096
+eq "a 4GB host is refused" "$?" "1"
+gate_after_dispatch 8192 SERVICES_PCT=95 REDAMON_WEIGHT_KALI=20
+eq "a scan pool that cannot hold one Kali sandbox is refused" "$?" "1"
+gate_after_dispatch 16384
+eq "a 16GB host passes" "$?" "0"
+gate_after_dispatch 5120
+eq "5GB without a pin: the allocator refuses it" "$?" "1"
+gate_after_dispatch 5120 SERVICE_BASELINE_MEM=2g OS_HEADROOM_MEM=1g
+eq "a pin in the shell still takes the pinned branch (5GB, 2g + 1g)" "$?" "0"
+gate_after_dispatch 8192 SERVICE_BASELINE_MEM=12g
+eq "and is still held to the RAM (8GB, a 12g baseline)" "$?" "1"
+# With a managed block already there: on a .env without one, the first run folds
+# such lines into the block as pre-allocator leftovers (_mem_migrate_legacy_pins).
+BLOCK="$_MEM_BLOCK_BEGIN"$'\n'"$_MEM_BLOCK_END"
+GATE_ENV=$'SERVICE_BASELINE_MEM=2g\nOS_HEADROOM_MEM=1g\n'"$BLOCK" gate_after_dispatch 5120
+eq "a pin in .env outside the block takes the pinned branch too" "$?" "0"
+GATE_ENV=$'SERVICE_BASELINE_MEM=12g\n'"$BLOCK" gate_after_dispatch 8192
+eq "with the value read from .env (8GB, a 12g baseline)" "$?" "1"
+rm -f "$MEM_TMP/.env"
 
 echo "== knobs set in .env are honoured (redamon.sh does NOT source .env) =="
 # BUG: every tuning knob was read from the SHELL environment only. .env.example
@@ -362,12 +461,15 @@ _swap_total_mb() { printf '8191'; }
 WANT_GVM=0; WANT_KB=0; fresh_process; unset BURST_FACTOR
 STUB_MEM=31736; allocate_memory
 eq "base profile keeps the full 250% (it fits)" "$_ALLOC_BURST_PCT" "250"
-WANT_GVM=1; fresh_process; unset BURST_FACTOR
-STUB_MEM=31736; allocate_memory
-if [[ "$_ALLOC_BURST_PCT" -lt 250 && "$_ALLOC_BURST_PCT" -ge 100 ]]; then
+# Since the Kali share left the burst set for the scan pool (tier p), GVM's five
+# services fit this host at 250%, so the clamp is shown with a 3.0 request.
+WANT_GVM=0; fresh_process; BURST_FACTOR=3.0 STUB_MEM=31736 allocate_memory
+eq "base profile keeps a 300% request (it fits)" "$_ALLOC_BURST_PCT" "300"
+WANT_GVM=1; fresh_process; BURST_FACTOR=3.0 STUB_MEM=31736 allocate_memory
+if [[ "$_ALLOC_BURST_PCT" -lt 300 && "$_ALLOC_BURST_PCT" -ge 100 ]]; then
     ok "adding GVM clamps the burst down to what fits (${_ALLOC_BURST_PCT}%)"
 else
-    bad "adding GVM clamps the burst" "$_ALLOC_BURST_PCT" "100..249"
+    bad "adding GVM clamps the burst" "$_ALLOC_BURST_PCT" "100..299"
 fi
 # An operator asking for something absurd is bounded by physics, not trusted.
 WANT_GVM=0; fresh_process; BURST_FACTOR=50 STUB_MEM=31736 allocate_memory
@@ -495,54 +597,63 @@ unset BURST_FACTOR
 STUB_MEM=32000
 
 echo "== export_cpu_caps (#163) =="
-CPU_VARS=(POSTGRES_CPUS NEO4J_CPUS KALI_CPUS RECON_ORCHESTRATOR_CPUS AGENT_CPUS WEBAPP_CPUS DOCKER_BROKER_CPUS)
+# The always-on services run with no CPU limit (compose defaults <SVC>_CPUS to 0);
+# only the plugin runner, which runs third-party code, gets a default cap.
+CORE_CPU_VARS=(POSTGRES_CPUS NEO4J_CPUS RECON_ORCHESTRATOR_CPUS AGENT_CPUS WEBAPP_CPUS DOCKER_BROKER_CPUS)
+CPU_VARS=("${CORE_CPU_VARS[@]}" KALI_CPUS PLUGIN_RUNNER_CPUS)
 # Isolate from the repo's real .env (an operator pin there must not skew the test).
 CPU_TMP="$(mktemp -d)"; trap 'rm -rf "$CPU_TMP"' EXIT
 SCRIPT_DIR="$CPU_TMP"
-reset_cpu_stub() { unset "${CPU_VARS[@]}" BUILD_NCPU; STUB_NCPU="$1"; }
-detect_build_resources() { BUILD_MEM_MB="$STUB_MEM"; BUILD_RES_SOURCE="stub"; BUILD_NCPU="$STUB_NCPU"; }
+# Start from the script's real state: BUILD_NCPU=1 before any detection. A reset
+# that unset BUILD_NCPU instead hid a bug where detection never ran in a real
+# command and every cap was clamped to 1 core.
+reset_cpu_stub() { unset "${CPU_VARS[@]}"; BUILD_NCPU=1; BUILD_RES_DETECTED=0; STUB_NCPU="$1"; }
+detect_build_resources() { BUILD_MEM_MB="$STUB_MEM"; BUILD_RES_SOURCE="stub"; BUILD_NCPU="$STUB_NCPU"; BUILD_RES_DETECTED=1; }
+core_caps() { local v out=""; for v in "${CORE_CPU_VARS[@]}"; do [[ -n "${!v:-}" ]] && out="$out $v=${!v}"; done; printf '%s' "${out# }"; }
 
-# The reported failure: a 4-vCPU VM. Every cap must land <= 4 or the daemon
+reset_cpu_stub 12; export_cpu_caps
+eq "12 cores: cores detected before clamping" "$BUILD_NCPU" "12"
+eq "12 cores: PLUGIN_RUNNER_CPUS keeps 2" "${PLUGIN_RUNNER_CPUS:-unset}" "2"
+eq "12 cores: no core service is capped" "$(core_caps)" ""
+eq "KALI_CPUS is never exported (a sandbox's CPUs are fixed)" "${KALI_CPUS:-<unset>}" "<unset>"
+
+# Detection already done (export_resource_caps runs it first): no second docker info.
+DETECT_CALLS=0
+_count_detect() { DETECT_CALLS=$((DETECT_CALLS+1)); BUILD_NCPU="$STUB_NCPU"; BUILD_RES_DETECTED=1; }
+_saved_detect="$(declare -f detect_build_resources)"
+detect_build_resources() { _count_detect; }
+reset_cpu_stub 8; export_cpu_caps; export_cpu_caps
+eq "detection runs once" "$DETECT_CALLS" "1"
+eval "$_saved_detect"
+
+# The reported failure (#163): a 4-vCPU VM. Nothing may exceed 4 or the daemon
 # rejects `up` with "range of CPUs is from 0.01 to 4.00".
 reset_cpu_stub 4; export_cpu_caps
-eq "4 cores: NEO4J_CPUS 8 -> 4"  "$NEO4J_CPUS" "4"
-eq "4 cores: KALI_CPUS 10 -> 4"  "$KALI_CPUS"  "4"
-eq "4 cores: AGENT_CPUS 8 -> 4"  "$AGENT_CPUS" "4"
-eq "4 cores: POSTGRES_CPUS kept" "$POSTGRES_CPUS" "4"
-eq "4 cores: BROKER_CPUS kept"   "$DOCKER_BROKER_CPUS" "2"
-over=""
-for v in "${CPU_VARS[@]}"; do [[ "${!v}" -gt 4 ]] && over="$over $v=${!v}"; done
-if [[ -z "$over" ]]; then ok "no cap exceeds host cores"; else bad "no cap exceeds host cores" "$over" "<=4"; fi
+eq "4 cores: PLUGIN_RUNNER_CPUS keeps 2" "${PLUGIN_RUNNER_CPUS:-unset}" "2"
+eq "4 cores: no core service is capped" "$(core_caps)" ""
 
-# Roomy host: the generous compose defaults must survive untouched.
-reset_cpu_stub 16; export_cpu_caps
-eq "16 cores: NEO4J_CPUS stays 8" "$NEO4J_CPUS" "8"
-eq "16 cores: KALI_CPUS stays 10" "$KALI_CPUS"  "10"
-
-# Single-core host: everything collapses to 1, never to 0 (0 would mean unlimited).
+# Single-core host: the runner collapses to 1, never to 0 (0 would mean unlimited).
 reset_cpu_stub 1; export_cpu_caps
-eq "1 core: NEO4J_CPUS -> 1"  "$NEO4J_CPUS" "1"
-eq "1 core: BROKER_CPUS -> 1" "$DOCKER_BROKER_CPUS" "1"
+eq "1 core: PLUGIN_RUNNER_CPUS -> 1" "${PLUGIN_RUNNER_CPUS:-unset}" "1"
 
-# Undetectable core count -> export nothing, leave the compose defaults alone.
+# Undetectable core count -> export nothing, leave the compose default alone.
 reset_cpu_stub 0; export_cpu_caps
-eq "0 cores: NEO4J_CPUS unset" "${NEO4J_CPUS:-unset}" "unset"
+eq "0 cores: PLUGIN_RUNNER_CPUS unset" "${PLUGIN_RUNNER_CPUS:-unset}" "unset"
 
-# An explicit shell override always wins over the clamp.
-reset_cpu_stub 4; NEO4J_CPUS=2; export_cpu_caps
-eq "shell override kept" "$NEO4J_CPUS" "2"
-
-# A pin in .env must win too: compose ranks the shell environment ABOVE .env, so
-# exporting a clamp here would silently override the operator's pinned value.
-reset_cpu_stub 4; printf 'NEO4J_CPUS=3\n' > "$CPU_TMP/.env"; export_cpu_caps
-eq ".env pin left to compose" "${NEO4J_CPUS:-unset}" "unset"
-eq ".env pin does not block others" "$KALI_CPUS" "4"
+# An operator's pin always wins, from the shell or from .env (compose ranks the
+# shell ABOVE .env, so exporting a clamp would silently override a .env pin).
+reset_cpu_stub 4; PLUGIN_RUNNER_CPUS=1; export_cpu_caps
+eq "shell override kept" "$PLUGIN_RUNNER_CPUS" "1"
+reset_cpu_stub 4; printf 'PLUGIN_RUNNER_CPUS=1\n' > "$CPU_TMP/.env"; export_cpu_caps
+eq ".env pin left to compose" "${PLUGIN_RUNNER_CPUS:-unset}" "unset"
 rm -f "$CPU_TMP/.env"
+reset_cpu_stub 12; NEO4J_CPUS=6; export_cpu_caps
+eq "a core-service pin is left as set" "$NEO4J_CPUS" "6"
 
 # export_resource_caps must apply the CPU clamp even when RAM is undetectable
 # (the memory branch bails out early; the CPU branch must not ride along).
 reset_cpu_stub 4; STUB_MEM=0; export_resource_caps
-eq "CPU clamp survives undetectable RAM" "$KALI_CPUS" "4"
+eq "CPU clamp survives undetectable RAM" "${PLUGIN_RUNNER_CPUS:-unset}" "2"
 unset "${CPU_VARS[@]}"; STUB_MEM=32000
 
 echo "== setup_zram guards =="

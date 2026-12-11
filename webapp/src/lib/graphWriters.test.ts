@@ -9,19 +9,31 @@
  */
 import { describe, test, expect, beforeEach, vi } from 'vitest'
 
-const prismaMock = vi.hoisted(() => ({ conversation: { findFirst: vi.fn() } }))
+const prismaMock = vi.hoisted(() => ({
+  triageRun: { findMany: vi.fn(), updateMany: vi.fn() },
+  nodeFilterRun: { findMany: vi.fn(), updateMany: vi.fn() },
+}))
 const fetchMock = vi.hoisted(() => vi.fn())
+const agentState = vi.hoisted(() => vi.fn())
 
 vi.mock('@/lib/prisma', () => ({ default: prismaMock }))
 vi.mock('@/lib/orchestrator', () => ({ orchestratorFetch: (...a: unknown[]) => fetchMock(...a) }))
+vi.mock('@/lib/agentSessions', async importOriginal => ({
+  ...(await importOriginal<typeof import('./agentSessions')>()),
+  checkAgentSessions: (...a: unknown[]) => agentState(...a),
+}))
 
-import { describeLiveGraphWriters, describeSecondaryScanWriters } from './graphWriters'
+import { describeLiveGraphWriters, describeScanWriters, describeSecondaryScanWriters } from './graphWriters'
 
 const okJson = (body: unknown) => ({ ok: true, json: async () => body })
 
 beforeEach(() => {
   vi.clearAllMocks()
-  prismaMock.conversation.findFirst.mockResolvedValue(null)
+  agentState.mockResolvedValue('idle')
+  prismaMock.triageRun.findMany.mockResolvedValue([])
+  prismaMock.triageRun.updateMany.mockResolvedValue({ count: 0 })
+  prismaMock.nodeFilterRun.findMany.mockResolvedValue([])
+  prismaMock.nodeFilterRun.updateMany.mockResolvedValue({ count: 0 })
   // Run-keyed endpoints answer with a run LIST; project-level ones with a status.
   fetchMock.mockImplementation(async (url: string) =>
     url.includes('/all') ? okJson({ runs: [] }) : okJson({ status: 'idle' }))
@@ -32,9 +44,41 @@ describe('describeLiveGraphWriters', () => {
     expect(await describeLiveGraphWriters('p1')).toBeNull()
   })
 
+  test('a live triage run blocks: it publishes onto the graph at the end', async () => {
+    prismaMock.triageRun.findMany.mockResolvedValue([
+      { id: 'r1', status: 'running', startedAt: new Date(), heartbeatAt: new Date(),
+        actorUserId: 'u1', model: 'm' },
+    ])
+    expect(await describeLiveGraphWriters('p1')).toBe('a triage run is in progress')
+  })
+
+  test('a run whose agent died does NOT block, and is marked failed', async () => {
+    const old = new Date(Date.now() - 60 * 60 * 1000)
+    prismaMock.triageRun.findMany.mockResolvedValue([
+      { id: 'r1', status: 'running', startedAt: old, heartbeatAt: old,
+        actorUserId: 'u1', model: 'm' },
+    ])
+    expect(await describeLiveGraphWriters('p1')).toBeNull()
+    expect(prismaMock.triageRun.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ errorClass: 'agent_lost' }) })
+    )
+  })
+
+  test('an unreadable triage-run state reads as busy, never as idle', async () => {
+    prismaMock.triageRun.findMany.mockRejectedValue(new Error('db down'))
+    expect(await describeLiveGraphWriters('p1')).toMatch(/triage run state could not be verified/)
+  })
+
   test('a running agent session blocks, without even asking the orchestrator', async () => {
-    prismaMock.conversation.findFirst.mockResolvedValue({ id: 'c1' })
+    agentState.mockResolvedValue('running')
     expect(await describeLiveGraphWriters('p1')).toBe('an agent session is running')
+    expect(agentState).toHaveBeenCalledWith('p1')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('a session flag the agent could not confirm still blocks (C-8, fail closed)', async () => {
+    agentState.mockResolvedValue('unverified')
+    expect(await describeLiveGraphWriters('p1')).toMatch(/marked running and the agent could not be reached/)
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
@@ -78,7 +122,7 @@ describe('describeLiveGraphWriters', () => {
   })
 
   test('FAIL CLOSED: an unreadable agent-session state reads as busy', async () => {
-    prismaMock.conversation.findFirst.mockRejectedValue(new Error('db down'))
+    agentState.mockRejectedValue(new Error('db down'))
     expect(await describeLiveGraphWriters('p1')).toMatch(/agent session state could not be verified/)
   })
 
@@ -179,5 +223,35 @@ describe('describeSecondaryScanWriters', () => {
   test('FAIL CLOSED: a thrown fetch reads as busy', async () => {
     fetchMock.mockRejectedValue(new Error('ECONNREFUSED'))
     expect(await describeSecondaryScanWriters('p1')).toMatch(/could not be verified/)
+  })
+})
+
+describe('a node-filter apply is a graph writer', () => {
+  const live = () => [{ id: 'nf1', startedAt: new Date(), heartbeatAt: new Date(), target: 'current', revision: 3 }]
+
+  test('it blocks activation and Recon Delta (describeLiveGraphWriters)', async () => {
+    prismaMock.nodeFilterRun.findMany.mockResolvedValue(live())
+    expect(await describeLiveGraphWriters('p1')).toBe('mute rules are being applied to the graph')
+  })
+
+  test('it blocks scan start, Save Version and partial start (describeScanWriters), before any network call', async () => {
+    prismaMock.nodeFilterRun.findMany.mockResolvedValue(live())
+    expect(await describeScanWriters('p1')).toBe('mute rules are being applied to the graph')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('a run whose agent died stops blocking, and is marked failed', async () => {
+    const old = new Date(Date.now() - 60 * 60 * 1000)
+    prismaMock.nodeFilterRun.findMany.mockResolvedValue([
+      { id: 'nf1', startedAt: old, heartbeatAt: old, target: 'current', revision: 3 },
+    ])
+    expect(await describeScanWriters('p1')).toBeNull()
+    expect(prismaMock.nodeFilterRun.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'failed', error: 'agent_lost' }) }))
+  })
+
+  test('an unreadable run state reads as busy, never as idle', async () => {
+    prismaMock.nodeFilterRun.findMany.mockRejectedValue(new Error('db down'))
+    expect(await describeScanWriters('p1')).toMatch(/mute-rule apply state could not be verified/)
   })
 })

@@ -5,6 +5,7 @@
  * @vitest-environment node
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest'
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: vi.fn().mockResolvedValue(null) }))
 
 const runCalls: Array<{ cypher: string; params: Record<string, unknown> }> = []
@@ -80,5 +81,14 @@ describe('webCachePoison lens route', () => {
   test('500 on query failure', async () => {
     shouldThrow = new Error('boom')
     expect((await route.GET(makeRequest('p1'))).status).toBe(500)
+  })
+
+  test('nodeId is the finding node, mapped through and null when absent', async () => {
+    runReturn = [{ nodeId: '77', endpointUrl: 'http://t/a' }, { endpointUrl: 'http://t/b' }]
+    const body = await (await route.GET(makeRequest('p1'))).json()
+    expect(runCalls[0].cypher).toContain('toString(id(v))')
+    expect(runCalls[0].cypher).toMatch(/AS nodeId\b/)
+    expect(body.rows[0].nodeId).toBe('77')
+    expect(body.rows[1].nodeId).toBeNull()
   })
 })

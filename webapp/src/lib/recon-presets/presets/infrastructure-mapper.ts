@@ -19,7 +19,7 @@ Network pentesters and infrastructure security teams mapping an external or inte
 - httpx with all fingerprinting probes for web service detection on discovered ports (headers captured, response body skipped)
 - Wappalyzer technology detection
 - Banner grabbing on all non-HTTP services (SSH, FTP, SMTP, MySQL, Redis, etc.) with large buffer
-- Shodan enrichment (host lookup, reverse DNS, passive CVEs)
+- Shodan enrichment (host lookup, reverse DNS, passive CVEs; on an IP project reverse DNS runs only when Hostnames on target IPs records names)
 - Censys enrichment for additional host context
 - CVE lookup with high max per service (40 CVEs) for comprehensive vulnerability mapping
 - MITRE CWE/CAPEC enrichment for vulnerability classification
@@ -33,6 +33,7 @@ Network pentesters and infrastructure security teams mapping an external or inte
 - jsluice, JS Recon -- JavaScript analysis not relevant
 - Nuclei -- this preset maps infrastructure; vulnerability testing comes after
 - Most OSINT providers except Shodan and Censys (most relevant for infrastructure)
+- OpenAPI import (fetches API specification documents from the target)
 
 ### How it works
 1. Subdomain discovery enumerates all hostnames and resolves IPs
@@ -107,6 +108,7 @@ Network pentesters and infrastructure security teams mapping an external or inte
 
     // --- httpx: all probes for web service fingerprinting ---
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 50,
     httpxTimeout: 15,
     httpxRetries: 3,
@@ -157,11 +159,13 @@ Network pentesters and infrastructure security teams mapping an external or inte
     // --- DISABLE JS analysis ---
     jsluiceEnabled: false,
     jsReconEnabled: false,
+    jsReconTrufflehogEnabled: false,
 
     aiSurfaceReconEnabled: false,
     // --- DISABLE directory/API fuzzing ---
     ffufEnabled: false,
     kiterunnerEnabled: false,
+    openapiEnabled: false,
 
     // --- DISABLE parameter discovery ---
     arjunEnabled: false,

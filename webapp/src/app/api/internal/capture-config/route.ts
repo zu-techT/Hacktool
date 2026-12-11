@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
 import { isInternalRequest } from '@/lib/session'
+import { activeRecordingBlock } from '@/lib/recordingConfig'
+import { instanceSettingsInForce } from '@/lib/sharedInstanceSettings'
 
 export const runtime = 'nodejs'
 
@@ -13,7 +15,9 @@ export const runtime = 'nodejs'
 // the credential-free, target-facing proxy hot-reloads that file and never touches
 // the DB itself.
 //
-// "Global" = the admin operator's UserSettings row. Capture config is an admin-only,
+// "Global" = the instance settings row with the identity switch on (step 2.4, written
+// by PUT /api/admin/instance-settings). With the switch off, and until the boot backfill
+// fills that row, the admin operator's UserSettings row: capture config is an admin-only,
 // single-shared-proxy setting; the UI writes the acting admin's row, so the most
 // recently updated admin row is authoritative ("last admin save wins").
 export async function GET(request: NextRequest) {
@@ -21,14 +25,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
   try {
-    const admins = await prisma.user.findMany({ where: { role: 'admin' }, select: { id: true } })
-    const adminIds = admins.map((a) => a.id)
-    const s = adminIds.length
-      ? await prisma.userSettings.findFirst({
-          where: { userId: { in: adminIds } },
-          orderBy: { updatedAt: 'desc' },
-        })
-      : null
+    const instance = await instanceSettingsInForce()
+    const s = instance ?? await adminCaptureRow()
 
     // Fail-safe default: with no configured row, hand back the block-EVERYTHING
     // egress posture so the proxy stays locked down until an operator configures it.
@@ -61,20 +59,41 @@ export async function GET(request: NextRequest) {
       // invariant sourced ONLY from env in the proxy; it is deliberately NOT here.
     }
 
+    // Operator-recording window (Phase 2). Derived live from the newest
+    // unexpired RecordingSession whose project still exists and has capture on,
+    // and only while the GLOBAL proxy is enabled. Omitted otherwise, so the
+    // reconciler drops the injected tag within one poll of stop/expiry (fail
+    // closed — no manual clearing). The pre-signed operator tag is minted here.
+    const globalEnabled = b(s?.captureProxyEnabled)
+    const active_recording = globalEnabled ? await activeRecordingBlock() : null
+
     return NextResponse.json({
       egress,
       body,
-      enabled: b(s?.captureProxyEnabled),
+      enabled: globalEnabled,
+      ...(active_recording ? { active_recording } : {}),
       // A1: the ignore list for the supply-chain incident match. The Python
       // ingest worker cannot SELECT it (its role is INSERT-only on one table),
       // so it rides this config the way the egress policy already does. Empty
       // means "use the shipped provider list" on both sides.
       sca_intel_ignore_suffixes: s?.scaIntelIgnoreSuffixes ?? '',
-      source: s ? 'db' : 'default-block',
+      source: instance ? 'instance' : s ? 'db' : 'default-block',
     })
   } catch {
     // On a DB/read error, DO NOT return a relaxed policy. Signal failure so the
     // orchestrator keeps the last-good file instead of opening the guard.
     return NextResponse.json({ error: 'capture-config unavailable' }, { status: 503 })
   }
+}
+
+/** The capture settings before the identity switch: the admin row saved last. */
+async function adminCaptureRow() {
+  const admins = await prisma.user.findMany({ where: { role: 'admin' }, select: { id: true } })
+  const adminIds = admins.map((a) => a.id)
+  return adminIds.length
+    ? prisma.userSettings.findFirst({
+        where: { userId: { in: adminIds } },
+        orderBy: { updatedAt: 'desc' },
+      })
+    : null
 }

@@ -5,6 +5,8 @@
 /// <reference types="vite/client" />
 import { describe, test, expect } from 'vitest'
 import { reconPresetSchema, extractJson, RECON_PARAMETER_CATALOG } from './recon-preset-schema'
+import { permittedKeys } from './reconSettings/filter'
+import { field } from './reconSettings/registry'
 
 // ============================================================
 // extractJson
@@ -84,6 +86,19 @@ describe('reconPresetSchema', () => {
     })
   })
 
+  test('a preset saved with the settings L-17 removed still loads, without them', () => {
+    const result = reconPresetSchema.safeParse({
+      katanaDepth: 3,
+      katanaScope: 'dn',
+      jsReconStandaloneCrawlDepth: 3,
+      jsReconStandaloneCrawlScope: 'subdomain',
+      aiSurfaceReconCacheEnabled: true,
+      resourceEnumAiToolArgPathEnabled: true,
+    })
+    expect(result.success).toBe(true)
+    expect(result.data).toEqual({ katanaDepth: 3 })
+  })
+
   test('accepts valid number fields', () => {
     const result = reconPresetSchema.safeParse({
       httpxThreads: 50,
@@ -145,7 +160,16 @@ describe('reconPresetSchema', () => {
   // ============================================================
   // GraphQL Security Scanner fields (Phase 1 §8.1)
   // ============================================================
-  test('accepts all 17 graphql* fields round-trip', () => {
+  test('B-8: the credential is stripped, because a preset never carries one', () => {
+    // A generated preset holding graphqlAuthValue was accepted here and then
+    // dropped on apply, so the operator saw a value that never took effect.
+    const result = reconPresetSchema.safeParse({ graphqlAuthType: 'bearer', graphqlAuthValue: 'token' })
+    expect(result.success).toBe(true)
+    expect(result.data).toEqual({ graphqlAuthType: 'bearer' })
+    expect(RECON_PARAMETER_CATALOG).not.toContain('graphqlAuthValue')
+  })
+
+  test('accepts the graphql* fields a preset carries, round-trip', () => {
     const graphqlBlock = {
       graphqlSecurityEnabled: true,
       graphqlIntrospectionTest: true,
@@ -153,7 +177,6 @@ describe('reconPresetSchema', () => {
       graphqlRateLimit: 5,
       graphqlConcurrency: 2,
       graphqlAuthType: 'bearer',
-      graphqlAuthValue: 'eyJhbGci...',
       graphqlAuthHeader: 'X-Api-Key',
       graphqlEndpoints: 'https://api.target.com/graphql,https://v1/graphql',
       graphqlDepthLimit: 15,
@@ -185,10 +208,9 @@ describe('reconPresetSchema', () => {
   // ============================================================
   // graphql-cop fields (Phase 2 §17.7)
   // ============================================================
-  test('accepts all 17 graphqlCop* fields round-trip', () => {
+  test('accepts all 16 graphqlCop* fields round-trip', () => {
     const copBlock = {
       graphqlCopEnabled: true,
-      graphqlCopDockerImage: 'dolevf/graphql-cop:1.14',
       graphqlCopTimeout: 150,
       graphqlCopForceScan: false,
       graphqlCopDebug: false,
@@ -220,12 +242,14 @@ describe('reconPresetSchema', () => {
     expect(result.success).toBe(false)
   })
 
-  test('accepts custom graphqlCopDockerImage string', () => {
+  test('a container image in a preset is stripped, never applied', () => {
+    // Images are fixed: a preset (or a model writing one) cannot choose one.
     const result = reconPresetSchema.safeParse({
+      graphqlCopEnabled: true,
       graphqlCopDockerImage: 'my.registry.internal/forks/graphql-cop:custom-1.15',
     })
     expect(result.success).toBe(true)
-    expect(result.data!.graphqlCopDockerImage).toBe('my.registry.internal/forks/graphql-cop:custom-1.15')
+    expect(result.data).toEqual({ graphqlCopEnabled: true })
   })
 })
 
@@ -524,6 +548,71 @@ describe('RECON_PARAMETER_CATALOG', () => {
     }
 
     expect(missing).toEqual([])
+  })
+
+  // `describe_recon_settings` no longer reads this catalog: it serves
+  // `recon_settings/registry.yaml`, which carries a meaning for every one of
+  // the 712 columns rather than prose for 474 of them. This catalog now has one
+  // consumer, the AI preset generator, so the control that matters is the
+  // narrower one: every field the generator may EMIT must be documented for it.
+  test('every field the preset schema accepts is mentioned in the catalog', () => {
+    const missing = Object.keys(reconPresetSchema.shape).filter(
+      key => !new RegExp(`^-\\s+${key}:`, 'm').test(RECON_PARAMETER_CATALOG),
+    )
+    expect(missing).toEqual([])
+  })
+
+  test('every catalog line names a field the schema accepts', () => {
+    // The reverse direction, so a renamed field leaves no orphan prose behind.
+    const named = [...RECON_PARAMETER_CATALOG.matchAll(/^-\s+([A-Za-z0-9_]+):/gm)].map(m => m[1])
+    const known = new Set(Object.keys(reconPresetSchema.shape))
+    expect(named.filter(k => !known.has(k))).toEqual([])
+  })
+
+  test('the MCP reference manual is the registry, not this catalog', () => {
+    // Guards the split: if describe_recon_settings starts reading this file
+    // again there are two answers to "what does this field mean".
+    const settable = permittedKeys('update')
+    expect(settable.length).toBeGreaterThan(600)
+  })
+
+  test('every field the schema accepts is a real column', () => {
+    // The schema STRIPS an unknown key, so a renamed column leaves the
+    // generator emitting a field that is silently discarded: the preset applies
+    // less than it says and reports success.
+    const ghosts = Object.keys(reconPresetSchema.shape).filter(k => !field(k))
+    expect(ghosts, 'the preset schema accepts columns that do not exist').toEqual([])
+  })
+
+  test('every field the schema accepts is one this surface may write', () => {
+    // A generated preset naming a scope column or an RoE field would be refused
+    // at apply time, in front of whoever asked for it.
+    const problems = Object.keys(reconPresetSchema.shape)
+      .map(k => ({ key: k, spec: field(k) }))
+      .filter(({ spec }) => spec && spec.mcp !== 'settable')
+      .map(({ key, spec }) => `${key}: ${spec!.mcp}`)
+    expect(problems).toEqual([])
+  })
+
+  test('the schema accepts the right SHAPE for each field', () => {
+    // Checked by PARSING rather than by reading the declaration: what matters
+    // is what a generated preset can get through, and a mismatch means the
+    // model emits a value the save then rejects with a Prisma type error.
+    const problems: string[] = []
+    for (const [key, schema] of Object.entries(reconPresetSchema.shape)) {
+      const spec = field(key)
+      if (!spec) continue
+      const sample =
+        spec.type === 'boolean' ? true
+        : spec.type === 'int' || spec.type === 'float' ? 1
+        : spec.type === 'string-list' ? ['a']
+        : spec.type === 'number-list' ? [200]
+        : 'x'
+      if (!(schema as { safeParse(v: unknown): { success: boolean } }).safeParse(sample).success) {
+        problems.push(`${key}: a ${spec.type} column rejects ${JSON.stringify(sample)}`)
+      }
+    }
+    expect(problems).toEqual([])
   })
 
   test('all parameter lines have a type annotation', () => {

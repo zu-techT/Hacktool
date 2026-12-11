@@ -17,8 +17,10 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
+import uuid
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -41,10 +43,105 @@ from recon.helpers import (
     normalize_subjack_result,
     parse_nuclei_finding,
     provider_from_cname,
+    provider_from_cert,
     pull_nuclei_docker_image,
     resolve_cname_target,
     score_finding,
 )
+from recon.helpers import request_pacer, tool_log
+from recon.helpers.docker_helpers import run_tool_container, tool_container_name
+from recon.helpers.takeover_helpers import (
+    is_placeholder_provider,
+    provider_from_sans,
+    same_provider_family,
+)
+
+_FINDING_SOURCE = "takeover_scan"
+
+
+def _note_layer_unchecked(layer: str, targets: Iterable[str], reason: str) -> None:
+    """Keep the earlier takeover findings of the hosts a layer did not check. Never raises.
+
+    A layer that times out, crashes or cannot start returns what a clean run
+    returns, and this module reports its own failures to nobody, so the prune
+    would read "no takeover finding on these hosts" as "gone". Every layer
+    writes takeover_scan and every finding names its host, so the cut is by
+    host (README "Degrade by host before degrading by source") and for
+    takeover_scan alone: the other modules reached those hosts. ``reason`` is
+    a fixed phrase or an exception class name, never tool output.
+    """
+    try:
+        from recon.helpers import circuit_breaker as cb
+        hosts = sorted({cb.host_key(t) for t in targets if isinstance(t, str)} - {""})
+        if not hosts:
+            return
+        cb.note_degraded("subdomain_takeover", hosts=hosts, host_source=_FINDING_SOURCE,
+                         source_only_hosts=True, reason=f"{layer} {reason}")
+        print(f"[!][Takeover] {layer} {reason}: {len(hosts)} host(s) not checked, "
+              f"their earlier takeover findings are kept")
+    except Exception:  # noqa: BLE001 - coverage bookkeeping never fails the scan
+        pass
+
+
+def _hosts_answering_2xx(recon_data: dict) -> set[str]:
+    """Hostnames http_probe saw serve a 2xx response on any URL."""
+    from urllib.parse import urlparse
+    out: set[str] = set()
+    for url, info in ((recon_data.get("http_probe") or {}).get("by_url") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        status = info.get("status_code")
+        if not isinstance(status, int) or not 200 <= status < 300:
+            continue
+        try:
+            host = urlparse(url).hostname
+        except ValueError:
+            continue
+        if host:
+            out.add(host.lower().rstrip("."))
+    return out
+
+
+def _is_active_resource(finding: dict, manual_review_auto_publish: bool = False) -> bool:
+    """A demoted CNAME candidate whose resource is proven live and claimed: the
+    CNAME target resolves, the host served a 2xx page, and a clean certificate
+    names the host. Some SaaS answer an unclaimed name with a 200 page, but
+    never with a valid certificate for the customer's name. DNS-level methods
+    (MX, SPF, TXT, NS) are about records, not the web page, and never drop."""
+    if manual_review_auto_publish:
+        return False
+    cert_clean = not (finding.get("cert_expired") or finding.get("cert_self_signed")
+                      or finding.get("cert_mismatched"))
+    return (
+        finding.get("verdict") == "manual_review"
+        and (finding.get("takeover_method") or "cname") == "cname"
+        and bool(finding.get("cname_target"))
+        and bool(finding.get("cname_alive"))
+        and bool(finding.get("host_answers_2xx"))
+        and bool(finding.get("cert_name_match")) and cert_clean
+        and not finding.get("cname_nxdomain")
+        and not finding.get("cert_provider_default")
+        and not finding.get("cert_absent")
+    )
+
+
+def _cert_names_host(host: str, subject_cn, sans) -> bool:
+    """True if the certificate names `host` (CN or SAN, one wildcard level)."""
+    if not host:
+        return False
+    host = host.strip().lower().rstrip(".")
+    names = ([subject_cn] if subject_cn else []) + list(sans or [])
+    for raw in names:
+        if not isinstance(raw, str) or not raw:
+            continue
+        name = raw.strip().lower().rstrip(".")
+        if name == host:
+            return True
+        if name.startswith("*."):
+            suffix = name[1:]  # ".example.com"
+            if host.endswith(suffix) and host[: -len(suffix)].count(".") == 0:
+                return True
+    return False
 
 
 # =============================================================================
@@ -114,6 +211,7 @@ def run_subdomain_takeover(
     confidence_threshold = int(settings.get("TAKEOVER_CONFIDENCE_THRESHOLD", 60))
     manual_review_auto_publish = bool(settings.get("TAKEOVER_MANUAL_REVIEW_AUTO_PUBLISH", False))
     ai_classifier_enabled = bool(settings.get("TAKEOVER_AI_CLASSIFIER", False))
+    ai_use_jev = bool(settings.get("TAKEOVER_AI_USE_JEV", False))
     ai_pipeline_model = settings.get("AI_PIPELINE_MODEL", "claude-opus-4-6")
 
     # Announce the AI cascade state up-front, regardless of whether candidates
@@ -128,8 +226,8 @@ def run_subdomain_takeover(
     # --------------------------------------------------------------
     # 1. Target collection
     # --------------------------------------------------------------
-    subdomains = _collect_subdomains(recon_data)
-    alive_urls = _collect_alive_urls(recon_data)
+    subdomains = _collect_subdomains(recon_data, settings)
+    alive_urls = _collect_alive_urls(recon_data, settings)
 
     print(f"[*][Takeover] {len(subdomains)} subdomain(s), {len(alive_urls)} alive URL(s)")
 
@@ -155,17 +253,22 @@ def run_subdomain_takeover(
     try:
         normalized: list[dict] = []
 
+        # A layer that raises costs its own targets, not the other layers.
         if subjack_enabled and subdomains:
-            subjack_raw = _run_subjack(
-                subdomains=sorted(subdomains),
-                work_dir=work_dir,
-                settings=settings,
-            )
-            for raw in subjack_raw:
-                norm = normalize_subjack_result(raw)
-                if norm:
-                    normalized.append(norm)
-            print(f"[+][Takeover] Subjack: {sum(1 for r in subjack_raw if r.get('vulnerable'))} vulnerable row(s)")
+            try:
+                subjack_raw = _run_subjack(
+                    subdomains=sorted(subdomains),
+                    work_dir=work_dir,
+                    settings=settings,
+                )
+                for raw in subjack_raw:
+                    norm = normalize_subjack_result(raw)
+                    if norm:
+                        normalized.append(norm)
+                print(f"[+][Takeover] Subjack: {sum(1 for r in subjack_raw if r.get('vulnerable'))} vulnerable row(s)")
+            except Exception as e:
+                print(f"[!][Takeover] Subjack layer failed ({type(e).__name__})")
+                _note_layer_unchecked("Subjack", subdomains, f"raised {type(e).__name__}")
 
         if nuclei_takeovers_enabled and alive_urls:
             try:
@@ -181,7 +284,8 @@ def run_subdomain_takeover(
                         normalized.append(norm)
                 print(f"[+][Takeover] Nuclei takeovers: {len(nuclei_raw)} raw finding(s)")
             except Exception as e:
-                print(f"[!][Takeover] Nuclei takeover scan failed: {e}")
+                print(f"[!][Takeover] Nuclei takeover scan failed ({type(e).__name__})")
+                _note_layer_unchecked("Nuclei", alive_urls, f"raised {type(e).__name__}")
 
         if settings.get("BADDNS_ENABLED", False) and subdomains:
             try:
@@ -196,7 +300,8 @@ def run_subdomain_takeover(
                         normalized.append(norm)
                 print(f"[+][Takeover] BadDNS: {len(baddns_raw)} raw finding(s)")
             except Exception as e:
-                print(f"[!][Takeover] BadDNS scan failed: {e}")
+                print(f"[!][Takeover] BadDNS scan failed ({type(e).__name__})")
+                _note_layer_unchecked("BadDNS", subdomains, f"raised {type(e).__name__}")
 
         # --------------------------------------------------------------
         # 3. Enrich with CNAME resolution + live-target validation
@@ -212,19 +317,27 @@ def run_subdomain_takeover(
         #       exploitable providers wildcard-resolve at the SaaS edge even
         #       when dangling, so we exempt them from this rule (the scorer
         #       enforces the exemption).
+        #   (c) host_answers_2xx -- http_probe saw the host serve a normal 2xx
+        #       page; an unclaimed resource answers with the provider's error.
         dns_data = recon_data.get("dns", {})
         cname_validation = bool(settings.get("TAKEOVER_CNAME_VALIDATION_ENABLED", True))
+        answered_2xx = _hosts_answering_2xx(recon_data)
         for n in normalized:
+            if n["hostname"] in answered_2xx:
+                n["host_answers_2xx"] = True
             cname = n.get("cname_target") or _lookup_cname_from_dns(dns_data, n["hostname"])
             if not cname:
                 continue
             n["cname_target"] = cname
             cname_provider = provider_from_cname(cname)
             current_provider = (n.get("takeover_provider") or "").lower()
-            if current_provider in ("", "unknown", "none"):
+            if is_placeholder_provider(current_provider):
                 if cname_provider:
                     n["takeover_provider"] = cname_provider
-            elif cname_provider and cname_provider != current_provider:
+            elif cname_provider and not same_provider_family(cname_provider, current_provider):
+                # Only a CNAME that names ANOTHER known provider disagrees: the
+                # suffix table is not complete (regional S3 endpoints, a SaaS's
+                # second edge domain), so an unknown CNAME proves nothing.
                 n["provider_mismatch"] = True
                 n["cname_provider"] = cname_provider
             if cname_validation:
@@ -240,6 +353,63 @@ def run_subdomain_takeover(
                     print(f"[!][Takeover] CNAME probe failed for {cname}: {e}")
 
         # --------------------------------------------------------------
+        # 3a2. Certificate-derived signals (Phase 3)
+        # --------------------------------------------------------------
+        # Gated on TAKEOVER_CERT_VALIDATION_ENABLED (mirrors the CNAME toggle
+        # above). Reads whatever get_cert_for returns: the 443 cert httpx
+        # captured with tlsx off, plus non-HTTP-port / bare-IP certs with tlsx
+        # on. A certificate answers directly two facts the module otherwise
+        # reconstructs from weak signals -- and works with NO CNAME at all.
+        cert_validation = bool(settings.get("TAKEOVER_CERT_VALIDATION_ENABLED", True))
+        if cert_validation:
+            from recon.helpers.cert_access import get_cert_for
+            for n in normalized:
+                host = n.get("hostname")
+                if not host:
+                    continue
+                cert = get_cert_for(recon_data, host, 443)
+                if cert is None:
+                    # No certificate data collected for this host: unknown, NOT
+                    # evidence of a dangling target. Leave every cert signal unset
+                    # so an unprobed host is not falsely promoted.
+                    continue
+                if cert.get("probe_status") is False:
+                    # A 443 handshake that was attempted and FAILED entirely is
+                    # consistent with a dangling target (positive signal).
+                    n["cert_absent"] = True
+                    continue
+                sans = [s for s in (cert.get("san") or []) if isinstance(s, str)]
+                n["cert_issuer"] = cert.get("issuer")
+                n["cert_subject_cn"] = cert.get("subject_cn")
+                n["cert_sans"] = sans
+                n["cert_expired"] = bool(cert.get("expired"))
+                n["cert_self_signed"] = bool(cert.get("self_signed"))
+                n["cert_mismatched"] = bool(cert.get("mismatched"))
+                n["cert_name_match"] = _cert_names_host(host, cert.get("subject_cn"), sans)
+                cert_prov = provider_from_cert(cert.get("issuer"), sans)
+                if cert_prov:
+                    n["cert_provider"] = cert_prov
+                # Only a SAN on the provider's own edge domain says which edge
+                # serves the host. An issuer says who signed the certificate
+                # (Google Trust Services also signs Cloudflare's; ACM and
+                # Cloudflare sign customers' own names), so it is recorded
+                # above and never names, nor contradicts, the provider.
+                edge_prov = provider_from_sans(sans)
+                if edge_prov:
+                    current = (n.get("takeover_provider") or "").lower()
+                    if is_placeholder_provider(current):
+                        n["takeover_provider"] = edge_prov
+                    elif not same_provider_family(edge_prov, current):
+                        # Same rule as the CNAME check: the edge's default
+                        # certificate (*.azurewebsites.net) corroborates a
+                        # generic `azure` template, it does not contradict it.
+                        n["cert_provider_mismatch"] = True
+                    # The edge presents its own default cert and does NOT
+                    # name this host -> claimable.
+                    if not n["cert_name_match"]:
+                        n["cert_provider_default"] = True
+
+        # --------------------------------------------------------------
         # 3b. AI cascade: WAF-block disambiguation
         # --------------------------------------------------------------
         # Subjack/Nuclei body fingerprints collide with WAF "no host" pages.
@@ -249,20 +419,55 @@ def run_subdomain_takeover(
         # ai_waf_likely back into score_finding() which subtracts 40 points
         # so AI-flagged collisions land in manual_review.
         if ai_classifier_enabled and ai_pipeline_model:
-            if normalized:
-                print(f"[*][Takeover-AI] Disambiguating {len(normalized)} candidate(s) via LLM cascade")
+            # The probe is a request of its own, so it goes only to a host this
+            # run admitted (scope and RoE, every address). A Nuclei finding is
+            # named after the URL that matched, which a followed redirect can put
+            # on a host no layer was handed.
+            from urllib.parse import urlsplit
+            admitted = set(subdomains)
+            for url in alive_urls:
+                try:
+                    host = (urlsplit(url).hostname or "").rstrip(".")
+                except ValueError:
+                    continue
+                if host:
+                    admitted.add(host)
+            probe_able = [n for n in normalized if n.get("hostname") in admitted]
+            if len(probe_able) != len(normalized):
+                print(f"[-][Takeover-AI] {len(normalized) - len(probe_able)} candidate(s) on a host "
+                      "this run did not admit -- not probed, their static signal stands")
+            # Skip the LLM for findings the certificate already settles: a clean
+            # cert naming this host proves the SaaS edge serves the legit
+            # customer, so the WAF-collision question is moot. A handshake is
+            # cheaper and deterministic than an LLM call.
+            to_disambiguate = [
+                n for n in probe_able
+                if not (n.get("cert_name_match") and not (n.get("cert_expired")
+                        or n.get("cert_self_signed") or n.get("cert_mismatched")))
+            ]
+            if to_disambiguate:
+                settled = len(probe_able) - len(to_disambiguate)
+                print(f"[*][Takeover-AI] Disambiguating {len(to_disambiguate)} candidate(s) via LLM cascade"
+                      + (f" ({settled} settled by certificate)" if settled else ""))
                 try:
                     _apply_ai_waf_disambiguation(
-                        findings=normalized,
+                        findings=to_disambiguate,
                         model=ai_pipeline_model,
                         user_id=os.environ.get("USER_ID", ""),
                         project_id=os.environ.get("PROJECT_ID", ""),
+                        engine=("jev" if ai_use_jev else "llm"),
                     )
                 except Exception as e:
                     # Never let AI failure abort the takeover scan -- emit warning
                     # and continue with the static findings.
                     print(f"[!][Takeover-AI] Cascade pass failed: {e}")
-            else:
+            elif probe_able:
+                # Candidates exist but a clean certificate already settled every
+                # one of them. Saying "no candidates" here would misreport a
+                # working cost optimisation as an empty scan.
+                print(f"[*][Takeover-AI] All {len(probe_able)} candidate(s) settled by "
+                      "certificate evidence -- no LLM calls needed")
+            elif not normalized:
                 # Cascade is on but Subjack/Nuclei produced zero candidates,
                 # so there's nothing for the LLM to classify. Log explicitly
                 # so the absence of [Takeover-AI] activity is intentional,
@@ -297,6 +502,16 @@ def run_subdomain_takeover(
         # --------------------------------------------------------------
         # 6. Package results
         # --------------------------------------------------------------
+        # A demoted candidate proven live and claimed (see _is_active_resource)
+        # is kept in the scan output for audit, not written as a finding. A
+        # dangling record (NXDOMAIN, a provider default cert, no TLS at all)
+        # always stays.
+        active = [f for f in scored if _is_active_resource(f, manual_review_auto_publish)]
+        if active:
+            print(f"[*][Takeover] {len(active)} candidate(s) are active resources "
+                  f"(live CNAME, 2xx page, valid certificate for the host) -- not reported")
+        scored = [f for f in scored if not _is_active_resource(f, manual_review_auto_publish)]
+
         by_target: dict[str, list[dict]] = {}
         by_provider: dict[str, int] = {}
         counts = {"confirmed": 0, "likely": 0, "manual_review": 0}
@@ -312,11 +527,17 @@ def run_subdomain_takeover(
         result = {
             "findings": scored,
             "by_target": by_target,
+            "active_resources": [
+                {k: f.get(k) for k in ("hostname", "cname_target", "takeover_provider",
+                                       "sources", "confidence", "cname_provider")}
+                for f in active
+            ],
             "summary": {
                 "total": len(scored),
                 "confirmed": counts["confirmed"],
                 "likely": counts["likely"],
                 "manual_review": counts["manual_review"],
+                "active_resources": len(active),
                 "by_provider": by_provider,
             },
             "scan_metadata": {
@@ -379,6 +600,7 @@ def _run_subjack(
     """
     if not shutil.which("subjack"):
         print("[!][Takeover][Subjack] binary not found in PATH -- skipping subjack layer")
+        _note_layer_unchecked("Subjack", subdomains, "binary not found")
         return []
 
     targets_file = work_dir / "subjack_targets.txt"
@@ -402,6 +624,7 @@ def _run_subjack(
 
     # Subjack is long-running under pathological conditions -- hard cap.
     run_timeout = max(60, int(settings.get("SUBJACK_RUN_TIMEOUT", 900)))
+    started = time.monotonic()
     try:
         proc = subprocess.run(
             cmd,
@@ -410,15 +633,25 @@ def _run_subjack(
             timeout=run_timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
+        tool_log.record("subjack", cmd, rc=None, duration_s=time.monotonic() - started,
+                        stdout=expired.stdout, stderr=expired.stderr, timed_out=True,
+                        files=[str(output_file)])
+        # It never says which names it reached, so every one stays unchecked;
+        # the rows it already wrote are still real findings.
         print(f"[!][Takeover][Subjack] run timed out after {run_timeout}s")
-        return []
+        _note_layer_unchecked("Subjack", subdomains, f"timed out after {run_timeout}s")
+        return _load_subjack_json(output_file) if output_file.exists() else []
     except FileNotFoundError:
         print("[!][Takeover][Subjack] binary not available")
+        _note_layer_unchecked("Subjack", subdomains, "binary not available")
         return []
+    tool_log.record("subjack", cmd, rc=proc.returncode, duration_s=time.monotonic() - started,
+                    stdout=proc.stdout, stderr=proc.stderr, files=[str(output_file)])
 
     if proc.returncode not in (0, None):
-        # Subjack sometimes exits non-zero when nothing is vulnerable -- log but continue
+        # Subjack sometimes exits non-zero when nothing is vulnerable, so the
+        # exit code cannot tell a failure from a clean run -- log but continue
         stderr = (proc.stderr or "").strip()
         if stderr:
             print(f"[!][Takeover][Subjack] stderr: {stderr[:300]}")
@@ -480,9 +713,10 @@ def _run_nuclei_takeover(urls: list[str], work_dir: Path, settings: dict) -> lis
     """
     if not is_docker_installed() or not is_docker_running():
         print("[!][Takeover][Nuclei] Docker unavailable -- skipping nuclei layer")
+        _note_layer_unchecked("Nuclei", urls, "Docker unavailable")
         return []
 
-    nuclei_image = settings.get("NUCLEI_DOCKER_IMAGE", "projectdiscovery/nuclei:latest")
+    nuclei_image = settings.get("NUCLEI_DOCKER_IMAGE", "projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb")
     try:
         pull_nuclei_docker_image(nuclei_image)
     except Exception as e:
@@ -499,6 +733,10 @@ def _run_nuclei_takeover(urls: list[str], work_dir: Path, settings: dict) -> lis
     # Force takeover-only template dirs. The full template set is mounted at
     # /root/nuclei-templates inside the nuclei container, so relative paths
     # resolve correctly.
+    # A uuid name so a timeout kills THIS container. vuln_scan's Nuclei and this
+    # one start together in GROUP 6, so a pid-based name would collide.
+    container_name = f"redamon-nuclei-takeover-{uuid.uuid4().hex[:12]}"
+    from recon.helpers.target_admission import admission_context
     cmd = build_nuclei_command(
         targets_file=str(targets_file),
         output_file=str(output_file),
@@ -515,29 +753,35 @@ def _run_nuclei_takeover(urls: list[str], work_dir: Path, settings: dict) -> lis
         follow_redirects=bool(settings.get("NUCLEI_FOLLOW_REDIRECTS", True)),
         max_redirects=int(settings.get("NUCLEI_MAX_REDIRECTS", 10)),
         interactsh=False,  # Takeover templates don't need OOB interactions
+        container_name=container_name,
+        max_host_error=int(settings.get("NUCLEI_MAX_HOST_ERROR", 30)),
+        ip_mode=bool(settings.get("IP_MODE")),
+        # An admitted candidate's 302 can name an excluded host (R-2).
+        roe_exclusions=bool(admission_context(settings).excluded),
     )
     print(f"[*][Takeover][Nuclei] {' '.join(cmd)}")
 
     run_timeout = max(120, int(settings.get("NUCLEI_TAKEOVER_RUN_TIMEOUT", 1800)))
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=run_timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        print(f"[!][Takeover][Nuclei] run timed out after {run_timeout}s")
-        return []
+        proc = run_tool_container(cmd, tool="nuclei-takeover", timeout=run_timeout,
+                                  name=container_name)
     except FileNotFoundError:
         print("[!][Takeover][Nuclei] docker binary missing")
+        _note_layer_unchecked("Nuclei", urls, "docker binary missing")
         return []
 
-    if proc.returncode not in (0, None):
+    if proc.timed_out:
+        # Stopped by its name; the JSONL it wrote before the cut is read below.
+        print(f"[!][Takeover][Nuclei] run timed out after {run_timeout}s -- container stopped, "
+              f"keeping its partial results")
+        _note_layer_unchecked("Nuclei", urls, f"timed out after {run_timeout}s")
+    elif proc.returncode not in (0, None):
         stderr = (proc.stderr or "").strip()
         if stderr:
             print(f"[!][Takeover][Nuclei] stderr: {stderr[:300]}")
+        # Nuclei exits 0 whether or not a template matched: anything else is a
+        # docker error, a kill or a fatal nuclei error (as vuln_scan reads it).
+        _note_layer_unchecked("Nuclei", urls, f"exited {proc.returncode}")
 
     # Fix ownership on output so we can read it as the recon user
     try:
@@ -568,6 +812,7 @@ def _run_baddns(
     """
     if not is_docker_installed() or not is_docker_running():
         print("[!][Takeover][BadDNS] Docker unavailable -- skipping baddns layer")
+        _note_layer_unchecked("BadDNS", subdomains, "Docker unavailable")
         return []
 
     baddns_image = settings.get("BADDNS_DOCKER_IMAGE", "redamon-baddns:latest")
@@ -580,9 +825,11 @@ def _run_baddns(
         )
         if inspect.returncode != 0:
             print(f"[!][Takeover][BadDNS] image {baddns_image} not found on host -- run `docker compose --profile tools build baddns-scanner`")
+            _note_layer_unchecked("BadDNS", subdomains, "image not found")
             return []
     except Exception as e:
         print(f"[!][Takeover][BadDNS] cannot inspect image: {e}")
+        _note_layer_unchecked("BadDNS", subdomains, "image inspect failed")
         return []
 
     targets_filename = "baddns_targets.txt"
@@ -607,11 +854,8 @@ def _run_baddns(
     if isinstance(nameservers, str):
         nameservers = [n.strip() for n in nameservers.split(",") if n.strip()]
 
-    # Unique container name so we can reliably `docker kill` on Python
-    # timeout. Without --name, a TimeoutExpired leaves an orphan container
-    # running on the host because subprocess.run kills the docker CLI but
-    # the daemon-owned container keeps going.
-    container_name = f"redamon-baddns-{os.getpid()}-{int(time.time())}"
+    # Named here (not by run_tool_container) so the printed command shows it.
+    container_name = tool_container_name("baddns")
     cmd = build_baddns_command(
         work_dir_host=work_dir_host,
         targets_filename=targets_filename,
@@ -624,43 +868,73 @@ def _run_baddns(
 
     run_timeout = max(120, int(settings.get("BADDNS_RUN_TIMEOUT", 1800)))
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=run_timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        print(f"[!][Takeover][BadDNS] run timed out after {run_timeout}s -- killing container")
-        # Reap the orphan so the host doesn't accumulate zombies
-        try:
-            subprocess.run(
-                ["docker", "kill", container_name],
-                capture_output=True, text=True, timeout=15, check=False,
-            )
-        except Exception as e:
-            print(f"[!][Takeover][BadDNS] failed to kill orphan container: {e}")
-        return []
+        proc = run_tool_container(cmd, tool="baddns", timeout=run_timeout, name=container_name)
     except FileNotFoundError:
         print("[!][Takeover][BadDNS] docker binary missing")
+        _note_layer_unchecked("BadDNS", subdomains, "docker binary missing")
         return []
 
-    if proc.returncode not in (0, None):
-        stderr = (proc.stderr or "").strip()
+    findings = _parse_baddns_stdout(proc.stdout)
+    if proc.timed_out:
+        print(f"[!][Takeover][BadDNS] run timed out after {run_timeout}s -- stopped it, "
+              f"keeping the {len(findings)} finding(s) it printed")
+        _note_layer_unchecked("BadDNS", _baddns_unfinished_targets(subdomains, findings),
+                              f"timed out after {run_timeout}s")
+    elif proc.returncode != 0:
+        stderr = proc.stderr.strip()
         if stderr:
             print(f"[!][Takeover][BadDNS] stderr: {stderr[:400]}")
+        # The batch entrypoint ends 0 however its targets went: anything else is
+        # a docker error, a kill or a refused targets file.
+        _note_layer_unchecked("BadDNS", subdomains, f"exited {proc.returncode}")
 
     # Surface the entrypoint's summary line on stderr so orchestrator logs
     # show scanned/skipped/findings totals even on successful runs.
-    stderr = (proc.stderr or "").strip()
+    stderr = proc.stderr.strip()
     if stderr:
         for summary_line in stderr.splitlines():
             if ("baddns-batch] summary:" in summary_line
                     or "] timeout after" in summary_line):
                 print(f"[*][Takeover][BadDNS] {summary_line}")
+    timed_out = _baddns_timed_out_targets(stderr, subdomains)
+    if timed_out:
+        _note_layer_unchecked("BadDNS", timed_out, "per-target timeout")
 
-    return _parse_baddns_stdout(proc.stdout or "")
+    return findings
+
+
+def _baddns_unfinished_targets(subdomains: list[str], findings: list[dict]) -> list[str]:
+    """The names a BadDNS run cut by its deadline may not have finished.
+
+    The batch entrypoint checks the targets file (``subdomains``, in order) one
+    name at a time and prints a name's findings only once it is done with it,
+    and stdout arrives in order. So every name before the last one with a
+    printed finding was finished. That one may have lost lines to the cut, and
+    the names after it may never have been reached; with nothing printed, none
+    is known finished. Only stdout counts: stderr may arrive out of step with it.
+    """
+    printed = {str(f.get("target") or "").strip().lower() for f in findings}
+    frontier = max((i for i, name in enumerate(subdomains) if name.lower() in printed),
+                   default=0)
+    return list(subdomains[frontier:])
+
+
+_BADDNS_TARGET_TIMEOUT = re.compile(r"\[baddns-batch\] timeout after \d+s on (\S+)\s*$")
+
+
+def _baddns_timed_out_targets(stderr: str, subdomains: Iterable[str]) -> list[str]:
+    """The names the batch entrypoint gave up on (its per-target timeout).
+
+    Only names this run asked about count: the line is read back from a
+    container's stderr.
+    """
+    asked = {s.lower() for s in subdomains}
+    names = set()
+    for line in (stderr or "").splitlines():
+        match = _BADDNS_TARGET_TIMEOUT.search(line.strip())
+        if match and match.group(1).lower() in asked:
+            names.add(match.group(1).lower())
+    return sorted(names)
 
 
 def _parse_baddns_stdout(stdout: str) -> list[dict]:
@@ -707,16 +981,33 @@ def _load_nuclei_jsonl(path: Path) -> list[dict]:
 # =============================================================================
 # Target collection
 # =============================================================================
-def _collect_subdomains(recon_data: dict) -> list[str]:
+def _roe_excluded_list(settings: Optional[dict]) -> list:
+    settings = settings or {}
+    return list(settings.get("ROE_EXCLUDED_HOSTS") or []) if settings.get("ROE_ENABLED") else []
+
+
+def _collect_subdomains(recon_data: dict, settings: Optional[dict] = None) -> list[str]:
     """
     Pull every resolvable subdomain from the DNS map. We include the root
-    domain too.
+    domain too: every root of a Domain batch run (recon_data["domains"]).
+
+    A group's recon file narrows that (§4.6): the scan root only when it is a
+    target, an EXACT group's listed hosts and nothing else. IP mode's synthetic
+    root is never a name to check. A partial run passes a `domains` list and
+    skips the group scope, but each of its roots is still checked only when
+    its group includes the root (L-22). The RoE applies in every mode.
     """
+    from recon.helpers.recon_scope import recon_scope
+    scope = recon_scope(recon_data)
     names: set[str] = set()
     dns_data = recon_data.get("dns") or {}
-    root = recon_data.get("domain") or recon_data.get("metadata", {}).get("target", "")
-    if root:
-        names.add(root.strip().lower())
+    roots = recon_data.get("domains")
+    if not isinstance(roots, list) or not roots:
+        roots = [recon_data.get("domain") or recon_data.get("metadata", {}).get("target", "")]
+    left_out = _roots_left_out(recon_data, roots, scope)
+    for root in roots:
+        if isinstance(root, str) and root.strip():
+            names.add(root.strip().lower())
 
     # DNS structure: dns.subdomains = { "sub.example.com": {ips: {...}, has_records: bool} }
     for name in (dns_data.get("subdomains") or {}).keys():
@@ -730,10 +1021,83 @@ def _collect_subdomains(recon_data: dict) -> list[str]:
             if isinstance(n, str) and n.strip():
                 names.add(n.strip().lower())
 
-    return [n for n in names if n and "." in n]
+    # Item 5: names whose urlscan deleted-service page this scan's verdict kept.
+    # A name from history joins only a group that takes found names (never an
+    # EXACT one) and only as a target of its scope; the RoE below applies too.
+    root_names = {r.strip().lower() for r in roots if isinstance(r, str) and r.strip()}
+    for host in (recon_data.get("urlscan") or {}).get("takeover_hosts") or []:
+        if not isinstance(host, str) or not host.strip() or not scope.may_inject:
+            continue
+        h = host.strip().strip(".").lower()
+        if scope.admits(h) if scope.mode else any(h.endswith("." + r) for r in root_names):
+            names.add(h)
+
+    names = {n for n in names if not n.startswith("ip-targets.") and n.strip(".") not in left_out}
+    if scope.mode and not isinstance(recon_data.get("domains"), list):
+        if scope.exact:
+            names |= set(scope.targets())
+        names = {n for n in names if scope.admits(n)}
+    names &= _ip_mode_selected(recon_data, names)
+    excluded = _roe_excluded_list(settings)
+    if excluded:
+        from recon.helpers.roe_scope import _is_roe_excluded
+        kept = {n for n in names if not _is_roe_excluded(n, excluded)}
+        if len(kept) != len(names):
+            print(f"[RoE] Takeover: skipped {len(names) - len(kept)} excluded name(s)")
+        names = kept
+    names = {n for n in names if n and "." in n}
+    if excluded and not (recon_data.get("metadata") or {}).get("ip_mode"):
+        from recon.helpers.target_admission import admission_context, admit_targets, known_addresses
+        if admission_context(settings, recon_data).ip_rules:
+            # Subjack and BadDNS resolve each name themselves (and the AI probe
+            # fetches it), so they may land on any address it has: under RoE IP
+            # or CIDR entries a name goes only when every address the run knows
+            # for it is allowed, and one with no known address is refused and
+            # kept as not checked (D2). IP mode keeps only names whose every
+            # address is an RoE-filtered target already.
+            known = known_addresses(recon_data)
+            names = set(admit_targets(settings, recon_data,
+                                      names={n: known.get(n, []) for n in sorted(names)},
+                                      module="takeover", resolves_names=True).names)
+    return list(names)
 
 
-def _collect_alive_urls(recon_data: dict) -> list[str]:
+def _roots_left_out(recon_data: dict, roots, scope) -> set:
+    """The roots whose own group leaves Include Root off: no name to check.
+
+    The group is the one the graph writers read (scope_groups_by_root: the
+    dict's scope_groups, else the partial run's, which _prepare_scope records),
+    so the takeover scan never checks a root they would skip. A root with no
+    group follows the dict's include_root_domain, on unless explicitly off, as
+    the builders' legacy flag does. IP mode has its own rule
+    (_ip_mode_selected).
+    """
+    if scope.ip_mode:
+        return set()
+    from graph_db.mixins.recon.scope import scope_groups_by_root
+    groups = scope_groups_by_root(recon_data)
+    left_out = set()
+    for root in roots:
+        name = str(root or "").strip().strip(".").lower()
+        if not name:
+            continue
+        group = groups.get(name)
+        if not (bool(group.get("include_root")) if group is not None else scope.include_root):
+            left_out.add(name)
+    return left_out
+
+
+def _ip_mode_selected(recon_data: dict, names) -> set:
+    """IP mode: the names the hostname rule selected (metadata.ip_mode_hosts).
+    A takeover is a dangling name; an IP-mode run's labels and addresses are
+    none, and a recorded name is no target (I-4). Outside IP mode: `names`."""
+    metadata = recon_data.get("metadata") or {}
+    if not metadata.get("ip_mode"):
+        return set(names)
+    return set(metadata.get("ip_mode_hosts") or {})
+
+
+def _collect_alive_urls(recon_data: dict, settings: Optional[dict] = None) -> list[str]:
     """
     Pull live HTTP/HTTPS URLs produced by httpx in GROUP 4. We only probe alive
     hosts with nuclei takeover templates -- dead hosts are subjack's job.
@@ -762,6 +1126,28 @@ def _collect_alive_urls(recon_data: dict) -> list[str]:
             if isinstance(url, str) and url.startswith(("http://", "https://")):
                 urls.add(url)
 
+    if (recon_data.get("metadata") or {}).get("ip_mode"):
+        from urllib.parse import urlsplit
+        selected = _ip_mode_selected(recon_data, ())
+
+        def host_of(url):
+            try:
+                return (urlsplit(url).hostname or "").rstrip(".").lower()
+            except ValueError:
+                return ""
+
+        urls = {u for u in urls if host_of(u) in selected}
+
+    excluded = _roe_excluded_list(settings)
+    if excluded:
+        from recon.helpers.roe_scope import _is_roe_excluded
+        urls = {u for u in urls if not _is_roe_excluded(u, excluded)}
+        if not (recon_data.get("metadata") or {}).get("ip_mode"):
+            from recon.helpers.target_admission import admission_context, admit_urls
+            if admission_context(settings, recon_data).ip_rules:
+                # Nuclei resolves each URL's host itself: the same address rule
+                # as the names Subjack gets.
+                urls = set(admit_urls(settings, recon_data, sorted(urls), module="takeover")[0])
     return sorted(urls)
 
 
@@ -789,6 +1175,11 @@ def _probe_for_ai_disambiguation(hostname: str, timeout: int = 10):
     re-trims to 4KB anyway, so capturing more is wasted memory).
     Catches every exception class -- a probe failure must NEVER abort the
     takeover scan.
+
+    Judges the FIRST response and never follows a redirect: a takeover
+    candidate is a host someone else may control, so its Location must not
+    pick the next destination (cloud metadata, the stack's own services, an
+    RoE-excluded host). A 3xx is returned as-is, Location included as data.
     """
     import requests
     import urllib3
@@ -797,11 +1188,13 @@ def _probe_for_ai_disambiguation(hostname: str, timeout: int = 10):
     schemes = ("https", "http")
     headers_base = {"User-Agent": "Mozilla/5.0 (compatible; RedAmon/4.7)"}
     for scheme in schemes:
+        # The HTTP fallback is a request of its own: it takes its own RoE slot.
+        request_pacer.acquire()
         try:
             r = requests.get(
                 f"{scheme}://{hostname}/",
                 timeout=timeout,
-                allow_redirects=True,
+                allow_redirects=False,
                 verify=False,
                 headers=headers_base,
             )
@@ -823,6 +1216,7 @@ def _apply_ai_waf_disambiguation(
     model: str,
     user_id: str,
     project_id: str,
+    engine: str = "llm",
 ) -> None:
     """
     For each takeover finding, probe the hostname, short-circuit on
@@ -872,6 +1266,7 @@ def _apply_ai_waf_disambiguation(
                 cache=cache,
                 user_id=user_id,
                 project_id=project_id,
+                engine=engine,
             )
             if result.get("source") == "ai_unavailable":
                 continue
@@ -879,6 +1274,7 @@ def _apply_ai_waf_disambiguation(
                 finding["ai_waf_likely"] = True
                 finding["ai_confidence"] = int(result["confidence"])
                 finding["ai_reasoning"] = result.get("reason") or ""
+                finding["ai_engine"] = "jev" if engine == "jev" else "llm"
         except Exception as e:
             print(f"[!][Takeover-AI] disambiguation failed for {finding.get('hostname','?')}: {e}")
             continue

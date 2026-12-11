@@ -61,7 +61,7 @@ CODEFIX_TOOLS = [
     },
     {
         "name": "github_write",
-        "description": "Create or overwrite a file. Use for new files only. Prefer github_edit for modifications.",
+        "description": "Create a new file, or replace a whole file. The whole file is shown to the user for review, like an edit. Prefer github_edit for modifications.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -73,7 +73,7 @@ CODEFIX_TOOLS = [
     },
     {
         "name": "github_bash",
-        "description": "Run a shell command in the repo directory. Full runtimes available: node/npm/yarn/pnpm, python3/pip, go, java/mvn, ruby/bundler, php/composer, dotnet, make/gcc/g++. Use for tests, linters, builds, dependency installs, and project tooling.",
+        "description": "Run a shell command in the repo directory, inside the isolated build sandbox. It has only the tools the system prompt's Build Sandbox section lists. Use for tests, linters, builds, dependency installs, and project tooling.",
         "input_schema": {
             "type": "object",
             "properties": {

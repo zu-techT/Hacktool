@@ -16,6 +16,7 @@
  * @vitest-environment node
  */
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: vi.fn().mockResolvedValue(null) }))
 
 const runCalls: string[] = []
@@ -40,6 +41,7 @@ const ROUTES: Record<string, { GET: (req: any) => Promise<Response> }> = {
   killChain: await import('./killChain/route'),
   netInitAccess: await import('./netInitAccess/route'),
   paramMatrix: await import('./paramMatrix/route'),
+  routeExposure: await import('./routeExposure/route'),
   secrets: await import('./secrets/route'),
   sharedInfra: await import('./sharedInfra/route'),
   supplyChain: await import('./supplyChain/route'),

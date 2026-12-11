@@ -8,6 +8,7 @@ import {
   isValidPortList, isValidStatusCodeList, isValidHeaderList, isValidTopPorts,
   validateProjectForm,
 } from './validation'
+import { roeExclusionProblem } from './roeScope'
 
 // === IPv4 ===
 describe('REGEX_IPV4', () => {
@@ -80,10 +81,10 @@ describe('REGEX_DOMAIN', () => {
 
 // === Subdomain prefix ===
 describe('REGEX_SUBDOMAIN_PREFIX', () => {
-  test.each(['www', 'api', 'a', 'test-host', 'a1b2'])
+  test.each(['www', 'api', 'a', 'test-host', 'a1b2', 'eu.api', 'a.b.c'])
     ('accepts valid: %s', (p) => expect(REGEX_SUBDOMAIN_PREFIX.test(p)).toBe(true))
 
-  test.each(['-start', 'end-', '', 'a'.repeat(64)])
+  test.each(['-start', 'end-', '', 'a'.repeat(64), 'a..b', '.a', 'a.', 'a.-b'])
     ('rejects invalid: %s', (p) => expect(REGEX_SUBDOMAIN_PREFIX.test(p)).toBe(false))
 })
 
@@ -195,6 +196,14 @@ describe('validateProjectForm', () => {
     expect(errors.some(e => e.field === 'targetIps')).toBe(true)
   })
 
+  test('rejects a target inside the Kali sandbox address pool, address or CIDR (G-05)', () => {
+    for (const ip of ['10.214.0.4', '10.214.255.254', '10.214.3.0/24']) {
+      const errors = validateProjectForm({ ...baseData, ipMode: true, targetDomain: '', targetIps: ['8.8.8.8', ip] })
+      expect(errors, ip).toEqual([{ field: 'targetIps', message: expect.stringContaining('Kali sandbox network') }])
+    }
+    expect(validateProjectForm({ ...baseData, ipMode: true, targetDomain: '', targetIps: ['10.213.255.0/24', '10.215.0.1'] })).toEqual([])
+  })
+
   test('validates naabu ports', () => {
     const errors = validateProjectForm({ ...baseData, naabuCustomPorts: '80,99999' })
     expect(errors.some(e => e.field === 'naabuCustomPorts')).toBe(true)
@@ -215,6 +224,37 @@ describe('validateProjectForm', () => {
     expect(errors.some(e => e.field === 'agentLhost')).toBe(true)
   })
 
+  test('a deeper target is accepted, with dotted prefixes', () => {
+    expect(validateProjectForm({ ...baseData, targetDomain: 'api.example.com', subdomainList: ['eu.v1.', '.'] })).toEqual([])
+  })
+
+  test('a public-suffix target is refused with its reason', () => {
+    const errors = validateProjectForm({ ...baseData, targetDomain: 'co.uk' })
+    expect(errors).toEqual([{ field: 'targetDomain', message: 'co.uk is a public suffix; enter a domain under it' }])
+  })
+
+  test('an IP literal target is refused: use IP mode', () => {
+    const errors = validateProjectForm({ ...baseData, targetDomain: '192.0.2.10' })
+    expect(errors.map(e => e.field)).toEqual(['targetDomain'])
+  })
+
+  test('a wildcard prefix or a full host as prefix is refused', () => {
+    const errors = validateProjectForm({ ...baseData, subdomainList: ['*', 'www.example.com.'] })
+    expect(errors.map(e => e.message)).toEqual([
+      'Invalid subdomain prefix: *', 'Invalid subdomain prefix: www.example.com',
+    ])
+  })
+
+  test('batch entries carry their own reason', () => {
+    const errors = validateProjectForm({
+      ...baseData, targetDomain: '', domainBatchMode: true,
+      domainBatchHosts: ['www.example.com', '*.co.uk', '192.0.2.10'],
+    })
+    expect(errors.map(e => e.field)).toEqual(['domainBatchHosts', 'domainBatchHosts'])
+    expect(errors[0].message).toMatch(/^\*\.co\.uk: a wildcard on a public suffix/)
+    expect(errors[1].message).toMatch(/^192\.0\.2\.10: an IP address/)
+  })
+
   test('skips empty optional fields', () => {
     const data = {
       ...baseData,
@@ -223,5 +263,44 @@ describe('validateProjectForm', () => {
       cypherfixGithubToken: '',
     }
     expect(validateProjectForm(data)).toEqual([])
+  })
+})
+
+// The form refused path and `*.domain` exclusions that the scan matcher applies
+// and MCP, presets and the RoE parser store, so a project holding one could not
+// be saved from the form at all (R-3b). It now asks the registry's question.
+describe('validateProjectForm: RoE excluded hosts', () => {
+  const baseData = { name: 'Test', ipMode: false, targetDomain: 'example.com', targetIps: [], subdomainList: [] }
+  const excluded = (hosts: unknown[]) => validateProjectForm({ ...baseData, roeExcludedHosts: hosts })
+
+  const APPLIED = [
+    'pay.example.com', 'intranet', '*.example.test', '192.0.2.11', '192.0.2.0/24',
+    '10.0.0.0/255.255.255.0', '2001:db8::1', '2001:db8::/32', '192.0.2.11/admin',
+    'admin.example.com/login', 'https://admin.example.com/x?y=1', 'Admin.Example.COM.:8443',
+    '*.example.com/admin', '', '  ',
+  ]
+  const EXCLUDE_NOTHING = ['0.5', '010.0.0.5', '10.0.0.0/33', '*.', '*.192.0.2.1', 'admin example.com', 'user@example.com']
+
+  test('every entry the matcher applies, path and *.domain forms included, saves', () => {
+    expect(excluded(APPLIED)).toEqual([])
+  })
+
+  test.each(EXCLUDE_NOTHING.map(e => [e]))('%j is refused because it would exclude nothing', (entry) => {
+    const errors = excluded(['example.com', entry])
+    expect(errors).toHaveLength(1)
+    expect(errors[0].field).toBe('roeExcludedHosts')
+    expect(errors[0].message).toContain('Excluded host 2')
+    expect(errors[0].message).toContain('would exclude nothing')
+    expect(errors[0].message).toContain(JSON.stringify(entry))
+  })
+
+  test('the form refuses exactly what the registry validator refuses', () => {
+    for (const entry of [...APPLIED, ...EXCLUDE_NOTHING]) {
+      expect(excluded([entry]).length === 0, entry).toBe(roeExclusionProblem(entry) === null)
+    }
+  })
+
+  test('a non-string entry is refused, not thrown on', () => {
+    expect(excluded([5]).map(e => e.field)).toEqual(['roeExcludedHosts'])
   })
 })

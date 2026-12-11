@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { reportCountable } from '@/lib/triage/reportable'
+import { internalError } from '@/lib/routeErrors'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -11,8 +13,8 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -25,7 +27,7 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (svc:Service {project_id: $pid})-[:USES_TECHNOLOGY]->(t)
        OPTIONAL MATCH (p:Port {project_id: $pid})-[:HAS_TECHNOLOGY]->(t)
        OPTIONAL MATCH (ex:ExploitGvm {project_id: $pid})-[:EXPLOITED_CVE]->(c)
-         WHERE ${notMuted('ex')}
+         WHERE ${notMuted('ex')} AND ${reportCountable('ex')}
        WITH t,
             collect(DISTINCT c.id)            AS cveIds,
             collect(DISTINCT toFloat(c.cvss)) AS cvssVals,
@@ -41,7 +43,8 @@ export async function GET(request: NextRequest) {
             kevCount,
             [x IN baseurls WHERE x IS NOT NULL]   AS baseurlsClean,
             [x IN (svcIps + portIps) WHERE x IS NOT NULL] AS ipsClean
-       RETURN t.name                              AS techName,
+       RETURN toString(id(t))                     AS nodeId,
+              t.name                              AS techName,
               t.version                           AS techVersion,
               size(cveIds)                        AS cveCount,
               CASE WHEN size(cvssClean) = 0 THEN null
@@ -59,6 +62,7 @@ export async function GET(request: NextRequest) {
     )
 
     const rows = result.records.map(r => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       techName: (r.get('techName') as string) || 'Unknown',
       techVersion: r.get('techVersion') as string | null,
       cveCount: toNum(r.get('cveCount')),
@@ -73,11 +77,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ rows, meta: { totalRows: rows.length } })
   } catch (error) {
-    console.error('Red-zone blastRadius error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Query failed', { log: 'Red-zone blastRadius error' })
   } finally {
     await session.close()
   }

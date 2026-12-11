@@ -16,6 +16,7 @@ Covers:
 
 Run with: python -m pytest recon/tests/test_graphql_deep.py -v -s
 """
+from recon.tests.pinned_images import image
 import pytest
 import json
 import os
@@ -40,9 +41,9 @@ sys.path.insert(0, _recon_dir)
 
 def _docker_available() -> bool:
     try:
-        r = subprocess.run(['docker', 'images', '-q', 'dolevf/graphql-cop:1.14'],
+        r = subprocess.run(['docker', 'image', 'inspect', image("dolevf/graphql-cop")],
                            capture_output=True, text=True, timeout=10)
-        return r.returncode == 0 and bool(r.stdout.strip())
+        return r.returncode == 0
     except Exception:
         return False
 
@@ -72,7 +73,7 @@ class TestGraphqlCopCLIAcceptance(unittest.TestCase):
     Unreachable target (127.0.0.1:1) used so tests don't depend on a live GraphQL
     service -- we only care that flags are parsed without 'no such option' errors.
     """
-    IMAGE = 'dolevf/graphql-cop:1.14'
+    IMAGE = image("dolevf/graphql-cop")
     UNREACHABLE = 'http://127.0.0.1:1/graphql'
 
     def _run(self, *extra_args, timeout=20) -> subprocess.CompletedProcess:
@@ -161,7 +162,7 @@ class TestGraphqlCopRealOutputParsing(unittest.TestCase):
         url = f'http://host.docker.internal:{self.server_port}/graphql'
         # Fall back to --network host on Linux (host.docker.internal may not resolve)
         cmd = ['docker', 'run', '--rm', '--network', 'host',
-               'dolevf/graphql-cop:1.14',
+               image("dolevf/graphql-cop"),
                '-t', f'http://127.0.0.1:{self.server_port}/graphql',
                '-o', 'json', '-f', *extra_args]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -546,7 +547,6 @@ class TestSettingsFlow(unittest.TestCase):
     """Verify camelCase DB fields round-trip through fetch_project_settings
     into SCREAMING_SNAKE_CASE Python settings, and then into correct cmd args."""
 
-    @pytest.mark.xfail(strict=True, reason="Part H triage (bucket-3): behavior/mapping/shape drifted from this assertion post-refactor; correctness unconfirmed - see green-up report")
     def test_every_camelcase_key_mapped_to_snake_case(self):
         """Mock the webapp HTTP call; verify every graphqlCop* field round-trips."""
         from project_settings import fetch_project_settings
@@ -575,7 +575,8 @@ class TestSettingsFlow(unittest.TestCase):
         with patch('requests.get', return_value=mock_resp):
             out = fetch_project_settings('p1', 'http://webapp:3000')
         self.assertTrue(out['GRAPHQL_COP_ENABLED'])
-        self.assertEqual(out['GRAPHQL_COP_DOCKER_IMAGE'], 'custom:1.0')
+        # Images are fixed: the row's value never reaches the settings.
+        self.assertEqual(out['GRAPHQL_COP_DOCKER_IMAGE'], image("dolevf/graphql-cop"))
         self.assertEqual(out['GRAPHQL_COP_TIMEOUT'], 99)
         self.assertTrue(out['GRAPHQL_COP_FORCE_SCAN'])
         self.assertTrue(out['GRAPHQL_COP_DEBUG'])
@@ -607,6 +608,8 @@ class TestSettingsFlow(unittest.TestCase):
         self.assertFalse(out['GRAPHQL_COP_TEST_BATCH_QUERY'])
         self.assertFalse(out['GRAPHQL_COP_TEST_DIRECTIVE_OVERLOADING'])
         self.assertFalse(out['GRAPHQL_COP_TEST_CIRCULAR_INTROSPECTION'])
+        # R-42: and graphql-cop itself, whose image would run them anyway
+        self.assertFalse(out['GRAPHQL_COP_ENABLED'])
         # Info-leak + CSRF checks still allowed
         self.assertTrue(out.get('GRAPHQL_COP_TEST_FIELD_SUGGESTIONS', True))
         self.assertTrue(out.get('GRAPHQL_COP_TEST_GRAPHIQL', True))
@@ -629,7 +632,7 @@ class TestSubprocessCmdConstruction(unittest.TestCase):
     def test_baseline_cmd(self):
         cmd = self._capture_cmd({'GRAPHQL_COP_ENABLED': True})
         self.assertEqual(cmd[:3], ['docker', 'run', '--rm'])
-        self.assertIn('dolevf/graphql-cop:1.14', cmd)
+        self.assertIn(image("dolevf/graphql-cop"), cmd)
         self.assertIn('-t', cmd)
         self.assertIn('https://x/graphql', cmd)
         self.assertIn('-o', cmd)
@@ -640,7 +643,7 @@ class TestSubprocessCmdConstruction(unittest.TestCase):
             'GRAPHQL_COP_ENABLED': True,
             'GRAPHQL_COP_DOCKER_IMAGE': 'my.reg/fork:custom'})
         self.assertIn('my.reg/fork:custom', cmd)
-        self.assertNotIn('dolevf/graphql-cop:1.14', cmd)
+        self.assertNotIn(image("dolevf/graphql-cop"), cmd)
 
     def test_force_scan_flag(self):
         cmd = self._capture_cmd({
@@ -675,13 +678,26 @@ class TestSubprocessCmdConstruction(unittest.TestCase):
         """Regression: never pass -e (1.14 rejects it; we post-filter)."""
         for settings in [
             {'GRAPHQL_COP_ENABLED': True},
+            {'GRAPHQL_COP_ENABLED': True, 'GRAPHQL_COP_TEST_GRAPHIQL': False},
+            {'GRAPHQL_COP_ENABLED': True,
+             **{f'GRAPHQL_COP_TEST_{k}': False for k in [
+                 'GRAPHIQL', 'TRACE_MODE', 'FIELD_SUGGESTIONS']}},
+        ]:
+            cmd = self._capture_cmd(settings)
+            self.assertNotIn('-e', cmd, f"regression: -e should never appear. cmd={cmd}")
+
+    def test_an_excluded_dos_test_builds_no_command(self):
+        """R-42: 1.14 cannot leave one test out, so excluding a DoS test skips graphql-cop."""
+        from recon.graphql_scan.misconfig import run_graphql_cop
+        for settings in [
             {'GRAPHQL_COP_ENABLED': True, 'GRAPHQL_COP_TEST_ALIAS_OVERLOADING': False},
             {'GRAPHQL_COP_ENABLED': True,
              **{f'GRAPHQL_COP_TEST_{k}': False for k in [
                  'ALIAS_OVERLOADING', 'BATCH_QUERY', 'DIRECTIVE_OVERLOADING']}},
         ]:
-            cmd = self._capture_cmd(settings)
-            self.assertNotIn('-e', cmd, f"regression: -e should never appear. cmd={cmd}")
+            with patch('subprocess.run') as run:
+                self.assertIsNone(run_graphql_cop('https://x/graphql', {}, settings))
+            run.assert_not_called()
 
 
 # ============================================================================

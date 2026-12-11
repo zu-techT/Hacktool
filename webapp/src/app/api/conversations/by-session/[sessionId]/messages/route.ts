@@ -1,23 +1,35 @@
 import { NextRequest, NextResponse } from 'next/server'
+import type { Prisma } from '@prisma/client'
+import { internalError } from '@/lib/routeErrors'
 import prisma from '@/lib/prisma'
 import { isInternalRequest } from '@/lib/session'
 import { requireEffectiveUser, requireConversationAccessBySession } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
+import { conversationRunRefusal } from '@/lib/authz/conversationRun'
+import { readOnlyConversationRefusal } from '@/lib/authz/conversationAccess'
+import { conversationTitleFromUserMessage } from '@/lib/agentQueryEnvelope'
 
 // POST /api/conversations/by-session/[sessionId]/messages
 // Append messages by session ID (used by the agent backend with X-Internal-Key -
-// carve-out; browser callers may only append to a session they own).
+// carve-out, only to a conversation of the run's own person and project; browser
+// callers may only append to a session they own).
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ sessionId: string }> }
 ) {
   try {
     const { sessionId } = await params
+    const internal = isInternalRequest(request)
 
-    if (!isInternalRequest(request)) {
+    if (!internal) {
       const eff = await requireEffectiveUser()
       if (eff instanceof NextResponse) return eff
       const guard = await requireConversationAccessBySession(eff, sessionId)
       if (guard instanceof NextResponse) return guard
+      const auth = await requirePermission(request, 'agent:chat', { projectId: guard.conversation.projectId })
+      if (auth instanceof NextResponse) return auth
+      const readOnly = await readOnlyConversationRefusal(guard.conversation.id)
+      if (readOnly) return readOnly
     }
 
     const body = await request.json()
@@ -38,6 +50,9 @@ export async function POST(
       conversation = await prisma.conversation.create({
         data: { projectId, userId, sessionId },
       })
+    } else if (internal) {
+      const refused = conversationRunRefusal(conversation, body, sessionId)
+      if (refused) return refused
     }
 
     // Support single or batch messages. Each item may carry optional
@@ -69,7 +84,7 @@ export async function POST(
         conversationId: conversation.id,
         sequenceNum: nextSeq++,
         type: item.type,
-        data: item.data as any,
+        data: item.data as Prisma.InputJsonValue,
         memberIdKey: item.memberIdKey ?? null,
         fireteamIdKey: item.fireteamIdKey ?? null,
       })),
@@ -77,9 +92,14 @@ export async function POST(
 
     // Auto-set title from first user message if title is empty
     if (!conversation.title && items.some(i => i.type === 'user_message')) {
-      const firstUserMsg = items.find(i => i.type === 'user_message')
-      if (firstUserMsg && typeof (firstUserMsg.data as any)?.content === 'string') {
-        const title = (firstUserMsg.data as any).content.substring(0, 100)
+      const firstData = items.find(i => i.type === 'user_message')?.data
+      const content = typeof firstData === 'object' && firstData !== null && 'content' in firstData
+        ? firstData.content : undefined
+      if (typeof content === 'string') {
+        // A node-scoped first message embeds the whole node context; derive a
+        // readable "<node>: <request>" title rather than titling the chat with
+        // the context blob.
+        const title = conversationTitleFromUserMessage(content)
         await prisma.conversation.update({
           where: { id: conversation.id },
           data: { title },
@@ -95,10 +115,6 @@ export async function POST(
 
     return NextResponse.json({ count: created.count, conversationId: conversation.id }, { status: 201 })
   } catch (error) {
-    console.error('Failed to save messages by session:', error)
-    return NextResponse.json(
-      { error: 'Failed to save messages' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to save messages', { log: 'Failed to save messages by session' })
   }
 }

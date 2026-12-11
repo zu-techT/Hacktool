@@ -141,6 +141,72 @@
   --graph-selection-ring: var(--color-green-500);
 
   /* ═══════════════════════════════════════════════════════════════════════════
+     DATA TABLES
+     The one place a data table's colours are decided. Every table in the app --
+     Priority Board, All Nodes, the Red Zone set, the settings lists -- paints
+     from these and nothing else, so the whole product reads as one table.
+     Geometry (padding, font size, widths) stays with each table; only colour,
+     border and ink are shared.
+     ═══════════════════════════════════════════════════════════════════════════ */
+  --table-surface: var(--bg-primary);            /* sheet the rows sit on */
+  --table-border: var(--border-default);         /* outer frame of the scroller */
+  --table-header-bg: var(--bg-tertiary);
+  --table-header-fg: var(--text-secondary);
+  --table-header-border: var(--border-default);  /* under the header row */
+  --table-cell-fg: var(--text-primary);
+  --table-cell-fg-muted: var(--text-secondary);  /* supporting columns */
+  --table-row-border: var(--border-subtle);      /* between rows */
+  --table-row-hover-bg: var(--bg-hover);
+
+  /* The zebra is a wash ON TOP of whichever surface the row sits on, not a
+     colour of its own, so it is the one value that cannot derive from a
+     semantic token: white at 3% over near-black, black at 2.2% over white. */
+  --table-row-zebra-bg: rgba(255, 255, 255, 0.03);
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     SETTINGS FORMS
+     The one place a settings form's colours are decided (worn via `.formSkin`
+     in ProjectForm.module.css). Three layers, each a distinct shade from the
+     one it sits on: the section card, a group panel one step up from it, and
+     the fields, recessed below both. Text has exactly two inks: `--form-ink`
+     for labels, titles and values, `--form-ink-muted` for descriptions and
+     hints. Colour is reserved for icons, borders and emphasis: the status inks
+     are 400-level here to glow on near-black, 700/800 in light, where amber and
+     green need the 800 to clear 4.5:1 as bold text on their own tint.
+     ═══════════════════════════════════════════════════════════════════════════ */
+  --form-surface: var(--color-gray-900);
+  --form-header-bg: var(--color-gray-850);
+  --form-panel-bg: #222226;
+  --form-panel-border: #2f2f35;
+  --form-divider: #313137;
+
+  --form-field-bg: #0b0b0d;
+  --form-field-border: var(--color-gray-700);
+  --form-field-border-hover: var(--color-gray-600);
+  --form-field-disabled-bg: #131316;
+  --form-focus: var(--color-blue-500);
+  --form-focus-ring: rgba(59, 130, 246, 0.28);
+
+  --form-ink: var(--color-gray-100);
+  --form-ink-muted: var(--color-gray-400);
+  /* Bold inside muted text: one step up from muted, not the white of --form-ink,
+     which glares against the grey prose around it. */
+  --form-ink-emphasis: var(--color-gray-300);
+  --form-ink-faint: var(--color-gray-500);
+
+  --form-info: var(--color-blue-400);
+  --form-success: var(--color-green-400);
+  --form-warning: var(--color-amber-400);
+  --form-danger: var(--color-red-400);
+  --form-passive: var(--color-cyan-400);
+  --form-high: var(--color-orange-400);
+
+  --form-toggle-off-bg: var(--color-gray-700);
+  --form-toggle-off-border: var(--color-gray-600);
+  --form-toggle-knob: var(--color-gray-300);
+  --form-toggle-on-bg: var(--color-blue-500);
+
+  /* ═══════════════════════════════════════════════════════════════════════════
      INTERACTIVE ELEMENTS
      ═══════════════════════════════════════════════════════════════════════════ */
   --toggle-bg: var(--color-gray-700);
@@ -155,4 +221,84 @@
   --drawer-header-bg: var(--bg-primary);
   --drawer-section-info: var(--color-blue-500);
   --drawer-section-properties: var(--color-violet-500);
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     BADGES
+     The chip palette of the Priority Board and Insights: tier, disposition,
+     verdict, signal. A tint that reads on near-black vanishes on white, so each
+     triplet is declared per theme: here a translucent wash under a light ink,
+     in light.css an opaque pastel under a dark one. The worst pair measures
+     6.1:1 in either theme at the 11px a chip is set in.
+     ═══════════════════════════════════════════════════════════════════════════ */
+  --badge-danger-bg: rgba(239, 68, 68, 0.16);
+  --badge-danger-bd: rgba(248, 113, 113, 0.45);
+  --badge-danger-fg: #fca5a5;
+  --badge-warn-bg: rgba(249, 115, 22, 0.16);
+  --badge-warn-bd: rgba(251, 146, 60, 0.45);
+  --badge-warn-fg: #fdba74;
+  --badge-amber-bg: rgba(245, 158, 11, 0.16);
+  --badge-amber-bd: rgba(251, 191, 36, 0.45);
+  --badge-amber-fg: #fcd34d;
+  --badge-info-bg: rgba(59, 130, 246, 0.16);
+  --badge-info-bd: rgba(96, 165, 250, 0.45);
+  --badge-info-fg: #93c5fd;
+  --badge-ok-bg: rgba(34, 197, 94, 0.16);
+  --badge-ok-bd: rgba(74, 222, 128, 0.45);
+  --badge-ok-fg: #86efac;
+  --badge-neutral-bg: rgba(255, 255, 255, 0.07);
+  --badge-neutral-bd: var(--border-strong);
+  --badge-neutral-fg: var(--color-gray-300);
+  /* De-emphasised ink for 11px supporting lines: --text-tertiary measures under
+     AA behind them, this is the dimmest pair that holds. */
+  --badge-muted-fg: var(--color-gray-400);
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     CHARTS
+     Chart marks only (chips keep the badge palette). Built from the ramps and
+     validated per theme with the dataviz palette checker against the card
+     surface (gray-900 here, gray-50 in light.css), in the stack order each set
+     is drawn: every run passes. Tier and the evidence ladder are ordered, so
+     each is one hue's ramp; the rest are categorical.
+     ═══════════════════════════════════════════════════════════════════════════ */
+  /* Ordinal red: on dark the urgent end is the lightest. */
+  --chart-tier-1: var(--color-red-300);
+  --chart-tier-2: var(--color-red-400);
+  --chart-tier-3: var(--color-red-600);
+  --chart-tier-4: var(--color-red-800);
+  /* Stack order reportable | candidate | info | excluded. Info and excluded are
+     teal and violet, not grey: a grey mark fails the chroma floor. */
+  --chart-disp-reportable: var(--color-green-600);
+  --chart-disp-candidate: var(--color-blue-600);
+  --chart-disp-info: var(--color-teal-600);
+  --chart-disp-excluded: var(--color-violet-600);
+  /* Sections, decided-by, review verdicts, IP ownership, port class, observed / declared. */
+  --chart-cat-1: var(--color-blue-500);
+  --chart-cat-2: var(--color-amber-600);
+  --chart-cat-3: var(--color-violet-600);
+  --chart-cat-4: var(--color-teal-600);
+  /* KEV against the rest, checked on all pairs because it is drawn as a scatter. */
+  --chart-kev: var(--color-red-600);
+  --chart-kev-other: var(--color-blue-500);
+  /* Step outcome. Not green / red: those two collapse under deuteranopia. */
+  --chart-ok: var(--color-teal-600);
+  --chart-fail: var(--color-orange-600);
+  /* Coverage, stack order complete | no input | partial | not scanned | failed. */
+  --chart-cov-complete: var(--color-green-600);
+  --chart-cov-noinput: var(--color-blue-600);
+  --chart-cov-partial: var(--color-amber-600);
+  --chart-cov-notscanned: var(--color-violet-500);
+  --chart-cov-failed: var(--color-red-600);
+  /* Secret liveness, stack order live | no verdict | never checked | format only | rejected. */
+  --chart-sec-live: var(--color-red-500);
+  --chart-sec-noverdict: var(--color-violet-500);
+  --chart-sec-never: var(--color-amber-600);
+  --chart-sec-format: var(--color-cyan-600);
+  --chart-sec-rejected: var(--color-blue-600);
+  /* Ordinal blue evidence ladder: brighter is closer to proof on a dark surface. */
+  --chart-ev-general: var(--color-blue-700);
+  --chart-ev-scanner: var(--color-blue-500);
+  --chart-ev-proven: var(--color-blue-300);
+  /* De-emphasis grey for a remainder that is not a series (the flow's "not
+     counted" group), checked only for its separation from the band beside it. */
+  --chart-rest: var(--color-gray-500);
 }

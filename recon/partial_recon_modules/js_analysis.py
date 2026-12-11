@@ -7,7 +7,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from recon.partial_recon_modules.helpers import _is_valid_url
+from recon.partial_recon_modules.graph_builders import declared_only_unsafe, graph_scope_subdomains, quarantined
+from recon.partial_recon_modules.helpers import (
+    _is_valid_url, _scope_partial_urls, ip_mode_recon, partial_settings, scope_roots, root_orgs,
+)
 
 
 def run_jsrecon(config: dict) -> None:
@@ -24,22 +27,21 @@ def run_jsrecon(config: dict) -> None:
     results into the graph via update_graph_from_js_recon.
     """
     from recon.main_recon_modules.js_recon import run_js_recon
-    from recon.project_settings import get_settings
 
-    domain = config["domain"]
+    roots = scope_roots(config)
 
     user_id = os.environ.get("USER_ID", "")
     project_id = os.environ.get("PROJECT_ID", "")
 
     print(f"[*][Partial Recon] Loading project settings...")
-    settings = get_settings()
+    settings = partial_settings(config)
 
     # Force-enable JS Recon since the user explicitly chose to run it
     settings['JS_RECON_ENABLED'] = True
 
     print(f"\n{'=' * 50}")
     print(f"[*][Partial Recon] JS Recon Scanner")
-    print(f"[*][Partial Recon] Domain: {domain}")
+    print(f"[*][Partial Recon] Roots: {', '.join(roots)}")
     print(f"{'=' * 50}\n")
 
     # Parse user targets -- JS Recon accepts URLs (same as Jsluice/Katana)
@@ -71,6 +73,8 @@ def run_jsrecon(config: dict) -> None:
     # Build target URLs from Neo4j graph (or start empty if user unchecked graph targets)
     include_graph = config.get("include_graph_targets", True)
     target_urls = []
+    graph_js_urls = []
+    graph_subdomains = []
 
     if include_graph:
         print(f"[*][Partial Recon] Querying graph for targets (BaseURLs + Endpoints)...")
@@ -83,6 +87,7 @@ def run_jsrecon(config: dict) -> None:
                     result = session.run(
                         """
                         MATCH (e:Endpoint {user_id: $uid, project_id: $pid})
+                        WHERE NOT """ + declared_only_unsafe("e") + """ AND NOT """ + quarantined("e") + """
                         RETURN DISTINCT e.baseurl + e.path AS url
                         """,
                         uid=user_id, pid=project_id,
@@ -105,18 +110,41 @@ def run_jsrecon(config: dict) -> None:
                         if url and url not in target_urls:
                             target_urls.append(url)
 
+                    # The crawler's exclude list keeps /static/ and /_next/static
+                    # bundles out of the Endpoints, so the JS files the last run
+                    # analyzed are read from their js_file nodes. A source-map
+                    # pseudo-file (map_url#source) is not a URL to fetch.
+                    result = session.run(
+                        """
+                        MATCH (f:JsReconFinding {user_id: $uid, project_id: $pid, finding_type: 'js_file'})
+                        WHERE f.source_url STARTS WITH 'http' AND NOT f.source_url CONTAINS '#'
+                        RETURN DISTINCT f.source_url AS url
+                        """,
+                        uid=user_id, pid=project_id,
+                    )
+                    for record in result:
+                        url = record["url"]
+                        if isinstance(url, str) and url.startswith(("http://", "https://")) and "#" not in url:
+                            graph_js_urls.append(url)
+
+                    graph_subdomains = graph_scope_subdomains(
+                        session, user_id, project_id, roots, config.get("domain_groups"))
+
                 print(f"[+][Partial Recon] Found {len(target_urls)} URLs from graph")
             else:
                 print("[!][Partial Recon] Neo4j not reachable, cannot fetch graph inputs")
     else:
         print(f"[*][Partial Recon] Skipping graph targets (user opted out)")
 
-    # Add user-provided URLs to target list
     if user_urls:
         print(f"[*][Partial Recon] Adding {len(user_urls)} user-provided URLs")
-        for url in user_urls:
-            if url not in target_urls:
-                target_urls.append(url)
+    js_file_urls = set(graph_js_urls) - set(target_urls)
+    target_urls, scope_hosts = _scope_partial_urls(
+        target_urls + sorted(js_file_urls), user_urls, graph_subdomains, settings, roots,
+        domain_groups=config.get("domain_groups"),
+    )
+    if js_file_urls:
+        print(f"[+][Partial Recon] {len(js_file_urls & set(target_urls))} JS file(s) from the last JS Recon run")
 
     # Check for uploaded JS files (they're loaded by run_js_recon internally)
     has_uploaded_files = False
@@ -138,35 +166,16 @@ def run_jsrecon(config: dict) -> None:
     # It reads from resource_enum.discovered_urls and http_probe.by_url
     # We populate discovered_urls with all our target URLs
     # and http_probe.by_url as an empty dict (no live probe data in partial mode)
-    subdomains = []
-    if include_graph:
-        try:
-            from graph_db import Neo4jClient
-            with Neo4jClient() as graph_client:
-                if graph_client.verify_connection():
-                    driver = graph_client.driver
-                    with driver.session() as session:
-                        result = session.run(
-                            """
-                            MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
-                                  -[:HAS_SUBDOMAIN]->(s:Subdomain)
-                            RETURN collect(DISTINCT s.name) AS subdomains
-                            """,
-                            domain=domain, uid=user_id, pid=project_id,
-                        )
-                        record = result.single()
-                        if record:
-                            subdomains = record["subdomains"] or []
-        except Exception:
-            pass
-
-    combined_result = {
-        "domain": domain,
+    combined_result = ip_mode_recon({
+        "domain": roots[0] if roots else "",
+        "domains": roots,
+        "subdomains": scope_hosts,
         "dns": {
-            "subdomains": [{"subdomain": s, "source": "graph"} for s in subdomains],
+            "subdomains": [{"subdomain": s, "source": "graph"} for s in graph_subdomains],
         },
         "resource_enum": {
-            "discovered_urls": target_urls,
+            "discovered_urls": [u for u in target_urls if u not in js_file_urls],
+            "js_urls": [u for u in target_urls if u in js_file_urls],
         },
         "http_probe": {
             "by_url": {},
@@ -174,7 +183,7 @@ def run_jsrecon(config: dict) -> None:
         "metadata": {
             "project_id": project_id,
         },
-    }
+    }, settings)
 
     # Run JS Recon analysis (same function as the full pipeline)
     print(f"[*][Partial Recon] Running JS Recon analysis...")
@@ -185,7 +194,14 @@ def run_jsrecon(config: dict) -> None:
     endpoints_count = len(js_recon_data.get("endpoints", []))
     print(f"[+][Partial Recon] JS Recon found {secrets_count} secrets, {endpoints_count} endpoints")
 
-    if not js_recon_data or (not secrets_count and not endpoints_count):
+    # A host analyzed with nothing found still gets its coverage stamp: that
+    # "analyzed, no findings" is what tells it apart from "never analyzed".
+    # Every finding category is a list the writer ingests; a run that covered
+    # no host (uploads only, or every host RoE-excluded) can still have found
+    # DOM sinks or dependency-confusion packages.
+    covered = (js_recon_data.get("scan_metadata") or {}).get("coverage", {}).get("hosts")
+    found = any(isinstance(rows, list) and rows for rows in js_recon_data.values())
+    if not js_recon_data or (not found and not covered):
         print("[*][Partial Recon] No JS Recon findings to update in graph")
         if not js_recon_data.get("scan_metadata", {}).get("js_files_analyzed", 0):
             print("[*][Partial Recon] No JS files were found/analyzed. Ensure target URLs contain .js files.")
@@ -229,7 +245,7 @@ def run_jsrecon(config: dict) -> None:
                         elif needs_user_input:
                             user_input_id = str(uuid.uuid4())
                             graph_client.create_user_input_node(
-                                domain=domain,
+                                domain=roots,
                                 user_input_data={
                                     "id": user_input_id,
                                     "input_type": "urls",
@@ -238,6 +254,7 @@ def run_jsrecon(config: dict) -> None:
                                 },
                                 user_id=user_id,
                                 project_id=project_id,
+                                root_orgs=root_orgs(roots),
                             )
                             for url in user_urls:
                                 parsed = _urlparse(url)
@@ -249,7 +266,7 @@ def run_jsrecon(config: dict) -> None:
                                                   b.host = $host,
                                                   b.updated_at = datetime()
                                     WITH b
-                                    MATCH (ui:UserInput {id: $ui_id})
+                                    MATCH (ui:UserInput {id: $ui_id, user_id: $uid, project_id: $pid})
                                     MERGE (ui)-[:PRODUCED]->(b)
                                     """,
                                     ui_id=user_input_id, url=base_url,
@@ -257,7 +274,7 @@ def run_jsrecon(config: dict) -> None:
                                     host=parsed.netloc.split(":")[0],
                                 )
                             graph_client.update_user_input_status(
-                                user_input_id, "completed", stats
+                                user_input_id, "completed", stats, user_id=user_id, project_id=project_id
                             )
                             print(f"[+][Partial Recon] Created UserInput + linked user URLs via PRODUCED")
 

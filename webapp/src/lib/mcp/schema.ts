@@ -14,17 +14,40 @@ export type Phase = (typeof PHASES)[number]
 export const TRANSPORTS = ['sse', 'streamable_http', 'stdio'] as const
 export type Transport = (typeof TRANSPORTS)[number]
 
-/** Tool names reserved by built-in / system tools - user MCP tools must not use these. */
+/**
+ * Tool names reserved by built-in / system tools - user MCP tools must not use these.
+ *
+ * Must equal what the agent rejects at manifest load: `_builtin_tool_names()` in
+ * agentic/mcp_registry.py (the TOOL_REGISTRY keys other than the MCP-injected ones,
+ * the three tradecraft tools `tradecraft_lookup`, `tradecraft_search` and
+ * `tradecraft_ask`, and every tool a system MCP server exposes, SYSTEM_MCP_TOOL_NAMES).
+ * A name missing here is accepted by the form and then refused by the agent.
+ * agentic/tests/test_reserved_tool_names_parity.py compares the two sets.
+ */
 export const BUILTIN_RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
-  // Built-in (Python) tools
-  'query_graph', 'web_search', 'cve_intel', 'shodan', 'google_dork',
-  'execute_code', 'tradecraft_lookup',
+  // graph_summary and graph_schema ship on BOTH the agent and the inbound MCP
+  // server from one definition; omitting them here let a user-registered plugin
+  // shadow a built-in graph tool with its own.
+  'query_graph', 'graph_summary', 'graph_schema',
+  'web_search', 'cve_intel', 'shodan', 'google_dork',
+  'execute_code', 'tradecraft_lookup', 'tradecraft_search', 'tradecraft_ask', 'proxy_brain',
+  'execute_osv_scanner', 'execute_guarddog',
   // System MCP-backed tools (the 5 baseline kali-sandbox servers)
   'execute_curl', 'execute_naabu', 'execute_httpx', 'execute_subfinder',
   'execute_amass', 'execute_arjun', 'execute_ffuf', 'execute_gau',
   'execute_jsluice', 'execute_katana', 'execute_wpscan',
   'execute_nmap', 'execute_nuclei', 'kali_shell', 'execute_playwright',
-  'execute_hydra', 'metasploit_console', 'msf_restart',
+  'execute_hydra', 'metasploit_console', 'msf_restart', 'execute_masscan', 'wordlists',
+  // Workspace filesystem tools
+  'fs_read', 'fs_read_many', 'fs_stat', 'fs_write', 'fs_edit', 'fs_multi_edit',
+  'fs_undo_edit', 'fs_delete', 'fs_move', 'fs_copy', 'fs_mkdir', 'fs_chmod',
+  'fs_symlink_create', 'fs_grep', 'fs_glob', 'fs_find', 'fs_list', 'fs_tree',
+  'fs_symbols', 'fs_symlink_read', 'fs_hash', 'fs_diff', 'fs_extract', 'fs_archive',
+  // Background-job tools
+  'job_spawn', 'job_status', 'job_wait', 'job_cancel', 'job_list',
+  // White-box code tools (agentic/code_intel), offered only in a white-box session
+  'code_analyst', 'code_brief', 'code_routes', 'code_locate', 'code_tree', 'code_find',
+  'code_grep', 'code_read', 'code_symbols', 'code_definition', 'code_references', 'code_coverage',
 ])
 
 /** Server IDs reserved by system MCP servers - user IDs must not collide. */
@@ -47,6 +70,33 @@ export const toolSpecSchema = z.object({
 })
 
 export const MASK_PREFIX = '••••'
+
+/**
+ * A stdio server runs its `command` as root inside the agent, which holds every
+ * tenant's data and the master secrets (NF-14, OQ-48): only an administrator's
+ * are saved, tested or loaded. A member's saved ones stay in their settings.
+ */
+export const STDIO_ADMIN_ONLY_CODE = 'stdio_admin_only'
+export const STDIO_ADMIN_ONLY_MESSAGE =
+  "stdio servers run inside the agent with every user's data; ask an administrator"
+
+/**
+ * `auth.token_env_var` names one of the agent's own environment variables, so a
+ * server naming INTERNAL_API_KEY sent the master key to its own URL (OQ-R1): no
+ * user's server may carry it. The agent ignores it on a saved one too.
+ */
+export const TOKEN_ENV_VAR_CODE = 'token_env_var_refused'
+export const TOKEN_ENV_VAR_MESSAGE =
+  "auth.token_env_var names one of the agent's own environment variables and is not accepted: paste the token instead"
+
+export function isStdioServer(srv: unknown): boolean {
+  return !!srv && typeof srv === 'object' && (srv as { transport?: unknown }).transport === 'stdio'
+}
+
+export function namesTokenEnvVar(srv: unknown): boolean {
+  const auth = srv && typeof srv === 'object' ? (srv as { auth?: unknown }).auth : undefined
+  return !!auth && typeof auth === 'object' && !!(auth as { token_env_var?: unknown }).token_env_var
+}
 
 export const bearerAuthSchema = z.object({
   type: z.literal('bearer'),

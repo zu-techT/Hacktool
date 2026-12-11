@@ -49,8 +49,13 @@ services/knowledge_base/tests/
 
 # ---------- Runtime logs (mounted at runtime; shouldn't bake into image) ----------
 agentic/logs/
+# *.log below matches the context root only, so these nested folders need naming.
+agentic/cypherfix_codefix/logs/
+agentic/cypherfix_triage/logs/
 *.log
 logs/
+# The MCP presets' data, mounted at /app/logs at runtime; it may hold target data.
+agentic/mcp-data/
 
 # ---------- Agent scratch + worktrees ----------
 .claude/
@@ -67,3 +72,15 @@ logs/
 .env
 .env.*
 !.env.example
+
+# ---------- Shadows of baked packages ----------
+# agentic/Dockerfile bakes services/knowledge_base/ at /app/knowledge_base/ and
+# then runs `COPY agentic/ ./`, so anything here would overwrite it. An empty
+# kb_config.yaml here replaced the real KB config, and a root-owned local copy
+# outlives its removal from git (tests/test_agent_image_no_shadowed_copy.py).
+agentic/knowledge_base/
+
+# ---------- Runtime-installed data ----------
+# run_amass copies the image's own baked list here on first use; shipping it
+# back into the build context would add it to the image a second time.
+recon/wordlists/jhaddix-all.txt

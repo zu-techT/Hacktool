@@ -3,22 +3,28 @@
 # Rendered by modules/nginx.sh: __TOKENS__ are replaced, then installed to
 # /etc/nginx/sites-available/redamon, `nginx -t` gates the deploy, then reload.
 #
-# THREAT MODEL (verified against the codebase): the agent (:8090) exposes four WS paths;
-# THREE are UNAUTHENTICATED (/ws/kali-terminal is an anonymous root PTY; the two cypherfix
-# sockets clone repos / edit code), and /ws/agent's ticket check FAILS OPEN if its secret
-# is unset. So nginx does NOT trust the agent to authenticate: it (1) proxies ONLY the four
-# WS paths (never the agent REST surface), (2) requires a valid webapp session cookie before
+# THREAT MODEL: the agent (:8090) exposes four WS paths, each refusing a handshake without
+# a webapp-signed ticket naming that socket (fail closed when AGENT_WS_TICKET_SECRET is
+# unset). They are still the most powerful surface (/ws/kali-terminal is a root PTY; the two
+# cypherfix sockets clone repos / edit code), so nginx does NOT rely on the agent alone:
+# it (1) proxies ONLY the four WS paths (never the agent REST surface), (2) requires a
+# valid webapp session cookie before
 # any WS upgrade via auth_request, and (3) sits behind the operator IP/basic-auth gate.
 # The webapp (:3000) trusts X-Internal-Key as an auth bypass and injects X-User-*/ headers,
 # so those client headers are stripped (redamon-proxy-common.conf).
 #
 # Tokens: __SERVER_NAME__ __SSL_CERT_REMOTE__ __SSL_KEY_REMOTE__ __CSP_CONNECT__
-#         __ACME_BLOCK__ __GATE__ __HTTP_PORT__ __HTTPS_PORT__ __REDIRECT_HOST__
+#         __ACME_BLOCK__ __GATE__ __MCP_GATE__ __HTTP_PORT__ __HTTPS_PORT__
+#         __REDIRECT_HOST__
 #         __CSP_HEADER_NAME__ __WS_AUTH_REQUEST__
 
 map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 limit_req_zone $binary_remote_addr zone=login:10m rate=5r/m;
 limit_req_zone $binary_remote_addr zone=api:10m   rate=30r/s;
+# Inbound MCP server. Its own zone so an external agent's bursts do not consume
+# the UI's budget (and vice versa); the real per-caller limit is in-route, keyed
+# on the TOKEN, because one agent behind one NAT is one caller.
+limit_req_zone $binary_remote_addr zone=mcp:10m   rate=10r/s;
 limit_conn_zone $binary_remote_addr zone=conn:10m;
 # NB: server_tokens is set per-server (below), NOT here at http level -- some base
 # nginx.conf files ship an active `server_tokens` in http{}, and a second one here
@@ -131,6 +137,58 @@ server {
         add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
         add_header Cache-Control "no-store" always;
     }
+    # Inbound MCP server. EXACT match (`location = `): a prefix block written as
+    # `/api/mcp-server/` does NOT match the endpoint URL `/api/mcp-server`, and
+    # the request would silently fall back to `location /api/` below - with the
+    # UI rate zone and, under GATE_MODE=basic_auth, a gate that eats the
+    # Authorization header the client needs.
+    location = /api/mcp-server {
+        limit_req zone=mcp burst=20 nodelay; limit_req_status 429;
+        # Log rate-limiting at warn, not error. The stock fail2ban
+        # `nginx-limit-req` filter anchors on "[error] ... limiting requests",
+        # and an MCP client legitimately bursts (initialize, tools/list, a
+        # fan-out of parallel calls). At error level eleven of those in a minute
+        # firewall-ban the client for 10 minutes -- taking the operator's own
+        # browser with it when they share an egress IP. Credential abuse is
+        # caught by the redamon-mcp-auth jail instead, which bans on repeated
+        # 401s and cannot fire on a merely-fast client.
+        limit_req_log_level warn;
+        # A tool call is a small JSON-RPC envelope. The route caps the body at
+        # 64 KiB, but proxy_request_buffering is on by default, so without this
+        # nginx would buffer up to the server-level 60m FIRST and only then let
+        # the app reject it.
+        client_max_body_size 64k;
+        # __MCP_GATE__
+        include /etc/nginx/snippets/redamon-proxy-common.conf;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_read_timeout 3600s; proxy_buffering off;
+        # A location with any add_header stops inheriting the server-level ones,
+        # so the whole set is re-stated. Via the shared snippet, never by hand:
+        # hand-copying is what let the login block lose Permissions-Policy, COOP
+        # and CORP. HSTS/CSP are template-level and are re-emitted explicitly.
+        include /etc/nginx/snippets/redamon-security-headers-only.conf;
+        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+        add_header __CSP_HEADER_NAME__ "default-src 'none'; frame-ancestors 'none'" always;
+        add_header Cache-Control "no-store" always;
+    }
+    # Plugin-internal routes: the Gateway that plugin code calls (call-token auth), the
+    # runner's run list (runner key) and plugin reconciliation (internal key). They are
+    # reached only on the container networks; from the public edge they would offer an
+    # attacker those credentials' checks to probe, and nginx does not strip the headers
+    # they authenticate with. `^~` wins over every regex location, and nginx matches the
+    # decoded, slash-merged path, so `%70lugin-gateway` or `//` variants land here too.
+    location ^~ /api/plugin-gateway/ { return 404; }
+    location ^~ /api/plugin-runner/ { return 404; }
+    location ^~ /api/internal/plugins/ { return 404; }
+    # Internal-only routes (NF-13, F-23): every /api/internal/ route answers only the
+    # internal or scanner key, and the tunnel credentials (/api/global/tunnel-config) only
+    # the internal key. Their callers (orchestrator, agent, capture ingest) use the
+    # container network names, never this edge. Nothing lives under
+    # /api/global/tunnel-config/ now; the deny keeps a route added there later off the
+    # edge too. The longest prefix wins, so /api/internal/plugins/ above keeps its own deny.
+    location ^~ /api/internal/ { return 404; }
+    location = /api/global/tunnel-config { return 404; }
+    location ^~ /api/global/tunnel-config/ { return 404; }
     location /api/ {
         limit_req zone=api burst=60 nodelay; limit_req_status 429;
         include /etc/nginx/snippets/redamon-proxy-common.conf;

@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
-import prisma from '@/lib/prisma'
+import { requireLevel, requirePermission } from '@/lib/authz/guards'
+import { internalError } from '@/lib/routeErrors'
 import { readFile } from 'fs/promises'
 import { existsSync } from 'fs'
 import path from 'path'
 
 // Path to recon output directory (mounted volume or local path)
-const RECON_OUTPUT_PATH = process.env.RECON_OUTPUT_PATH || '/home/samuele/Progetti didattici/RedAmon/recon/output'
+const RECON_OUTPUT_PATH = process.env.RECON_OUTPUT_PATH || '/data/recon-output'
 
 interface RouteParams {
   params: Promise<{ projectId: string }>
@@ -15,23 +15,13 @@ interface RouteParams {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'recon:read', { projectId })
+    if (auth instanceof NextResponse) return auth
+    // A raw output (the recon output): a read share needs Raw data & files (step 4.7).
+    const raw = requireLevel(auth, 'R*')
+    if (raw) return raw
 
-    // Verify project exists
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      select: { id: true, name: true }
-    })
-
-    if (!project) {
-      return NextResponse.json(
-        { error: 'Project not found' },
-        { status: 404 }
-      )
-    }
-
-    // Construct the JSON file path using projectId
+    // projectId names a project the access check found, so it is an id, never a path.
     const jsonFileName = `recon_${projectId}.json`
     const jsonFilePath = path.join(RECON_OUTPUT_PATH, jsonFileName)
 
@@ -57,11 +47,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     })
 
   } catch (error) {
-    console.error('Error downloading recon data:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to read the recon data', { log: 'Error downloading recon data' })
   }
 }
 
@@ -69,18 +55,10 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 export async function HEAD(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
-
-    // Verify project exists
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      select: { id: true }
-    })
-
-    if (!project) {
-      return new NextResponse(null, { status: 404 })
-    }
+    const auth = await requirePermission(request, 'recon:read', { projectId })
+    if (auth instanceof NextResponse) return auth
+    const raw = requireLevel(auth, 'R*')
+    if (raw) return raw
 
     const jsonFilePath = path.join(RECON_OUTPUT_PATH, `recon_${projectId}.json`)
 

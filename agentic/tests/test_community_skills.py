@@ -40,23 +40,35 @@ _REPO_ROOT = _AGENTIC_DIR.parent
 # (overview paragraph, "When to Classify Here", phase-numbered Workflow,
 #  Reporting Guidelines, Important Notes, phase-transition cue).
 _CANONICAL_SKILLS = {
+    "local_privilege_escalation",
+    "active_directory_attack",
     "ssti",
     "xxe",
     "idor_bola_exploitation",
     "bfla_exploitation",
     "insecure_deserialization",
     "mass_assignment",
-}
-
-# Skills that predate the canonical template but must still satisfy the
-# minimal invariants (file size, no em dashes, description extractable).
-_LEGACY_SKILLS = {
+    # Promoted 2026-10-16: the original @Shafranpackeer skills were rewritten
+    # from the legacy "## Overview / ## Tools Available / ## PHASE N" shape
+    # into the canonical template so the Intent Router classifies them with
+    # the same accuracy as the modern corpus.
     "api_testing",
     "sqli_exploitation",
     "xss_exploitation",
+    # New 2026-10-16 @Shafranpackeer community skills, authored canonical.
+    "auth_session_attacks",
+    "request_smuggling",
+    "broken_access_control",
+    "ssrf_exploitation",
+    "path_traversal",
 }
 
-_FILE_SIZE_CAP_BYTES = 50_000  # webapp/.../attack-skills/route.ts enforces this
+# No legacy-format skills remain: every shipped community skill now follows the
+# canonical template. Kept as an empty set so the minimal-invariant suite and
+# any future legacy imports still have a stable reference.
+_LEGACY_SKILLS: set[str] = set()
+
+_FILE_SIZE_CAP_BYTES = 500 * 1024  # MAX_CONTENT_SIZE in webapp/src/lib/userSkills.ts
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 _REAL_AGENT_TOOLS = {
     "query_graph", "kali_shell", "execute_curl", "execute_code",
@@ -108,7 +120,7 @@ class TestCommunitySkillsMinimal(unittest.TestCase):
                 self.assertRegex(path.stem, _NAME_PATTERN,
                                  f"Skill id '{path.stem}' must be lowercase snake_case")
 
-    def test_size_under_50kb(self):
+    def test_size_under_import_cap(self):
         for path in self.skill_files:
             size = path.stat().st_size
             with self.subTest(skill=path.stem):
@@ -456,6 +468,22 @@ class TestToolRegistryRegression(unittest.TestCase):
         self.assertNotIn("\u2014", ssti_section,
                          "Newly added tplmap section must not contain em dashes")
 
+    def test_kali_shell_documents_web_exploitation_accelerators(self):
+        """The @Shafranpackeer skills call clairvoyance/smuggler/h2csmuggler via
+        kali_shell. kali_toolbox serves this description to external MCP clients
+        verbatim (agentic/api.py GET /kali/toolbox), so a tool left out of it
+        does not exist as far as those clients are concerned. ghauri and websocat
+        were dropped (sqlmap and the websockets lib cover them) and must not
+        reappear here."""
+        from prompts.tool_registry import TOOL_REGISTRY
+        kali_desc = TOOL_REGISTRY["kali_shell"]["description"]
+        for tool in ("clairvoyance", "smuggler", "h2csmuggler"):
+            self.assertIn(tool, kali_desc,
+                          f"kali_shell description must document {tool}")
+        for gone in ("ghauri", "websocat"):
+            self.assertNotIn(gone, kali_desc,
+                             f"{gone} was removed and must not be documented")
+
 
 # ============================================================================
 # REGRESSION: classification prompt builder still works with ssti as user_skill
@@ -552,6 +580,45 @@ class TestDockerfileSmoke(unittest.TestCase):
     def test_sstimap_still_installed(self):
         """We must not have accidentally removed sstimap while adding tplmap."""
         self.assertIn("github.com/vladko312/SSTImap", self.content)
+
+    def test_web_exploitation_accelerators_pinned(self):
+        """clairvoyance/smuggler/h2csmuggler are the @Shafranpackeer PR tools we
+        kept. Each is pinned (tests/test_t17_build_pins.py also guards the two
+        clones) and wired to a /usr/local/bin entry the skills invoke."""
+        c = self.content
+        # The Kali venv is one hashed lock (versions/pins.json), so the pin lives there.
+        self.assertRegex(c, r"pip install [^\n]*--require-hashes -r /tmp/venv\.lock",
+                         "the Kali venv must install from its hashed lock")
+        lock = _read(self.dockerfile.parent / "venv.lock")
+        self.assertRegex(
+            lock, r"(?m)^clairvoyance==\d+\.\d+\.\d+ \\\n    --hash=sha256:[0-9a-f]{64}",
+            "clairvoyance must be pinned to a released version, with its hash",
+        )
+        for repo, wrapper in (
+            ("github.com/defparam/smuggler", "/usr/local/bin/smuggler"),
+            ("github.com/BishopFox/h2csmuggler", "/usr/local/bin/h2csmuggler"),
+        ):
+            self.assertIn(repo, c, f"Dockerfile missing {repo} clone")
+            self.assertIn(wrapper, c, f"Dockerfile missing {wrapper} wrapper")
+        # Anchor on the full repo path: 'smuggler.git' is a substring of
+        # 'h2csmuggler.git', so a bare 'smuggler' anchor would match the wrong clone.
+        for repo in ("defparam/smuggler", "BishopFox/h2csmuggler"):
+            self.assertRegex(
+                c, r"(?s)" + re.escape(repo) + r"\.git.*?checkout\s+[0-9a-f]{40}",
+                f"{repo} clone must pin a 40-hex commit",
+            )
+
+    def test_removed_accelerators_absent(self):
+        """ghauri and websocat were dropped (sqlmap and the websockets lib cover
+        them). h2csmuggler must reuse the h2 that httpx[http2] already installs,
+        not pip-install its own copy into the shared venv."""
+        c = self.content
+        self.assertNotIn("ghauri", c, "ghauri should have been removed")
+        self.assertNotIn("websocat", c, "websocat should have been removed")
+        self.assertNotRegex(
+            c, r"pip install --no-cache-dir h2(\s|$)",
+            "h2csmuggler must use the httpx[http2] h2, not a standalone install",
+        )
 
 
 if __name__ == "__main__":

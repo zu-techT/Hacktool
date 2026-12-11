@@ -7,6 +7,9 @@ import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
+import { RegistryFields } from '../RegistryFields'
+import { numericDefault } from '../formDefaults'
+import { resolveScopeGroups } from '@/lib/scopeGroups'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -23,7 +26,25 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
   // When explicit Subdomain Prefixes are set in Target Configuration, the
   // backend runs in FILTERED mode and skips every discovery source. Lock the
   // master toggle OFF here so the UI matches actual pipeline behavior.
-  const hasExplicitPrefixes = (data.subdomainList ?? []).some(
+  // A Domain batch keeps its scope in domainBatchHosts and leaves subdomainList
+  // EMPTY, so every check below reads as "no prefixes, no root" for it. That was
+  // harmless while the backend force-disabled discovery for every batch; now the
+  // toggle decides whether a `*` group may enumerate, so it needs its own branch
+  // or it would promise single-domain behaviour a batch never performs.
+  const batchMode = data.domainBatchMode === true
+  // Counted as scope groups, not as `*` lines: a wildcard covered by a broader
+  // one collapses into it, and an invalid line enumerates nothing.
+  const batchEnumerated = batchMode
+    ? resolveScopeGroups({ domainBatchMode: true, domainBatchHosts: data.domainBatchHosts ?? [] }).groups
+      .filter(g => g.mode === 'enumerate').map(g => `*.${g.scanRoot}`)
+    : []
+  const batchWildcardCount = batchEnumerated.length
+  const targetName = batchMode
+    ? ''
+    : resolveScopeGroups({ targetDomain: data.targetDomain, subdomainList: data.subdomainList }).groups[0]?.scanRoot
+      || 'the target'
+
+  const hasExplicitPrefixes = !batchMode && (data.subdomainList ?? []).some(
     (s) => s !== '.' && s.replace(/\.$/, '').length > 0
   )
   const lockReason = hasExplicitPrefixes
@@ -37,11 +58,29 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
   // would have zero targets and that Include Root Domain will be auto-enabled
   // (TargetSection's forceIncludeRootDomain effect handles the actual flip).
   const handleMasterToggle = async (checked: boolean) => {
+    if (!checked && batchMode) {
+      // In a batch this toggle only ever governed the `*` groups; the literal
+      // ones scan their own hostnames either way. Turning it off leaves a
+      // wildcard group with nothing to enumerate, which the pipeline refuses
+      // rather than silently reporting an empty group as a success.
+      if (batchWildcardCount > 0) {
+        const ok = await confirm(
+          `You are turning off Subdomain Discovery while ${batchWildcardCount} scope ` +
+          `group${batchWildcardCount === 1 ? ' is' : 's are'} set to be fully enumerated ` +
+          `(${batchEnumerated.join(', ')}). Those groups exist to be enumerated, so the ` +
+          'scan will refuse to run them. Remove the wildcards, or leave discovery on. Continue?',
+          'Disable Subdomain Discovery?'
+        )
+        if (!ok) return
+      }
+      updateField('subdomainDiscoveryEnabled', checked)
+      return
+    }
     if (!checked && !hasExplicitPrefixes && !includesRootDomain) {
       const ok = await confirm(
         'You are turning off Subdomain Discovery while no Subdomain Prefixes are set. ' +
         'To keep the pipeline runnable, "Include Root Domain" will be automatically ' +
-        'enabled and locked ON - the root domain becomes the only scan target. Continue?',
+        `enabled and locked ON - ${targetName} itself becomes the only scan target. Continue?`,
         'Disable Subdomain Discovery?'
       )
       if (!ok) return
@@ -50,7 +89,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
   }
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Search size={16} />
@@ -63,19 +102,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '4px',
-                padding: '3px 8px',
-                borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e',
-                cursor: 'pointer',
-                fontSize: '11px',
-                fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Subdomain Discovery"
             >
               <Play size={10} /> Run partial recon
@@ -115,7 +142,8 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
               <div className={styles.toggleRowCompactInfo}>
                 <span className={styles.toggleLabelLg}>crt.sh</span>
                 <p className={styles.toggleDescription}>
-                  Certificate transparency logs - discovers subdomains from SSL/TLS certificates
+                  Certificate transparency logs - discovers subdomains from SSL/TLS certificates.
+                  When crt.sh gives no answer, the same lookup is sent to crt.name instead.
                 </p>
               </div>
               {data.crtshEnabled && (
@@ -316,7 +344,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
                 <label style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', marginTop: 'var(--space-2)', opacity: 0.6 }}>
                   <input type="checkbox" checked disabled />
                   <span>Amass Default (~8K entries)</span>
-                  <span style={{ fontSize: '0.7rem', color: 'var(--text-tertiary)' }}>always active</span>
+                  <span className={styles.itemMeta}>always active</span>
                 </label>
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', marginTop: 'var(--space-2)' }}>
@@ -327,7 +355,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
                       const current = (Array.isArray(data.amassBruteWordlists) ? data.amassBruteWordlists as string[] : ['default']).filter((w: string) => w !== 'jhaddix-all')
                       if (e.target.checked) current.push('jhaddix-all')
                       if (!current.includes('default')) current.unshift('default')
-                      updateField('amassBruteWordlists', current as any)
+                      updateField('amassBruteWordlists', current)
                     }}
                   />
                   <span>jhaddix all.txt (~2.18M entries)</span>
@@ -390,8 +418,8 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
                 <input
                   type="number"
                   className="textInput"
-                  value={data.dnsMaxWorkers ?? 50}
-                  onChange={(e) => updateField('dnsMaxWorkers', parseInt(e.target.value) || 50)}
+                  value={data.dnsMaxWorkers ?? numericDefault('dnsMaxWorkers')}
+                  onChange={(e) => updateField('dnsMaxWorkers', parseInt(e.target.value) || numericDefault('dnsMaxWorkers'))}
                   min={1}
                   max={200}
                 />
@@ -483,7 +511,7 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
               <div className={styles.toggleRowCompactInfo}>
                 <span className={styles.toggleLabelLg}>AI NS Hint</span>
                 <p className={styles.toggleDescription}>
-                  Weak signal: tag Subdomain.ai_service_hint = "ai-hosting-candidate" when NS records point at AI-friendly hosts (Vercel, Netlify, Replit, Modal, HuggingFace Spaces). Never overrides a stronger TXT hint.
+                  Weak signal: tag Subdomain.ai_service_hint = &quot;ai-hosting-candidate&quot; when NS records point at AI-friendly hosts (Vercel, Netlify, Replit, Modal, HuggingFace Spaces). Never overrides a stronger TXT hint.
                 </p>
               </div>
               <Toggle
@@ -494,6 +522,14 @@ export function SubdomainDiscoverySection({ data, updateField, onRun }: Subdomai
           </div>
           </>
           )}
+
+          <RegistryFields
+            keys={['purednsSkipValidation', 'purednsWildcardBatch']}
+            data={data}
+            updateField={updateField}
+            title="Advanced"
+            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
+          />
         </div>
       )}
     </div>

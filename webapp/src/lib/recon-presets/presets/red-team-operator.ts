@@ -23,7 +23,7 @@ Red team operators running authorized engagements where some active probing is a
 - Arjun in passive mode -- parameter discovery without sending requests
 - Nuclei limited to critical severity only, 5 req/s, concurrency 3, excludes dos/fuzz/intrusive tags
 - CVE lookup and MITRE enrichment for vulnerability context
-- OSINT enrichment via Shodan (host lookup, reverse DNS, passive CVEs), URLScan, OTX, and Censys
+- OSINT enrichment via Shodan (host lookup, reverse DNS, passive CVEs; on an IP project reverse DNS runs only when Hostnames on target IPs records names), URLScan, OTX, and Censys
 
 ### What it disables
 - Masscan (generates massive packet volume, easily detected)
@@ -101,6 +101,7 @@ Red team operators running authorized engagements where some active probing is a
 
     // --- httpx: essential probes, throttled ---
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 3,
     httpxRateLimit: 5,
     httpxTimeout: 15,
@@ -120,6 +121,7 @@ Red team operators running authorized engagements where some active probing is a
     httpxProbeTlsGrab: false,
     httpxProbeFavicon: false,
     httpxProbeJarm: false,
+    tlsxProbeJarm: false,       // OPSEC: JAR/JA3 add ~10 handshakes/target
     httpxProbeAsn: false,
     httpxProbeCdn: false,
     httpxProbeHash: '',
@@ -166,6 +168,7 @@ Red team operators running authorized engagements where some active probing is a
 
     // --- DISABLE JS Recon ---
     jsReconEnabled: false,
+    jsReconTrufflehogEnabled: false,
 
     aiSurfaceReconEnabled: false,
     // --- DISABLE directory fuzzing ---

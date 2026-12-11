@@ -7,6 +7,7 @@
 import { describe, test, expect, beforeEach, vi } from 'vitest'
 import { NextRequest, NextResponse } from 'next/server'
 import { settingsFingerprint } from '@/lib/jobQueue'
+import { authProfileFingerprint } from '@/lib/authProfileFingerprint'
 
 const h = vi.hoisted(() => ({
   effectiveUser: vi.fn(),
@@ -21,6 +22,7 @@ const h = vi.hoisted(() => ({
   sjCount: vi.fn(),
   projectFindMany: vi.fn(),
   projectFindUnique: vi.fn(),
+  authProfileFindUnique: vi.fn(),
   orchestratorFetch: vi.fn(),
 }))
 
@@ -42,8 +44,10 @@ vi.mock('@/lib/prisma', () => ({
       findUnique: (...a: unknown[]) => h.projectFindUnique(...a),
       findMany: (...a: unknown[]) => h.projectFindMany(...a),
     },
+    projectAuthProfile: { findUnique: (...a: unknown[]) => h.authProfileFindUnique(...a) },
   },
 }))
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({
   requireEffectiveUser: () => h.effectiveUser(),
   guardProject: (...a: unknown[]) => h.guardProject(...a),
@@ -170,12 +174,56 @@ describe('GET /api/system/jobs', () => {
   test("another user's dispatched full recon is not counted twice", async () => {
     h.jqFindMany.mockResolvedValue([])
     // Their running full_recon queue row and its ScanJob are the same scan.
-    h.jqGroupBy.mockResolvedValue([{ status: 'running', kind: 'full_recon', projectId: 'zz', _count: { _all: 1 } }])
+    h.jqGroupBy.mockResolvedValue([{ status: 'running', kind: 'full_recon', projectId: 'zz', scanJobId: 's1', _count: { _all: 1 } }])
     h.jqCount.mockResolvedValue(0)
     h.sjCount.mockResolvedValue(1)
 
     const body = await (await systemJobs(req())).json()
     expect(body.others.running).toBe(1)
+  })
+
+  // Every queue-dispatched kind but supply_chain_repo records a ScanJob too
+  // (L-12), so a queue row counts only while no ScanJob stands for its scan.
+  describe("another user's in-flight work counts each scan once", () => {
+    const others = async (groups: Record<string, unknown>[], scanJobs: number) => {
+      h.jqFindMany.mockResolvedValue([])
+      h.jqGroupBy.mockResolvedValue(groups.map(g => ({ projectId: 'zz', _count: { _all: 1 }, ...g })))
+      h.jqCount.mockResolvedValue(0)
+      h.sjCount.mockResolvedValue(scanJobs)
+      return (await (await systemJobs(req())).json()).others
+    }
+
+    test('the query groups the queue rows by the ScanJob they started', async () => {
+      await others([], 0)
+      const args = h.jqGroupBy.mock.calls[0][0]
+      expect(args.by).toEqual(expect.arrayContaining(['status', 'scanJobId']))
+    })
+
+    test.each(['gvm', 'partial_recon', 'ai_attack', 'trufflehog', 'github_hunt', 'supply_chain'])(
+      'a queue-dispatched %s and its ScanJob are one scan', async kind => {
+        expect((await others([{ status: 'running', kind, scanJobId: 'sj9' }], 1)).running).toBe(1)
+      })
+
+    test('a dispatching job has no ScanJob yet and is counted, a full recon too', async () => {
+      const o = await others([
+        { status: 'dispatching', kind: 'full_recon', scanJobId: null },
+        { status: 'dispatching', kind: 'gvm', scanJobId: null },
+      ], 0)
+      expect(o.running).toBe(2)
+    })
+
+    test('a running supply_chain_repo writes no ScanJob and is counted from its queue row', async () => {
+      expect((await others([{ status: 'running', kind: 'supply_chain_repo', scanJobId: null }], 0)).running).toBe(1)
+    })
+
+    test('a running queue row whose ScanJob could not be written is still counted', async () => {
+      expect((await others([{ status: 'running', kind: 'gvm', scanJobId: null }], 0)).running).toBe(1)
+    })
+
+    test('queued rows stay in the queued count', async () => {
+      expect(await others([{ status: 'queued', kind: 'gvm', scanJobId: null }], 0))
+        .toMatchObject({ queued: 1, running: 0 })
+    })
   })
 
   // The third source. GVM / TruffleHog / supply-chain / AI-attack write neither a
@@ -340,10 +388,11 @@ describe('GET /api/system/jobs', () => {
 
   test("another user's queued-then-dispatched gvm is counted once, not twice", async () => {
     h.jqFindMany.mockResolvedValue([])
-    // A queue-dispatched gvm has a queue row and no ScanJob, so it is counted here
-    // and the live entry for it must not add a second.
-    h.jqGroupBy.mockResolvedValue([{ status: 'running', kind: 'gvm', projectId: 'notMine', _count: { _all: 1 } }])
+    // A queue-dispatched gvm has a queue row and its ScanJob, counted once, and the
+    // live entry for it must not add a second.
+    h.jqGroupBy.mockResolvedValue([{ status: 'running', kind: 'gvm', projectId: 'notMine', scanJobId: 'sj-gvm', _count: { _all: 1 } }])
     h.jqCount.mockResolvedValue(0)
+    h.sjCount.mockResolvedValue(1)
     liveScans = [live({ kind: 'gvm', project_id: 'notMine' })]
 
     const body = await (await systemJobs(req())).json()
@@ -420,6 +469,12 @@ describe('POST cancel', () => {
 })
 
 describe('POST reconfirm', () => {
+  /** What the dispatcher will recompute when it picks the row up. */
+  const dispatcherHash = (profile: Parameters<typeof authProfileFingerprint>[0]) =>
+    settingsFingerprint('full_recon', PROJECT as unknown as Record<string, unknown>, {
+      authProfileFp: authProfileFingerprint(profile),
+    })
+
   test('a needs_review row is requeued with a freshly recomputed fingerprint', async () => {
     h.jqFindUnique.mockResolvedValue({ id: 'j1', projectId: 'p1', kind: 'full_recon', status: 'needs_review' })
     const res = await reconfirm(req(), sp('j1'))
@@ -427,10 +482,38 @@ describe('POST reconfirm', () => {
     expect(h.jqUpdate).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({
         status: 'queued',
-        settingsHash: settingsFingerprint('full_recon', PROJECT as unknown as Record<string, unknown>),
+        settingsHash: dispatcherHash(null),
         blockedCode: '',
       }),
     }))
+  })
+
+  // REGRESSION: needs_review was a state with no exit. reconfirm recomputed the
+  // fingerprint from the TruffleHog extra alone, while BOTH enqueue and dispatch
+  // also fold in the auth profile - a relation the Project-row fingerprint
+  // cannot see, and non-empty for full_recon and partial_recon. So the
+  // re-confirmed row stored a hash the dispatcher would never reproduce: it
+  // dispatched, failed the comparison, and returned to needs_review forever. No
+  // UI could recover it, and no MCP tool exposes reconfirm.
+  //
+  // The old test could not catch this: with no projectAuthProfile in the prisma
+  // mock the lookup threw, authProfileFingerprintExtra swallowed it, and both
+  // sides degraded to {} together.
+  test('REGRESSION: a re-confirmed job stores the hash the DISPATCHER recomputes', async () => {
+    const profile = {
+      authType: 'header', authHeaderName: 'Authorization', authValue: 'Bearer s3cret',
+      extraHeaders: { 'X-Env': 'staging' }, scopeHosts: ['example.com'], reconEnabled: true,
+    }
+    h.authProfileFindUnique.mockResolvedValue(profile)
+    h.jqFindUnique.mockResolvedValue({ id: 'j1', projectId: 'p1', kind: 'full_recon', status: 'needs_review' })
+
+    await reconfirm(req(), sp('j1'))
+
+    const stored = h.jqUpdate.mock.calls[0][0].data.settingsHash
+    expect(stored).toBe(dispatcherHash(profile))
+    // And it is genuinely profile-dependent, so the assertion above is not
+    // passing because both sides happen to ignore the profile.
+    expect(stored).not.toBe(dispatcherHash(null))
   })
 
   test('a non-needs_review row is a 409', async () => {
@@ -445,5 +528,30 @@ describe('POST reconfirm', () => {
     h.guardProject.mockResolvedValue(NextResponse.json({ error: 'Not found' }, { status: 404 }))
     const res = await reconfirm(req(), sp('j1'))
     expect(res.status).toBe(404)
+  })
+})
+
+describe('failures answer a fixed sentence and a code, never the exception text', () => {
+  const withCode = (message: string, code: string) => Object.assign(new Error(message), { code })
+  beforeEach(() => { vi.spyOn(console, 'error').mockImplementation(() => {}) })
+
+  test('the activity list', async () => {
+    h.jqFindMany.mockRejectedValue(withCode('Timed out fetching a new connection (job_queue for u1)', 'P2024'))
+    const res = await systemJobs(req())
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'Could not load scan activity', code: 'P2024' })
+  })
+
+  test('a session read that throws is readable, not an empty 500', async () => {
+    h.effectiveUser.mockRejectedValue(withCode('session store down', 'ECONNREFUSED'))
+    const res = await systemJobs(req())
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'Could not load scan activity', code: 'ECONNREFUSED' })
+  })
+
+  test('cancel and re-confirm', async () => {
+    h.jqFindUnique.mockRejectedValue(withCode("Can't reach database server at db:5432", 'P1001'))
+    expect(await (await cancel(req(), sp('j1'))).json()).toEqual({ error: 'Could not cancel the job', code: 'P1001' })
+    expect(await (await reconfirm(req(), sp('j1'))).json()).toEqual({ error: 'Could not re-confirm the job', code: 'P1001' })
   })
 })

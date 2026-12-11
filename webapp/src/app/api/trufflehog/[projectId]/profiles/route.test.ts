@@ -25,6 +25,18 @@ const h = vi.hoisted(() => {
   }
 })
 
+vi.mock('@/lib/authz/guards', async () => {
+  const doubles = await import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject())
+  return {
+    ...doubles,
+    // The access names the project's owner, as projectAccess() does: the tenant whose credentials the GET reads.
+    requirePermission: async (...a: Parameters<typeof doubles.requirePermission>) => {
+      const ctx = await doubles.requirePermission(...a)
+      if (ctx instanceof Response) return ctx
+      return { ...ctx, effective: { userId: 'reader' }, access: { ...ctx.access!, project: { ...ctx.access!.project, userId: 'u1' } } }
+    },
+  }
+})
 vi.mock('@/lib/access', () => ({ guardProject: (...a: unknown[]) => h.guard(...a) }))
 vi.mock('@prisma/client', () => ({
   Prisma: { PrismaClientKnownRequestError: h.P2002 },
@@ -94,9 +106,18 @@ describe('GET /profiles', () => {
     expect(h.findMany).not.toHaveBeenCalled()
   })
 
-  test('404 for a project that does not exist', async () => {
-    h.projectFindUnique.mockResolvedValue(null)
+  test('404 for a project that does not exist: the access check answers it, nothing past it is read', async () => {
+    h.guard.mockResolvedValue(new Response('Not found', { status: 404 }))
     expect((await list.GET(req(), params)).status).toBe(404)
+    expect(h.findMany).not.toHaveBeenCalled()
+    expect(h.settingsFindUnique).not.toHaveBeenCalled()
+  })
+
+  test("the credentials checked are the owner's the access check named, with no second project read", async () => {
+    await list.GET(req(), params)
+    expect(h.settingsFindUnique).toHaveBeenCalledTimes(1)
+    expect(h.settingsFindUnique.mock.calls[0][0]).toMatchObject({ where: { userId: 'u1' } })
+    expect(h.projectFindUnique).not.toHaveBeenCalled()
   })
 })
 
@@ -202,5 +223,42 @@ describe('PATCH / DELETE /profiles/[profileId]', () => {
     expect((await item.PATCH(req({}), itemParams)).status).toBe(404)
     expect((await item.DELETE(req(), itemParams)).status).toBe(404)
     expect(h.findFirst).not.toHaveBeenCalled()
+  })
+})
+
+describe('a DB failure', () => {
+  // A Prisma message can quote the row it was writing: the config holds bucket
+  // names, org names and image references, all target data.
+  const dbError = () => Object.assign(
+    new Error('Invalid `prisma.trufflehogScanProfile` invocation: config { bucket: "s3://acme-secrets" }'),
+    { name: 'PrismaClientKnownRequestError', code: 'P2024' },
+  )
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+
+  test('GET answers {error, code} instead of an empty 500 read as "no sources"', async () => {
+    h.findMany.mockRejectedValue(dbError())
+    const res = await list.GET(req(), params)
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'Failed to list sources', code: 'P2024' })
+  })
+
+  test.each([
+    ['POST', () => { h.create.mockRejectedValue(dbError()); return list.POST(req({ source: 'docker' }), params) }, 'Failed to add the source'],
+    ['PATCH', () => { h.update.mockRejectedValue(dbError()); return item.PATCH(req({ label: 'x' }), itemParams) }, 'Failed to save the source'],
+    ['DELETE', () => { h.del.mockRejectedValue(dbError()); return item.DELETE(req(), itemParams) }, 'Failed to delete the source'],
+  ])('%s answers the Prisma code, never the message', async (_method, call, message) => {
+    const res = await call()
+    expect(res.status).toBe(500)
+    const body = await res.json()
+    expect(body).toEqual({ error: message, code: 'P2024' })
+    expect(JSON.stringify(body)).not.toContain('acme')
+  })
+
+  test('the unique-index race is still a 409, not a 500', async () => {
+    h.create.mockRejectedValue(new h.P2002())
+    expect((await list.POST(req({ source: 'docker' }), params)).status).toBe(409)
   })
 })

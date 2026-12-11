@@ -60,23 +60,77 @@ def _import_js_recon():
     sys.modules["recon.helpers.ai_signal_catalog"] = catalog
     spec.loader.exec_module(catalog)
 
+    # js_recon imports the RoE matcher at module level; it needs only the
+    # stdlib, so load the real one the same way.
+    spec = importlib.util.spec_from_file_location(
+        "recon.helpers.roe_scope",
+        os.path.join(_REPO_ROOT, "recon", "helpers", "roe_scope.py"),
+    )
+    roe_scope = importlib.util.module_from_spec(spec)
+    sys.modules["recon.helpers.roe_scope"] = roe_scope
+    spec.loader.exec_module(roe_scope)
+
+    # The catch-all control helper needs only the stdlib and roe_scope.
+    spec = importlib.util.spec_from_file_location(
+        "recon.helpers.catchall",
+        os.path.join(_REPO_ROOT, "recon", "helpers", "catchall.py"),
+    )
+    catchall = importlib.util.module_from_spec(spec)
+    sys.modules["recon.helpers.catchall"] = catchall
+    sys.modules["recon.helpers"].catchall = catchall  # type: ignore[attr-defined]
+    spec.loader.exec_module(catchall)
+
+    # The process-wide RoE request clock needs only the stdlib (inert here: no ceiling).
+    spec = importlib.util.spec_from_file_location(
+        "recon.helpers.request_pacer",
+        os.path.join(_REPO_ROOT, "recon", "helpers", "request_pacer.py"),
+    )
+    request_pacer = importlib.util.module_from_spec(spec)
+    sys.modules["recon.helpers.request_pacer"] = request_pacer
+    sys.modules["recon.helpers"].request_pacer = request_pacer  # type: ignore[attr-defined]
+    spec.loader.exec_module(request_pacer)
+
     # Stub the other helpers js_recon needs at import time. We toggle every
     # non-AI analysis pass OFF in the settings so these stubs never execute.
     for name in (
         "patterns", "validators", "sourcemap", "dependency",
-        "endpoints", "framework",
+        "endpoints", "framework", "trufflehog_bridge", "hop_guard",
     ):
         mod = types.ModuleType(f"recon.helpers.js_recon.{name}")
         sys.modules[f"recon.helpers.js_recon.{name}"] = mod
     js_recon_pkg = types.ModuleType("recon.helpers.js_recon")
     sys.modules["recon.helpers.js_recon"] = js_recon_pkg
+    # js_recon imports this one as a module (`from recon.helpers.js_recon import
+    # trufflehog_bridge`), so the package must carry it.
+    js_recon_pkg.trufflehog_bridge = sys.modules["recon.helpers.js_recon.trufflehog_bridge"]
+
+    # What counts as a JS file decides which files reach the AI-SDK matcher, and it
+    # needs only the stdlib, so load the real one.
+    spec = importlib.util.spec_from_file_location(
+        "recon.helpers.js_recon.urls",
+        os.path.join(_REPO_ROOT, "recon", "helpers", "js_recon", "urls.py"),
+    )
+    js_urls = importlib.util.module_from_spec(spec)
+    sys.modules["recon.helpers.js_recon.urls"] = js_urls
+    spec.loader.exec_module(js_urls)
 
     # Minimal symbols js_recon.py imports from each.
+    sys.modules["recon.helpers.js_recon.patterns"].SUPERSEDED_BY_TRUFFLEHOG = frozenset()
     sys.modules["recon.helpers.js_recon.patterns"].scan_js_content = lambda *a, **kw: ([], {})
     sys.modules["recon.helpers.js_recon.patterns"].scan_dev_comments = lambda *a, **kw: []
     sys.modules["recon.helpers.js_recon.patterns"].load_custom_patterns = lambda *a, **kw: None
     sys.modules["recon.helpers.js_recon.validators"].validate_secret = lambda *a, **kw: {}
+    hop_guard = sys.modules["recon.helpers.js_recon.hop_guard"]
+    hop_guard.UNSAFE, hop_guard.ROE_EXCLUDED, hop_guard.TOO_MANY_REDIRECTS = "unsafe", "roe_excluded", "too_many_redirects"
+    hop_guard.REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+    hop_guard.fetch_hop_by_hop = lambda *a, **kw: None
+    hop_guard.admit_any = lambda url: True
+    # IP-mode admission is read by run_js_recon only, never by _run_analysis.
+    target_admission = types.ModuleType("recon.helpers.target_admission")
+    target_admission.ip_mode_url_admission = lambda *a, **kw: None
+    sys.modules["recon.helpers.target_admission"] = target_admission
     sys.modules["recon.helpers.js_recon.sourcemap"].discover_and_analyze_sourcemaps = lambda *a, **kw: []
+    sys.modules["recon.helpers.js_recon.sourcemap"].pseudo_file_base = lambda map_url, js_url: js_url or map_url
     sys.modules["recon.helpers.js_recon.dependency"].detect_dependency_confusion = lambda *a, **kw: []
     sys.modules["recon.helpers.js_recon.endpoints"].extract_endpoints = lambda *a, **kw: []
     sys.modules["recon.helpers.js_recon.framework"].detect_frameworks = lambda *a, **kw: []
@@ -84,15 +138,16 @@ def _import_js_recon():
     sys.modules["recon.helpers.js_recon.framework"].detect_dev_comments = lambda *a, **kw: []
     sys.modules["recon.helpers.js_recon.framework"].load_custom_frameworks = lambda *a, **kw: None
 
-    # js_recon imports is_url_safe_to_probe from recon.main_recon_modules.ip_filter
-    # (falling back to a bare `ip_filter`). Stub both so the SSRF guard is a no-op
-    # in the test (every probe target is treated as safe).
+    # js_recon imports is_url_safe_to_probe and is_address_safe_to_scan from
+    # recon.main_recon_modules.ip_filter (falling back to a bare `ip_filter`). Stub
+    # both so the address guards are a no-op in the test (every target is safe).
     mrm_pkg = types.ModuleType("recon.main_recon_modules")
     mrm_pkg.__path__ = []  # mark as a package so submodule imports resolve
     sys.modules["recon.main_recon_modules"] = mrm_pkg
     sys.modules["recon"].main_recon_modules = mrm_pkg  # type: ignore[attr-defined]
     _ip_filter = types.ModuleType("ip_filter")
     _ip_filter.is_url_safe_to_probe = lambda *a, **kw: True
+    _ip_filter.is_address_safe_to_scan = lambda *a, **kw: True
     sys.modules["ip_filter"] = _ip_filter
     sys.modules["recon.main_recon_modules.ip_filter"] = _ip_filter
 
@@ -126,6 +181,7 @@ def _make_settings(ai_on: bool = True) -> dict:
         "JS_RECON_FRAMEWORK_DETECT": False,
         "JS_RECON_DOM_SINKS": False,
         "JS_RECON_DEV_COMMENTS": False,
+        "JS_RECON_TRUFFLEHOG_ENABLED": False,
         "JS_RECON_AI_SDK_DETECTION_ENABLED": ai_on,
         "JS_RECON_TIMEOUT": 30,
         "JS_RECON_MIN_CONFIDENCE": "low",

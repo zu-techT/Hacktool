@@ -6,27 +6,66 @@ import { icons } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { Modal } from '@/components/ui/Modal/Modal'
-import { useToast, WikiInfoButton } from '@/components/ui'
+import { useQueryClient } from '@tanstack/react-query'
+import { useAlertModal, useToast, WikiInfoButton } from '@/components/ui'
+import { readApiError, toApiError } from '@/lib/apiError'
+import { markProjectsStale } from '@/lib/projectStale'
+import { presetRemoved, presetsChanged, PRESETS_READ_FAILED, useUserPresets } from '@/hooks/useUserPresets'
 import { RECON_PRESETS, type ReconPreset } from '@/lib/recon-presets'
-import { matchesTargetFilter, type TargetFilter } from '@/lib/recon-presets/targeting'
+import { IP_PRESETS_RELYING_ON_HOSTNAMES, matchesTargetFilter, type TargetFilter } from '@/lib/recon-presets/targeting'
+import { ipHostnameModeOf } from '@/lib/scopeGroups'
 import { GeneratePresetModal } from './GeneratePresetModal'
 import styles from './ReconPresetModal.module.css'
+import provenanceStyles from './presetProvenance.module.css'
+import {
+  PRESET_FILTER_THRESHOLD,
+  filterPresetsByName,
+  mcpEditedLabel,
+  type PresetProvenance,
+} from './presetProvenance'
 
-interface PresetListItem {
+interface PresetListItem extends PresetProvenance {
   id: string
   name: string
   description: string
   createdAt: string
 }
 
+const NO_PRESETS: PresetListItem[] = []
+
 interface ReconPresetDrawerProps {
   isOpen: boolean
   onClose: () => void
-  onSelect: (preset: ReconPreset) => void
-  onLoadUserPreset: (settings: Record<string, unknown>) => void
+  /** Confirms, applies and (in edit mode) saves. Settles once that is done or declined. */
+  onSelect: (preset: ReconPreset) => Promise<void>
+  onLoadUserPreset: (preset: { id: string; name: string }) => Promise<void>
   currentPresetId?: string
   userId: string | null | undefined
-  model: string
+  /** The form's own target mode and hostname mode (create mode included). */
+  hostnamePolicy?: { ipMode?: boolean | null; ipHostnameMode?: string | null }
+}
+
+/**
+ * D-17: a preset never sets "Hostnames on target IPs", so a built-in IP preset
+ * designed around the names found on the target IPs finds none on an IP-only
+ * project. Said where the preset is picked; MCP apply_recon_preset says the same.
+ */
+export function presetHostnameNote(
+  presetId: string, policy: ReconPresetDrawerProps['hostnamePolicy'],
+): string | null {
+  if (policy?.ipMode !== true || ipHostnameModeOf(policy.ipHostnameMode) !== 'ip_only') return null
+  if (!IP_PRESETS_RELYING_ON_HOSTNAMES.has(presetId)) return null
+  return 'This preset expects hostnames found on the target IPs, but this project\'s Hostnames on target IPs ' +
+    'is "IP only", so none is looked up. A preset never changes that mode: set it on the Target tab.'
+}
+
+function HostnameNote({ text }: { text: string }) {
+  return (
+    <p role="note" data-testid="preset-hostname-note"
+       style={{ margin: '6px 0 0', fontSize: 'var(--text-xs)', lineHeight: 1.5, color: 'var(--form-warning)' }}>
+      {text}
+    </p>
+  )
 }
 
 const TARGET_FILTERS: Array<{ id: TargetFilter; label: string; hint: string }> = [
@@ -127,49 +166,39 @@ export function ReconPresetModal({
   onLoadUserPreset,
   currentPresetId,
   userId,
-  model,
+  hostnamePolicy,
 }: ReconPresetDrawerProps) {
   const toast = useToast()
+  const { dangerConfirm } = useAlertModal()
   const [detailPreset, setDetailPreset] = useState<ReconPreset | null>(null)
   const [activeView, setActiveView] = useState<'builtin' | 'user'>('builtin')
   // Filter built-in presets by the kind of target they suit. Answers the common
   // "which preset do I pick for a local/IP test?" question that a flat list hides.
   const [targetFilter, setTargetFilter] = useState<TargetFilter>('all')
 
-  // --- My Presets state ---
-  const [userPresets, setUserPresets] = useState<PresetListItem[]>([])
-  const [isLoadingPresets, setIsLoadingPresets] = useState(false)
-  const [defaults, setDefaults] = useState<Record<string, unknown> | null>(null)
+  // --- My Presets: the person's preset list, shared with the preset drawer ---
+  const queryClient = useQueryClient()
+  const presetList = useUserPresets<PresetListItem>(userId, { enabled: isOpen && activeView === 'user' })
+  const userPresets = presetList.data ?? NO_PRESETS
+  const isLoadingPresets = presetList.isPending && presetList.isFetching
+  // A failed read says so in place of the list: an empty list would read as "no presets".
+  const presetsError = presetList.isError ? toApiError(presetList.error, PRESETS_READ_FAILED).message : null
+  // The preset (built-in or user) whose load is in progress, confirmation included.
   const [loadingPresetId, setLoadingPresetId] = useState<string | null>(null)
   const [deletingPresetId, setDeletingPresetId] = useState<string | null>(null)
+  const [nameFilter, setNameFilter] = useState('')
 
   // --- Generate modal ---
   const [isGenerateModalOpen, setIsGenerateModalOpen] = useState(false)
-
-  // Fetch user presets when switching to "user" view
-  useEffect(() => {
-    if (!isOpen || activeView !== 'user' || !userId) return
-
-    setIsLoadingPresets(true)
-    Promise.all([
-      fetch(`/api/presets?userId=${userId}`).then((r) => (r.ok ? r.json() : [])),
-      defaults
-        ? Promise.resolve(defaults)
-        : fetch('/api/projects/defaults').then((r) => (r.ok ? r.json() : {})),
-    ])
-      .then(([presetList, fetchedDefaults]) => {
-        setUserPresets(presetList)
-        if (!defaults) setDefaults(fetchedDefaults)
-      })
-      .catch(() => toast.error('Failed to load presets'))
-      .finally(() => setIsLoadingPresets(false))
-  }, [isOpen, activeView, userId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Close on Escape
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (isGenerateModalOpen) return // let GeneratePresetModal handle it
+        // A load in progress owns the confirmation dialog, whose own Escape
+        // cancels it. Closing the drawer too would lose the user's place.
+        if (loadingPresetId) return
         if (detailPreset) {
           setDetailPreset(null)
         } else {
@@ -177,7 +206,7 @@ export function ReconPresetModal({
         }
       }
     },
-    [detailPreset, onClose, isGenerateModalOpen],
+    [detailPreset, onClose, isGenerateModalOpen, loadingPresetId],
   )
 
   useEffect(() => {
@@ -191,56 +220,42 @@ export function ReconPresetModal({
     }
   }, [isOpen, handleKeyDown])
 
-  // --- User preset actions ---
-  const handleLoadUserPreset = async (preset: PresetListItem) => {
-    setLoadingPresetId(preset.id)
+  const runLoad = async (id: string, load: () => Promise<void>) => {
+    setLoadingPresetId(id)
     try {
-      const res = await fetch(`/api/presets/${preset.id}`)
-      if (!res.ok) throw new Error('Failed to fetch preset')
-
-      const fullPreset = await res.json()
-      const presetSettings = fullPreset.settings as Record<string, unknown>
-
-      // Merge: defaults fill missing fields, preset overrides what it has
-      const merged = { ...(defaults || {}), ...presetSettings }
-
-      onLoadUserPreset(merged)
-      toast.success(`Preset "${preset.name}" loaded`, 'Preset Loaded')
-      onClose()
-    } catch {
-      toast.error('Failed to load preset')
+      await load()
     } finally {
       setLoadingPresetId(null)
     }
   }
 
+  // --- User preset actions ---
   const handleDeleteUserPreset = async (preset: PresetListItem) => {
-    if (!confirm(`Delete preset "${preset.name}"?`)) return
+    const confirmed = await dangerConfirm(`Delete preset "${preset.name}"?`, 'Delete Preset', {
+      confirmLabel: 'Delete',
+    })
+    if (!confirmed) return
 
     setDeletingPresetId(preset.id)
     try {
       const res = await fetch(`/api/presets/${preset.id}?userId=${userId}`, {
         method: 'DELETE',
       })
-      if (!res.ok) throw new Error('Failed to delete preset')
+      if (!res.ok) throw await readApiError(res, 'Failed to delete preset')
+      // The badge naming it was cleared from every project that loaded it.
+      markProjectsStale()
 
-      setUserPresets((prev) => prev.filter((p) => p.id !== preset.id))
+      if (userId) presetRemoved(queryClient, userId, preset.id)
       toast.success(`Preset "${preset.name}" deleted`, 'Preset Deleted')
-    } catch {
-      toast.error('Failed to delete preset')
+    } catch (err) {
+      toast.error(toApiError(err, 'Failed to delete preset').message)
     } finally {
       setDeletingPresetId(null)
     }
   }
 
   const handlePresetSaved = () => {
-    // Refresh user presets list after a new one is saved
-    if (userId) {
-      fetch(`/api/presets?userId=${userId}`)
-        .then((r) => (r.ok ? r.json() : []))
-        .then(setUserPresets)
-        .catch(() => {})
-    }
+    void presetsChanged(queryClient, userId)
   }
 
   if (!isOpen) return null
@@ -346,6 +361,10 @@ export function ReconPresetModal({
                   <PresetChips preset={preset} />
 
                   <p className={styles.cardDescription}>{preset.shortDescription}</p>
+                  {(() => {
+                    const note = presetHostnameNote(preset.id, hostnamePolicy)
+                    return note && <HostnameNote text={note} />
+                  })()}
 
                   <div className={styles.cardActions}>
                     <button
@@ -360,13 +379,18 @@ export function ReconPresetModal({
                     <button
                       type="button"
                       className={`${styles.selectButton} ${isApplied ? styles.selectButtonApplied : ''}`}
-                      onClick={() => !isApplied && onSelect(preset)}
-                      disabled={isApplied}
+                      onClick={() => !isApplied && runLoad(preset.id, () => onSelect(preset))}
+                      disabled={isApplied || loadingPresetId !== null}
                     >
                       {isApplied ? (
                         <>
                           <Check size={12} />
                           Applied
+                        </>
+                      ) : loadingPresetId === preset.id ? (
+                        <>
+                          <Loader2 size={12} className={styles.spinner} />
+                          Loading...
                         </>
                       ) : (
                         'Select'
@@ -396,6 +420,10 @@ export function ReconPresetModal({
               <div className={styles.emptyState}>
                 <Loader2 size={20} className={styles.spinner} />
               </div>
+            ) : presetsError ? (
+              <div className={styles.emptyState} role="alert">
+                <p>{presetsError}</p>
+              </div>
             ) : userPresets.length === 0 ? (
               <div className={styles.emptyState}>
                 <FolderOpen size={32} className={styles.emptyIcon} />
@@ -403,10 +431,24 @@ export function ReconPresetModal({
                 <p>Generate one with AI or use &quot;Save as Preset&quot; from the form.</p>
               </div>
             ) : (
+              <>
+              {userPresets.length > PRESET_FILTER_THRESHOLD && (
+                <input
+                  type="search"
+                  className={`textInput ${provenanceStyles.filter}`}
+                  placeholder="Filter by name"
+                  aria-label="Filter presets by name"
+                  value={nameFilter}
+                  onChange={(e) => setNameFilter(e.target.value)}
+                />
+              )}
               <div className={styles.userGrid}>
-                {userPresets.map((preset) => (
+                {filterPresetsByName(userPresets, nameFilter).map((preset) => (
                   <div key={preset.id} className={styles.userCard}>
                     <h3 className={styles.userCardName}>{preset.name}</h3>
+                    {mcpEditedLabel(preset) && (
+                      <span className={provenanceStyles.mcpBadge}>{mcpEditedLabel(preset)}</span>
+                    )}
                     {preset.description && (
                       <p className={styles.userCardDescription}>{preset.description}</p>
                     )}
@@ -424,8 +466,8 @@ export function ReconPresetModal({
                       <button
                         type="button"
                         className={styles.selectButton}
-                        onClick={() => handleLoadUserPreset(preset)}
-                        disabled={loadingPresetId === preset.id}
+                        onClick={() => runLoad(preset.id, () => onLoadUserPreset({ id: preset.id, name: preset.name }))}
+                        disabled={loadingPresetId !== null}
                       >
                         {loadingPresetId === preset.id ? (
                           <>
@@ -440,6 +482,7 @@ export function ReconPresetModal({
                   </div>
                 ))}
               </div>
+              </>
             )}
           </div>
         )}
@@ -456,6 +499,10 @@ export function ReconPresetModal({
           closeOnEscape={false}
         >
           <div className={styles.detailBody}>
+            {(() => {
+              const note = presetHostnameNote(detailPreset.id, hostnamePolicy)
+              return note && <HostnameNote text={note} />
+            })()}
             {renderDescription(detailPreset.fullDescription)}
           </div>
         </Modal>
@@ -467,7 +514,6 @@ export function ReconPresetModal({
         onClose={() => setIsGenerateModalOpen(false)}
         onSaved={handlePresetSaved}
         userId={userId}
-        model={model}
       />
     </>
   )

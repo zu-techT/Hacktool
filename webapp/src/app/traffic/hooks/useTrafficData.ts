@@ -1,6 +1,8 @@
 'use client'
 
-import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { fetchJson } from '@/lib/apiError'
+import { projectKeys, queryClass } from '@/lib/queryKeys'
 
 export interface TrafficRow {
   id: string
@@ -121,13 +123,11 @@ export function trafficFilterPayload(f: TrafficFilters): Record<string, string> 
 }
 
 async function deleteTraffic(projectId: string, body: { ids: string[] } | { filter: Record<string, string> }): Promise<{ deleted: number }> {
-  const res = await fetch(`/api/traffic/${projectId}`, {
+  return fetchJson<{ deleted: number }>(`/api/traffic/${projectId}`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok) throw new Error('Delete failed')
-  return res.json()
+    body: JSON.stringify('filter' in body && Object.keys(body.filter).length === 0 ? { all: true } : body),
+  }, 'Delete failed')
 }
 
 export function useDeleteTraffic(projectId: string | null) {
@@ -135,9 +135,11 @@ export function useDeleteTraffic(projectId: string | null) {
   return useMutation({
     mutationFn: (body: { ids: string[] } | { filter: Record<string, string> }) =>
       deleteTraffic(projectId as string, body),
+    // The deleted rows may be any page of any filter, and a whole host or run may be gone.
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['traffic', 'list', projectId] })
-      qc.invalidateQueries({ queryKey: ['traffic', 'facets', projectId] })
+      if (!projectId) return
+      void qc.invalidateQueries({ queryKey: projectKeys.traffic(projectId, 'list') })
+      void qc.invalidateQueries({ queryKey: projectKeys.traffic(projectId, 'facets') })
     },
   })
 }
@@ -165,12 +167,6 @@ function buildQuery(f: TrafficFilters): string {
   return p.toString()
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const res = await fetch(url)
-  if (!res.ok) throw new Error(`Failed to fetch ${url}`)
-  return res.json()
-}
-
 export interface TrafficListResponse {
   rows: TrafficRow[]
   total: number
@@ -179,12 +175,15 @@ export interface TrafficListResponse {
 }
 
 export function useTrafficList(projectId: string | null, filters: TrafficFilters) {
+  const family = projectKeys.traffic(projectId ?? '', 'list')
   return useQuery({
-    queryKey: ['traffic', 'list', projectId, filters],
-    queryFn: () => fetchJson<TrafficListResponse>(`/api/traffic/${projectId}?${buildQuery(filters)}`),
+    queryKey: projectKeys.traffic(projectId ?? '', 'list', filters),
+    // The URL carries host/q/bodyq filter text (target data): the fallback never quotes it.
+    queryFn: ({ signal }) => fetchJson<TrafficListResponse>(
+      `/api/traffic/${projectId}?${buildQuery(filters)}`, { signal }, 'Failed to list traffic'),
     enabled: !!projectId,
-    placeholderData: keepPreviousData,
-    staleTime: 15_000,
+    // A filter or page change keeps the rows on screen; another project never shows this one's.
+    ...queryClass.heavy(family),
   })
 }
 
@@ -197,18 +196,19 @@ export interface TrafficFacets {
 
 export function useTrafficFacets(projectId: string | null) {
   return useQuery({
-    queryKey: ['traffic', 'facets', projectId],
-    queryFn: () => fetchJson<TrafficFacets>(`/api/traffic/${projectId}/facets`),
+    queryKey: projectKeys.traffic(projectId ?? '', 'facets'),
+    queryFn: ({ signal }) => fetchJson<TrafficFacets>(`/api/traffic/${projectId}/facets`, { signal }, 'Failed to load facets'),
     enabled: !!projectId,
-    staleTime: 60_000,
+    ...queryClass.project,
   })
 }
 
 export function useTrafficDetail(projectId: string | null, id: string | null) {
   return useQuery({
-    queryKey: ['traffic', 'detail', projectId, id],
-    queryFn: () => fetchJson<TrafficDetail>(`/api/traffic/${projectId}/${id}`),
+    queryKey: projectKeys.traffic(projectId ?? '', 'detail', id),
+    queryFn: ({ signal }) => fetchJson<TrafficDetail>(`/api/traffic/${projectId}/${id}`, { signal }, 'Failed to load transaction'),
     enabled: !!projectId && !!id,
+    // A captured transaction is never rewritten, so a cached one is current.
     staleTime: 60_000,
   })
 }

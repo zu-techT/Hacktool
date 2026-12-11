@@ -31,11 +31,12 @@ TOLERANCE = float(os.environ.get("MEM_SAFETY_TOLERANCE", "0.25") or "0.25")
 PROFILE_PATH = os.environ.get("RESOURCE_PROFILE_PATH") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "resource_profile.json")
 
-# Always-on core services (container names) that make up service_baseline.
+# Always-on core services (container names) that make up service_baseline. The
+# per-user Kali sandboxes are not among them: the ledger admits each with its own
+# envelope, and their image matches no TOOL_KEYS hint, so they are never sampled.
 ALWAYS_ON = [
     "redamon-neo4j", "redamon-postgres", "redamon-gvm-gvmd", "redamon-agent",
-    "redamon-recon-orchestrator", "redamon-webapp", "redamon-kali",
-    "redamon-docker-broker",
+    "redamon-recon-orchestrator", "redamon-webapp", "redamon-docker-broker",
 ]
 
 # Sibling tool images -> the tool key used in tool_container_envelope_bytes.
@@ -102,7 +103,10 @@ def sample(client, seconds: float, interval: float = 1.0):
                 recon_now += mem
                 recon_peak = max(recon_peak, mem)
                 continue
-            tk = _tool_key(c.image.tags[0] if c.image.tags else "")
+            # A tool image pulled by digest carries no tag; the reference the
+            # container was created from names it either way.
+            ref = (c.attrs.get("Config") or {}).get("Image") or (c.image.tags[0] if c.image.tags else "")
+            tk = _tool_key(ref)
             if tk:
                 tool_peaks[tk] = max(tool_peaks.get(tk, 0), mem)
                 siblings_now += mem
@@ -170,7 +174,8 @@ def cmd_scan(client, args):
     finally:
         try:
             _orch(f"/recon/{args.project_id}/stop", "POST")
-            print("scan stopped")
+            # The stop is asynchronous: the scan ends within RECON_STOP_GRACE_S.
+            print("scan stopping")
         except Exception as e:
             print(f"warning: could not stop scan: {e}")
 

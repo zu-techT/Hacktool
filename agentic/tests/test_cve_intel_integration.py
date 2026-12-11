@@ -564,10 +564,20 @@ class TestPdcpApiKeyPlumbing(unittest.TestCase):
             content = f.read()
         # PUT whitelist
         self.assertIn("'pdcpApiKey'", content)
-        # GET masking
-        self.assertIn('maskSecret(settings.pdcpApiKey)', content)
-        # Rotation allowlist (so the rotation modal actually persists)
-        self.assertIn("'pdcp'", content)
+        # GET masking: every column in SECRET_FIELDS goes through maskSecrets
+        secret_fields = re.search(r"const SECRET_FIELDS = \[([\s\S]*?)\]", content)
+        self.assertIsNotNone(secret_fields, "the route's SECRET_FIELDS list is gone")
+        self.assertIn("'pdcpApiKey'", secret_fields.group(1))
+        self.assertIn('maskSecrets(settings)', content)
+        # Rotation allowlist (so the rotation modal actually persists): the PUT reads
+        # the shared list since d03f53ed, which must name pdcp
+        self.assertIn("from '@/lib/rotationTools'", content)
+        self.assertIn('ROTATION_TOOL_NAMES', content)
+        self.assertRegex(self._rotation_tools(), r"tool: 'pdcp', field: 'pdcpApiKey'")
+
+    def _rotation_tools(self) -> str:
+        with open(os.path.join(_repo_root, 'webapp', 'src', 'lib', 'rotationTools.ts')) as f:
+            return f.read()
 
     def test_settings_page_has_pdcp_secretfield(self):
         page = os.path.join(
@@ -579,9 +589,13 @@ class TestPdcpApiKeyPlumbing(unittest.TestCase):
         self.assertIn('pdcpApiKey: string', content)
         self.assertIn("pdcpApiKey: ''", content)
         self.assertIn("pdcpApiKey: data.pdcpApiKey", content)
-        self.assertIn('label="PDCP API Key"', content)
+        self.assertIn("{...keyText('pdcpApiKey')}", content)
         # AI Agent badge (per user requirement)
-        self.assertRegex(content, r'label="PDCP API Key"[\s\S]{0,400}badges=\{\[.*AI Agent.*\]\}')
+        self.assertRegex(content, r"\{\.\.\.keyText\('pdcpApiKey'\)\}[\s\S]{0,400}badges=\{\[.*AI Agent.*\]\}")
+        # Its label lives in the credential catalogue, which the inline key editors read too.
+        catalogue = os.path.join(_repo_root, 'webapp', 'src', 'lib', 'credentialFields.ts')
+        with open(catalogue, 'r') as f:
+            self.assertIn("name: 'pdcpApiKey', label: 'PDCP API Key'", f.read())
 
     def test_tool_matrix_has_cve_intel_key_entry(self):
         tsx = os.path.join(
@@ -601,8 +615,18 @@ class TestPdcpApiKeyPlumbing(unittest.TestCase):
         )
         with open(hook, 'r') as f:
             content = f.read()
-        self.assertIn('cve_intel:', content)
-        self.assertIn("if (!settings.pdcpApiKey) missing.add('cve_intel')", content)
+        # The missing-key check is derived from API_KEY_INFO (missingKeyTools), so
+        # cve_intel is covered only while API_KEY_INFO maps it to pdcpApiKey and the
+        # settings fetch goes through missingKeyTools.
+        info = re.search(r'^export const API_KEY_INFO\b[^=]*= \{\n(.*?)^\}', content, re.M | re.S)
+        self.assertIsNotNone(info, 'API_KEY_INFO object not found')
+        self.assertRegex(info.group(1), r"(?m)^\s*cve_intel:\s*\{\s*field:\s*'pdcpApiKey'")
+        derive = re.search(r'^function missingKeyTools\(settings[^)]*\)[^{]*\{\n(.*?)^\}',
+                           content, re.M | re.S)
+        self.assertIsNotNone(derive, 'missingKeyTools not found')
+        self.assertIn('Object.keys(API_KEY_INFO)', derive.group(1))
+        self.assertRegex(derive.group(1), r'!\s*settings\[API_KEY_INFO\[\w+\]\.field\]')
+        self.assertIn('setMissingApiKeys(missingKeyTools(settings))', content)
 
     def test_tool_execution_card_has_cve_intel_label(self):
         card = os.path.join(
@@ -620,8 +644,9 @@ class TestPdcpApiKeyPlumbing(unittest.TestCase):
         with open(tpl, 'r') as f:
             content = f.read()
         self.assertIn("'pdcpApiKey'", content)
-        # Rotation tool list also includes 'pdcp'
-        self.assertRegex(content, r"ALLOWED_ROTATION_TOOLS\s*=\s*\[[\s\S]*?'pdcp'")
+        # Rotation entries come from the shared list, which must name pdcp
+        self.assertIn("from './rotationTools'", content)
+        self.assertRegex(self._rotation_tools(), r"tool: 'pdcp', field: 'pdcpApiKey'")
 
     # ---- Anti-regression: no env var leakage in the deployment surface ----
 

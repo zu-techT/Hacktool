@@ -1,12 +1,15 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState } from 'react'
 import { ChevronDown, Radar, AlertTriangle, Info, Play } from 'lucide-react'
 import { Toggle, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
-import { useProject } from '@/providers/ProjectProvider'
+import { CredentialShortcut } from '@/components/settings/CredentialShortcut'
+import { useCredentialKeys } from '@/hooks/useCredentialKeys'
+import { ipHostnameOverrides } from '@/lib/ipHostnameOverrides'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
+import { IP_HOSTNAME_SECTION_LABEL, ipHostnameModeLabel } from '../ipHostnameModes'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -18,27 +21,17 @@ interface ShodanSectionProps {
 
 export function ShodanSection({ data, updateField, onRun }: ShodanSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
-  const { userId } = useProject()
-  const [hasApiKey, setHasApiKey] = useState<boolean | null>(null) // null = loading
-
-  const checkApiKey = useCallback(() => {
-    if (!userId) return
-    fetch(`/api/users/${userId}/settings`)
-      .then(r => r.ok ? r.json() : null)
-      .then(settings => {
-        if (settings) {
-          setHasApiKey(!!settings.shodanApiKey)
-        }
-      })
-      .catch(() => setHasApiKey(false))
-  }, [userId])
-
-  useEffect(() => { checkApiKey() }, [checkApiKey])
-
-  const noKey = hasApiKey === false || hasApiKey === null
+  // In a collaborator's form these are the project owner's keys, whose scans these are (step 5.7).
+  const keys = useCredentialKeys()
+  // Unknown while loading counts as no key, so nothing offers what may be unavailable.
+  const noKey = !keys.isSet('shodanApiKey')
+  // An IP-mode project's hostname mode can force Reverse DNS off at scan start
+  // (apply_ip_hostname_overrides); the stored value is kept but never used, so
+  // the toggle shows the forced value and cannot be flipped.
+  const reverseDnsForced = ipHostnameOverrides(data).find(o => o.key === 'shodanReverseDns')
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Radar size={16} />
@@ -52,13 +45,7 @@ export function ShodanSection({ data, updateField, onRun }: ShodanSectionProps) 
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Shodan Enrichment"
             >
               <Play size={10} /> Run partial recon
@@ -90,11 +77,12 @@ export function ShodanSection({ data, updateField, onRun }: ShodanSectionProps) 
           {data.shodanEnabled && (
           <>
           {noKey && (
-            <div className={styles.shodanWarning}>
-              <Info size={14} />
-              No Shodan API key configured - Host Lookup, Reverse DNS, and Passive CVEs will use InternetDB (free fallback: ports, hostnames, CPEs, CVEs, tags). For full data (geolocation, banners, services) and Domain DNS, add your key in Global Settings.
+            <div className={`${styles.callout} ${styles.calloutInfo}`}>
+              <Info size={16} />
+              No Shodan API key configured - Host Lookup, Reverse DNS, and Passive CVEs will use InternetDB (free fallback: ports, hostnames, CPEs, CVEs, tags). For full data (geolocation, banners, services) and Domain DNS, add your key below.
             </div>
           )}
+          <CredentialShortcut settingsKey="shodanApiKey" keys={keys} optional />
 
           <div className={styles.fieldRow}>
             <div className={styles.fieldGroup}>
@@ -133,12 +121,20 @@ export function ShodanSection({ data, updateField, onRun }: ShodanSectionProps) 
                 <span className={styles.toggleLabel}>Reverse DNS</span>
                 <p className={styles.toggleDescription}>
                   Discover hostnames that resolve to known IPs. Can reveal additional subdomains not found by standard enumeration.
+                  {data.ipMode === true && !reverseDnsForced && (
+                    <> In this IP project the names are recorded on their IP and scanned only if {IP_HOSTNAME_SECTION_LABEL} selects them.</>
+                  )}
                   {noKey && <em> (InternetDB fallback)</em>}
+                  {reverseDnsForced && (
+                    <> Off: forced by {IP_HOSTNAME_SECTION_LABEL} ({ipHostnameModeLabel(data.ipHostnameMode)}).</>
+                  )}
                 </p>
               </div>
               <Toggle
-                checked={data.shodanReverseDns}
+                checked={reverseDnsForced ? reverseDnsForced.value : data.shodanReverseDns}
                 onChange={(checked) => updateField('shodanReverseDns', checked)}
+                disabled={!!reverseDnsForced}
+                aria-label="Reverse DNS"
               />
             </div>
 

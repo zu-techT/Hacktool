@@ -52,8 +52,8 @@ Pentesters with full authorization on an engagement where stealth is irrelevant.
   targetProfile: 'both',
   environment: 'either',
   parameters: {
-    // All scan modules enabled including js_recon (actively crawls and downloads JS files)
-    scanModules: ['domain_discovery', 'port_scan', 'http_probe', 'resource_enum', 'vuln_scan', 'js_recon'],
+    // All scan modules enabled; JS recon runs by jsReconEnabled, on the crawl's output
+    scanModules: ['domain_discovery', 'port_scan', 'http_probe', 'resource_enum', 'vuln_scan'],
 
     // Stealth OFF
     stealthMode: false,
@@ -100,6 +100,7 @@ Pentesters with full authorization on an engagement where stealth is irrelevant.
 
     // --- HTTP Probing: all probes maxed ---
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 50,
     httpxTimeout: 15,
     httpxRetries: 3,
@@ -259,6 +260,9 @@ Pentesters with full authorization on an engagement where stealth is irrelevant.
     mitreEnrichRecon: true,
 
     // --- Security Checks: all enabled ---
+    serializedScanEnabled: true,
+    // Route exposure: unauthenticated internal/admin/debug routes, exposed .git/.env/backups, PII in responses.
+    routeExposureEnabled: true,
     securityCheckEnabled: true,
     securityCheckDirectIpHttp: true,
     securityCheckDirectIpHttps: true,
@@ -318,6 +322,8 @@ Pentesters with full authorization on an engagement where stealth is irrelevant.
     jsReconConcurrency: 10,
     jsReconValidateKeys: true,
     jsReconValidationTimeout: 5,
+    jsReconTrufflehogEnabled: true,
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
     jsReconExtractEndpoints: true,
     jsReconRegexPatterns: true,
     jsReconSourceMaps: true,
@@ -329,6 +335,5 @@ Pentesters with full authorization on an engagement where stealth is irrelevant.
     jsReconIncludeFrameworkJs: true,
     jsReconIncludeArchivedJs: false,
     jsReconMinConfidence: 'low',
-    jsReconStandaloneCrawlDepth: 4,
   },
 }

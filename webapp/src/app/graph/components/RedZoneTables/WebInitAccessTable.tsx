@@ -11,6 +11,8 @@ import {
   UpdatedAtTh,
   useUpdatedAtSort,
 } from './updatedAt'
+import { NODE_ID_COLUMN, NodeIdCell, NodeIdTh } from './nodeId'
+import { MuteNodeButton } from '../MuteNode'
 import {
   Mono,
   Truncated,
@@ -22,6 +24,7 @@ import {
 import rowStyles from './RedZoneTableRow.module.css'
 
 interface WebInitAccessRow {
+  nodeId: string | null
   baseUrl: string
   scheme: string | null
   statusCode: number | null
@@ -31,6 +34,8 @@ interface WebInitAccessRow {
   authEndpointMethods: string[]
   authCategories: string[]
   authEndpointCount: number
+  /** Auth endpoints known only from an API specification, with no finding on them. */
+  declaredAuthCount: number
   totalEndpointCount: number
   vulnTags: string[]
   headerGrid: Record<string, boolean>
@@ -75,6 +80,7 @@ function HeaderCell({ present }: { present: boolean }) {
 /** Module-level: the filter profiles are keyed off these, and a fresh array
  *  literal per render would re-profile every row. */
 const COLUMNS: RedZoneFilterColumn[] = [
+  NODE_ID_COLUMN,
   { key: 'baseUrl', header: 'BaseURL' },
   { key: 'subdomain', header: 'Subdomain' },
   { key: 'scheme', header: 'Scheme' },
@@ -82,6 +88,7 @@ const COLUMNS: RedZoneFilterColumn[] = [
   { key: 'server', header: 'Server' },
   { key: 'grade', header: 'Grade' },
   { key: 'authEndpointCount', header: 'Auth Endpoints' },
+  { key: 'declaredAuthCount', header: 'Declared Auth Endpoints' },
   { key: 'totalEndpointCount', header: 'Total Endpoints' },
   { key: 'authEndpointPaths', header: 'Auth Paths' },
   { key: 'authCategories', header: 'Auth Categories' },
@@ -113,6 +120,7 @@ export const WebInitAccessTable = memo(function WebInitAccessTable({ projectId }
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() => {
     if (rows.length === 0) return undefined
     const flat = sortedRows.map(r => ({
+      nodeId: r.nodeId,
       baseUrl: r.baseUrl,
       subdomain: r.subdomain,
       scheme: r.scheme,
@@ -120,6 +128,7 @@ export const WebInitAccessTable = memo(function WebInitAccessTable({ projectId }
       server: r.server,
       grade: r.grade,
       authEndpointCount: r.authEndpointCount,
+      declaredAuthCount: r.declaredAuthCount ?? 0,
       totalEndpointCount: r.totalEndpointCount,
       authEndpointPaths: r.authEndpointPaths,
       authCategories: r.authCategories,
@@ -159,6 +168,7 @@ export const WebInitAccessTable = memo(function WebInitAccessTable({ projectId }
       <table className={rowStyles.table}>
         <thead>
           <tr>
+            <NodeIdTh />
             <th>BaseURL</th>
             <th>Subdomain</th>
             <th>Auth EPs</th>
@@ -167,11 +177,13 @@ export const WebInitAccessTable = memo(function WebInitAccessTable({ projectId }
             <th>Vuln Tags</th>
             <th>Server</th>
             <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
+            <th />
           </tr>
         </thead>
         <tbody>
           {sliced.map((r, i) => (
             <tr key={`${r.baseUrl}-${i}`}>
+              <td><NodeIdCell value={r.nodeId} /></td>
               <td><UrlCell url={r.baseUrl} max={260} /></td>
               <td>{r.subdomain ? <HostCell host={r.subdomain} /> : <Truncated text={r.subdomain} max={160} />}</td>
               <td>
@@ -180,6 +192,12 @@ export const WebInitAccessTable = memo(function WebInitAccessTable({ projectId }
                     <span className={rowStyles.numCell}>{r.authEndpointCount}</span>
                   </span>
                 ) : <span className={rowStyles.nullCell}>0</span>}
+                {(r.declaredAuthCount ?? 0) > 0 && (
+                  <span className={rowStyles.declaredBadge}
+                    title="Auth endpoints known only from an API specification: documented, not observed">
+                    +{r.declaredAuthCount} declared
+                  </span>
+                )}
               </td>
               <td><GradeChip grade={r.grade} /></td>
               {HEADER_CHECKS.map(h => (
@@ -188,6 +206,7 @@ export const WebInitAccessTable = memo(function WebInitAccessTable({ projectId }
               <td><ListCell items={r.vulnTags} max={3} /></td>
               <td><Truncated text={r.server} max={120} /></td>
               <td><UpdatedAtCell value={r.updatedAt} /></td>
+              <td><MuteNodeButton name={r.baseUrl} graphId={r.nodeId} label="BaseURL" /></td>
             </tr>
           ))}
         </tbody>

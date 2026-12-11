@@ -8,6 +8,7 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { FileImportButton } from '../FileImportButton'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -21,7 +22,7 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
   const [isOpen, setIsOpen] = useState(true)
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Bug size={16} />
@@ -35,13 +36,7 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Katana Web Crawler"
             >
               <Play size={10} /> Run partial recon
@@ -127,8 +122,8 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
               <input
                 type="number"
                 className="textInput"
-                value={data.katanaParallelism ?? 5}
-                onChange={(e) => updateField('katanaParallelism', parseInt(e.target.value) || 5)}
+                value={data.katanaParallelism ?? numericDefault('katanaParallelism')}
+                onChange={(e) => updateField('katanaParallelism', parseInt(e.target.value) || numericDefault('katanaParallelism'))}
                 min={1}
                 max={50}
               />
@@ -139,8 +134,8 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
               <input
                 type="number"
                 className="textInput"
-                value={data.katanaConcurrency ?? 10}
-                onChange={(e) => updateField('katanaConcurrency', parseInt(e.target.value) || 10)}
+                value={data.katanaConcurrency ?? numericDefault('katanaConcurrency')}
+                onChange={(e) => updateField('katanaConcurrency', parseInt(e.target.value) || numericDefault('katanaConcurrency'))}
                 min={1}
                 max={50}
               />
@@ -192,7 +187,7 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
                 />
               </div>
               <span className={styles.fieldHint}>
-                Skip static assets, images, and CDN URLs. These aren't vulnerable to injection attacks
+                Skip static assets, images, and CDN URLs. These aren&apos;t vulnerable to injection attacks
               </span>
             </div>
           </div>
@@ -217,16 +212,6 @@ export function KatanaSection({ data, updateField, onRun }: KatanaSectionProps) 
               </div>
               <span className={styles.fieldHint}>Browser-like headers help avoid detection during DAST crawling</span>
             </div>
-          </div>
-
-          <div className={styles.fieldGroup}>
-            <label className={styles.fieldLabel}>Docker Image</label>
-            <input
-              type="text"
-              className="textInput"
-              value={data.katanaDockerImage}
-              disabled
-            />
           </div>
             </>
           )}

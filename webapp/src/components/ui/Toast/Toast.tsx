@@ -5,6 +5,7 @@ import {
   useContext,
   useState,
   useCallback,
+  useMemo,
   ReactNode,
   useEffect,
 } from 'react'
@@ -14,16 +15,27 @@ import styles from './Toast.module.css'
 
 type ToastType = 'success' | 'error' | 'warning' | 'info'
 
+interface ToastAction {
+  label: string
+  onClick: () => void
+}
+
 interface Toast {
   id: string
   type: ToastType
   title?: string
   message: string
   duration?: number
+  /** One follow-up the message offers, e.g. "View muted". Clicking it dismisses the toast. */
+  action?: ToastAction
 }
 
-interface ToastContextValue {
-  toasts: Toast[]
+/**
+ * What a caller can do with toasts. The list itself is not here: it lives in the provider and only
+ * ToastContainer draws it, so the ~60 components that only call `toast.*` keep one stable value
+ * and do not re-render when a toast shows or hides.
+ */
+interface ToastActions {
   addToast: (toast: Omit<Toast, 'id'>) => void
   removeToast: (id: string) => void
   success: (message: string, title?: string) => void
@@ -32,9 +44,9 @@ interface ToastContextValue {
   info: (message: string, title?: string) => void
 }
 
-const ToastContext = createContext<ToastContextValue | null>(null)
+const ToastContext = createContext<ToastActions | null>(null)
 
-export function useToast() {
+export function useToast(): ToastActions {
   const context = useContext(ToastContext)
   if (!context) {
     throw new Error('useToast must be used within a ToastProvider')
@@ -107,10 +119,13 @@ export function ToastProvider({
     [addToast]
   )
 
+  const actions = useMemo<ToastActions>(
+    () => ({ addToast, removeToast, success, error, warning, info }),
+    [addToast, removeToast, success, error, warning, info]
+  )
+
   return (
-    <ToastContext.Provider
-      value={{ toasts, addToast, removeToast, success, error, warning, info }}
-    >
+    <ToastContext.Provider value={actions}>
       {children}
       <ToastContainer toasts={toasts} onRemove={removeToast} />
     </ToastContext.Provider>
@@ -128,7 +143,7 @@ function ToastContainer({ toasts, onRemove }: ToastContainerProps) {
   }
 
   return createPortal(
-    <div className={styles.container}>
+    <div className={styles.container} data-modal-passthrough="true">
       {toasts.map((toast) => (
         <ToastItem key={toast.id} toast={toast} onRemove={onRemove} />
       ))}
@@ -180,6 +195,15 @@ function ToastItem({ toast, onRemove }: ToastItemProps) {
       <div className={styles.content}>
         {toast.title && <div className={styles.title}>{toast.title}</div>}
         <div className={styles.message}>{toast.message}</div>
+        {toast.action && (
+          <button
+            type="button"
+            className={styles.actionButton}
+            onClick={() => { toast.action?.onClick(); handleClose() }}
+          >
+            {toast.action.label}
+          </button>
+        )}
       </div>
       <button
         type="button"

@@ -13,6 +13,9 @@ import json
 import tempfile
 import unittest
 import importlib.util
+from unittest import mock
+
+import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
@@ -118,7 +121,8 @@ class TestScanReturnFormat(unittest.TestCase):
     def test_filtered_is_dict(self):
         _, filtered = patterns.scan_js_content('x', 'test.js')
         self.assertIsInstance(filtered, dict)
-        expected_keys = {'low_entropy', 'base64_blob', 'binary_context', 'repetitive', 'url_whitelist'}
+        expected_keys = {'low_entropy', 'base64_blob', 'binary_context', 'repetitive', 'url_whitelist', 'generic_noise',
+                         'no_key_data', 'no_keyword_nearby'}
         self.assertEqual(set(filtered.keys()), expected_keys)
 
     def test_finding_has_all_fields(self):
@@ -387,8 +391,13 @@ class TestGeneralSecrets(unittest.TestCase):
         self.assertTrue(any(f['name'] == 'JWT Token' for f in findings))
 
     def test_rsa_private_key(self):
-        findings = _scan('-----BEGIN RSA PRIVATE KEY-----')
+        # The marker alone is a parser branch or a runtime template in library
+        # code; a key needs key data after it (TruffleHog plan, item 0.2).
+        body = ('MIIEow' + 'IBAAKCAQEA' + 'x7Kp2Lm9Qz4Wn8Rt1Yb6Vc3Hd5Jf0Gs2') * 3
+        findings = _scan('-----BEGIN RSA PRIVATE KEY-----\n' + body + '\n-----END RSA PRIVATE KEY-----')
         self.assertTrue(any(f['name'] == 'RSA Private Key' for f in findings))
+        self.assertFalse(any(f['name'] == 'RSA Private Key'
+                             for f in _scan('"-----BEGIN RSA PRIVATE KEY-----\\n" + body')))
 
     def test_mongodb_uri(self):
         findings = _scan('mongodb+srv://user:pass@cluster.mongodb.net/db')
@@ -481,8 +490,15 @@ class TestFalsePositiveFilters(unittest.TestCase):
         self.assertTrue(any(f['name'] == 'Email Address' for f in findings))
 
     def test_staging_url_whitelist(self):
-        _, filtered = _scan_full('https://developer.mozilla.org/testing-internal-api')
+        # `dev` is a whole host label here, so the pattern matches and the
+        # documentation-domain whitelist is what drops it.
+        findings, filtered = _scan_full('https://dev.w3.org/csswg/testing-internal-api')
         self.assertGreaterEqual(filtered['url_whitelist'], 1)
+        self.assertFalse(any(f['name'] == 'Internal/Staging URL' for f in findings))
+
+    def test_documentation_host_containing_a_keyword_is_not_a_staging_url(self):
+        findings = _scan('https://developer.mozilla.org/testing-internal-api')
+        self.assertFalse(any(f['name'] == 'Internal/Staging URL' for f in findings))
 
     def test_staging_url_real_kept(self):
         findings = _scan('https://staging.internal-app.com')
@@ -557,17 +573,19 @@ class TestLongLineWindowing(unittest.TestCase):
     # --- _window_line helper unit tests ---
 
     def test_window_short_line_single_segment(self):
-        self.assertEqual(patterns._window_line('abc', size=100, overlap=10), ['abc'])
+        self.assertEqual(patterns._window_line('abc', size=100, overlap=10), [(0, 'abc')])
 
     def test_window_covers_entire_line(self):
         line = ''.join(chr(65 + (i % 26)) for i in range(250_000))
         segs = patterns._window_line(line, size=100_000, overlap=5_000)
         self.assertGreater(len(segs), 1)
-        # Every index of the original line is covered by at least one window.
+        # Every index of the original line is covered by at least one window,
+        # and each window's offset is where its text sits in the line.
         step = 100_000 - 5_000
         covered = [False] * len(line)
-        for w, seg in enumerate(segs):
-            start = w * step
+        for w, (start, seg) in enumerate(segs):
+            self.assertEqual(start, w * step)
+            self.assertEqual(seg, line[start:start + 100_000])
             for i in range(start, min(start + 100_000, len(line))):
                 covered[i] = True
         self.assertTrue(all(covered))
@@ -680,14 +698,15 @@ class TestContextExtraction(unittest.TestCase):
         js = 'line1\nAKIA1234567890ABCDEF\nline3\nline4'
         findings = _scan(js)
         f = [x for x in findings if x['name'] == 'AWS Access Key ID'][0]
-        self.assertIn('AKIA1234567890ABCDEF', f['context'])
+        # The neighbour lines, with the key itself shown redacted, never raw.
+        self.assertEqual(f['context'], 'line1\nAKIA12...CDEF\nline3')
         self.assertEqual(f['line_number'], 2)
 
-    def test_context_max_500_chars(self):
+    def test_context_max_chars(self):
         js = 'A' * 200 + 'AKIA1234567890ABCDEF' + 'B' * 200
         findings = _scan(js)
         if findings:
-            self.assertLessEqual(len(findings[0]['context']), 500)
+            self.assertLessEqual(len(findings[0]['context']), patterns.CONTEXT_MAX_CHARS)
 
 
 # ============================================================
@@ -930,6 +949,9 @@ class TestEndpoints(unittest.TestCase):
         self.assertEqual(endpoints_mod.extract_endpoints([], {'JS_RECON_EXTRACT_ENDPOINTS': False}), [])
 
 
+_EXAMPLE_SCOPE = js_recon._ProbeScope(roots=('example.com',))
+
+
 class TestEndpointValidationHelpers(unittest.TestCase):
 
     def test_parse_endpoint_validation_headers_accepts_auth_and_cookie(self):
@@ -992,7 +1014,7 @@ class TestEndpointValidationHelpers(unittest.TestCase):
         validated = js_recon._validate_extracted_endpoints(endpoints, {
             'JS_RECON_VALIDATE_ENDPOINTS': True,
             'JS_RECON_ENDPOINT_CUSTOM_HEADERS': ['Cookie: session=abc123'],
-        }, request_func=request_func)
+        }, _EXAMPLE_SCOPE, request_func=request_func)
 
         self.assertIs(validated, endpoints)
         self.assertEqual(validated[0]['validation_status'], 'hittable')
@@ -1020,6 +1042,7 @@ class TestEndpointValidationHelpers(unittest.TestCase):
         validated = js_recon._validate_extracted_endpoints(
             endpoints,
             {'JS_RECON_VALIDATE_ENDPOINTS': True},
+            _EXAMPLE_SCOPE,
             request_func=lambda method, url, **kwargs: calls.append((method, url, kwargs)) or Response(),
         )
 
@@ -1048,6 +1071,8 @@ class TestEndpointValidationHelpers(unittest.TestCase):
                     'Authorization: Bearer token',
                 ],
             },
+            # In scope, so it is probed, yet a different origin from the JS file.
+            js_recon._ProbeScope(roots=('example.com',), hosts=frozenset({'analytics.vendor.example'})),
             request_func=lambda method, url, **kwargs: calls.append((method, url, kwargs)) or Response(),
         )
 
@@ -1069,6 +1094,7 @@ class TestEndpointValidationHelpers(unittest.TestCase):
         validated = js_recon._validate_extracted_endpoints(
             endpoints,
             {'JS_RECON_VALIDATE_ENDPOINTS': True},
+            _EXAMPLE_SCOPE,
             request_func=lambda *args, **kwargs: Response(),
         )
 
@@ -1089,6 +1115,7 @@ class TestEndpointValidationHelpers(unittest.TestCase):
         validated = js_recon._validate_extracted_endpoints(
             endpoints,
             {'JS_RECON_VALIDATE_ENDPOINTS': True},
+            _EXAMPLE_SCOPE,
             request_func=lambda *args, **kwargs: calls.append((args, kwargs)),
         )
 
@@ -1108,6 +1135,7 @@ class TestEndpointValidationHelpers(unittest.TestCase):
         validated = js_recon._validate_extracted_endpoints(
             endpoints,
             {'JS_RECON_VALIDATE_ENDPOINTS': True},
+            _EXAMPLE_SCOPE,
             request_func=lambda *args, **kwargs: calls.append((args, kwargs)),
         )
 
@@ -1122,6 +1150,7 @@ class TestEndpointValidationHelpers(unittest.TestCase):
         validated = js_recon._validate_extracted_endpoints(
             endpoints,
             {'JS_RECON_VALIDATE_ENDPOINTS': False},
+            _EXAMPLE_SCOPE,
             request_func=lambda *args, **kwargs: calls.append((args, kwargs)),
         )
 
@@ -1129,6 +1158,189 @@ class TestEndpointValidationHelpers(unittest.TestCase):
         self.assertEqual(validated[0]['validation_status'], 'unvalidated')
         self.assertEqual(validated[0]['validation_error'], 'validation_disabled')
         self.assertEqual(calls, [])
+
+    def test_validate_extracted_endpoints_never_probes_a_third_party_host(self):
+        probed = []
+
+        class Response:
+            status_code = 200
+
+        class Missing:              # a real server 404s the catch-all control's made-up path
+            status_code = 404
+
+        endpoints = [
+            {'full_url': 'https://ns.adobe.com/personalization/dom-action', 'method': 'GET',
+             'source_js': 'https://app.example.com/static/main.js'},
+            {'full_url': 'https://picsum.photos/seed/mock-1/120/120', 'method': 'GET',
+             'source_js': 'https://app.example.com/static/main.js'},
+            {'full_url': 'https://api.example.com/v1/users', 'method': 'GET',
+             'source_js': 'https://app.example.com/static/main.js'},
+            {'path': '/admin', 'method': 'GET',
+             'source_js': 'https://app.example.com/static/main.js'},
+            # A name that only ends with the root's text is not under it.
+            {'full_url': 'https://evilexample.com/x', 'method': 'GET'},
+        ]
+
+        # The SSRF guard resolves DNS; pin it so in-scope hosts reach the requester.
+        with mock.patch.object(js_recon, 'is_url_safe_to_probe', return_value=True):
+            validated = js_recon._validate_extracted_endpoints(
+                endpoints,
+                {'JS_RECON_VALIDATE_ENDPOINTS': True, 'JS_RECON_ENDPOINT_CONCURRENCY': 1},
+                js_recon._ProbeScope(roots=('example.com',), hosts=frozenset({'app.example.com'})),
+                request_func=lambda method, url, **kwargs: probed.append(url) or (
+                    Missing() if '/rdm-' in url else Response()),
+            )
+
+        controls = [u for u in probed if '/rdm-' in u]
+        self.assertEqual(sorted(u for u in probed if u not in controls), [
+            'https://api.example.com/v1/users',
+            'https://app.example.com/admin',
+        ])
+        # Each hittable endpoint also gets its catch-all control, on its own host.
+        self.assertEqual(sorted(u.rsplit('/', 1)[0] for u in controls),
+                         ['https://api.example.com/v1', 'https://app.example.com'])
+        by_url = {e.get('full_url') or e['path']: e for e in validated}
+        for third_party in ('https://ns.adobe.com/personalization/dom-action',
+                            'https://picsum.photos/seed/mock-1/120/120',
+                            'https://evilexample.com/x'):
+            self.assertEqual(by_url[third_party]['validation_status'], 'unvalidated')
+            self.assertEqual(by_url[third_party]['validation_error'], 'out_of_scope')
+        self.assertEqual(by_url['https://api.example.com/v1/users']['validation_status'], 'hittable')
+
+    def test_validate_extracted_endpoints_empty_scope_probes_nothing(self):
+        probed = []
+        endpoints = [{'full_url': 'https://api.example.com/v1/users', 'method': 'GET'}]
+
+        validated = js_recon._validate_extracted_endpoints(
+            endpoints,
+            {'JS_RECON_VALIDATE_ENDPOINTS': True},
+            js_recon._ProbeScope(),
+            request_func=lambda *args, **kwargs: probed.append(args),
+        )
+
+        self.assertEqual(probed, [])
+        self.assertEqual(validated[0]['validation_error'], 'out_of_scope')
+
+
+class TestEndpointProbeScope(unittest.TestCase):
+    """Each run type, with the combined_result shape that run hands to js_recon."""
+
+    def _in(self, scope, *urls):
+        for url in urls:
+            self.assertTrue(js_recon._in_probe_scope(url, scope), url)
+
+    def _out(self, scope, *urls):
+        for url in urls:
+            self.assertFalse(js_recon._in_probe_scope(url, scope), url)
+
+    def test_single_domain_full_discovery(self):
+        scope = js_recon._endpoint_probe_scope(
+            {'domain': 'Example.com.', 'subdomains': ['www.example.com'],
+             'metadata': {'filtered_mode': False}},
+            [{'url': 'https://cdn.example.net/app.js'}, {'url': 'upload://bundle.js'}],
+            {},
+        )
+
+        self.assertEqual(scope.roots, ('example.com',))
+        # A subdomain first seen in the JS, and the host a JS file came from.
+        self._in(scope, 'https://www.example.com/a', 'https://api.example.com/v1',
+                 'https://cdn.example.net/x')
+        # The apex is a target only when the run lists it (Include Root Domain);
+        # the upload:// pseudo-URL names no host the scan may touch.
+        self._out(scope, 'https://example.com/a', 'https://evilexample.com/a',
+                  'https://bundle.js/a', 'https://ns.adobe.com/personalization/dom-action')
+
+    def test_single_domain_full_discovery_with_the_apex_listed(self):
+        scope = js_recon._endpoint_probe_scope(
+            {'domain': 'example.com', 'subdomains': ['example.com', 'www.example.com'],
+             'metadata': {'filtered_mode': False}},
+            [], {},
+        )
+
+        self._in(scope, 'https://example.com/a')
+
+    def test_single_domain_filtered_keeps_only_the_listed_hosts(self):
+        scope = js_recon._endpoint_probe_scope(
+            {'domain': 'example.com', 'subdomains': ['www.example.com'],
+             'metadata': {'filtered_mode': True, 'subdomain_filter': ['www.example.com:8443']}},
+            [], {},
+        )
+
+        self.assertEqual(scope.roots, ())
+        self._in(scope, 'https://www.example.com/a')
+        self._out(scope, 'https://api.example.com/a', 'https://example.com/a')
+
+    def test_ip_mode_keeps_only_the_target_ips_and_their_names(self):
+        scope = js_recon._endpoint_probe_scope(
+            {'domain': 'ip-targets.proj1', 'subdomains': ['192-0-2-10'],
+             'metadata': {
+                 'ip_mode': True,
+                 'filtered_mode': True,
+                 'expanded_ips': ['192.0.2.10', '2001:db8::1'],
+                 'subdomain_filter': ['192.0.2.10', 'host.example.org'],
+             }},
+            [], {},
+        )
+
+        self._in(scope, 'http://192.0.2.10:8080/api', 'http://[2001:DB8:0::1]/api',
+                 'https://host.example.org/')
+        self._out(scope, 'http://192.0.2.11/api', 'https://x.ip-targets.proj1/')
+
+    def test_batch_literal_group_keeps_only_its_uploaded_hosts(self):
+        # run_domain_group hands js_recon ONE group: its own root, never the batch's.
+        scope = js_recon._endpoint_probe_scope(
+            {'domain': 'b.test', 'subdomains': ['shop.b.test'],
+             'all_project_roots': ['a.test', 'b.test'],
+             'metadata': {'filtered_mode': True, 'subdomain_filter': ['shop.b.test']}},
+            [], {},
+        )
+
+        self._in(scope, 'https://shop.b.test/cart')
+        self._out(scope, 'https://api.b.test/v1', 'https://www.a.test/')
+
+    def test_batch_wildcard_group_widens_to_its_own_root_only(self):
+        scope = js_recon._endpoint_probe_scope(
+            {'domain': 'a.test', 'subdomains': ['www.a.test'],
+             'all_project_roots': ['a.test', 'b.test'],
+             'metadata': {'filtered_mode': False}},
+            [], {},
+        )
+
+        self._in(scope, 'https://api.a.test/v1')
+        self._out(scope, 'https://shop.b.test/cart')
+
+    def test_partial_run_over_a_batch_keeps_its_admitted_hosts(self):
+        # js_analysis.py: "subdomains" is _scope_partial_urls' host list, which
+        # already applies each group's rules (a literal group's listed hosts).
+        scope = js_recon._endpoint_probe_scope(
+            {'domain': 'a.test', 'domains': ['a.test', 'b.test'],
+             'subdomains': ['www.a.test', 'shop.b.test'],
+             'metadata': {'project_id': 'p1'}},
+            [{'url': 'https://www.a.test/static/app.js'}], {},
+        )
+
+        self.assertEqual(scope.roots, ())
+        self._in(scope, 'https://www.a.test/api', 'https://shop.b.test/cart')
+        self._out(scope, 'https://api.b.test/v1', 'https://api.a.test/v1')
+
+    def test_roe_exclusions_win_over_every_other_rule(self):
+        combined = {'domain': 'example.com',
+                    'subdomains': ['payments.example.com', '192.0.2.10'],
+                    'metadata': {'filtered_mode': False}}
+        excluded = ['payments.example.com', '192.0.2.0/24']
+
+        scope = js_recon._endpoint_probe_scope(
+            combined, [{'url': 'https://payments.example.com/app.js'}],
+            {'ROE_ENABLED': True, 'ROE_EXCLUDED_HOSTS': excluded},
+        )
+        self._out(scope, 'https://payments.example.com/api', 'https://eu.payments.example.com/api',
+                  'http://192.0.2.10/api')
+        self._in(scope, 'https://api.example.com/v1')
+
+        roe_off = js_recon._endpoint_probe_scope(
+            combined, [], {'ROE_ENABLED': False, 'ROE_EXCLUDED_HOSTS': excluded},
+        )
+        self._in(roe_off, 'https://payments.example.com/api')
 
 
 # ============================================================
@@ -1213,6 +1425,121 @@ class TestIntegration(unittest.TestCase):
         self.assertIsInstance(patterns.scan_dev_comments('x', 't.js'), list)
         self.assertIsInstance(framework.detect_frameworks('x', 't.js'), list)
         self.assertIsInstance(framework.detect_dom_sinks('x', 't.js'), list)
+
+
+
+# ---------------------------------------------------------------------------
+# Endpoint validation: a catch-all server answers every path, so a hittable
+# status says nothing. A control path that cannot exist decides (plan 03.6).
+# ---------------------------------------------------------------------------
+class _Answer:
+    def __init__(self, status, body="", headers=None):
+        self.status_code = status
+        self.content = body.encode()
+        self.text = body
+        self.headers = headers or {}
+
+
+SPA_SHELL = '<!doctype html><html><head><title>App</title></head><body><div id="root"></div></body></html>'
+
+
+class TestEndpointValidationCatchAll(unittest.TestCase):
+    def _validate(self, endpoints, answer, settings=None, scope=_EXAMPLE_SCOPE, guard=lambda u: True):
+        calls = []
+
+        def request_func(method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            return answer(method, url)
+        with mock.patch.object(js_recon, 'is_url_safe_to_probe', side_effect=guard):
+            out = js_recon._validate_extracted_endpoints(
+                endpoints, {'JS_RECON_VALIDATE_ENDPOINTS': True, **(settings or {})}, scope,
+                request_func=request_func)
+        return out, calls
+
+    def test_an_spa_shell_answering_every_path_is_catch_all(self):
+        endpoints = [{'full_url': 'https://app.example.com/api/read', 'method': 'GET'},
+                     {'full_url': 'https://app.example.com/api/list', 'method': 'GET'}]
+        out, calls = self._validate(endpoints, lambda m, u: _Answer(200, SPA_SHELL))
+        self.assertEqual([e['validation_status'] for e in out], ['catch_all', 'catch_all'])
+        controls = [u for _, u, _ in calls if '/rdm-' in u]
+        self.assertEqual(len(controls), 1)               # one control for the /api/ prefix
+        self.assertTrue(controls[0].startswith('https://app.example.com/api/rdm-'))
+
+    def test_a_real_endpoint_stays_hittable(self):
+        def answer(method, url):
+            if url.endswith('/api/v1'):
+                return _Answer(200, '{"service":"orders","version":"2.1"}')
+            return _Answer(404, '{"code":"NOT_FOUND"}')
+        out, _ = self._validate([{'full_url': 'https://api.example.com/api/v1', 'method': 'GET'}], answer)
+        self.assertEqual(out[0]['validation_status'], 'hittable')
+        self.assertEqual(out[0]['status_code'], 200)
+
+    def test_the_control_uses_the_probe_method_and_headers(self):
+        endpoints = [{'full_url': 'https://app.example.com/api/save', 'method': 'POST',
+                      'source_js': 'https://app.example.com/static/main.js'}]
+        out, calls = self._validate(endpoints, lambda m, u: _Answer(204),
+                                    settings={'JS_RECON_ENDPOINT_CUSTOM_HEADERS': ['Cookie: s=1']})
+        (m1, u1, k1), (m2, u2, k2) = calls
+        self.assertEqual((m1, m2), ('OPTIONS', 'OPTIONS'))
+        self.assertIn('/rdm-', u2)
+        self.assertEqual(k1, k2)
+        self.assertFalse(k2['allow_redirects'])
+        self.assertEqual(out[0]['validation_status'], 'catch_all')
+
+    def test_a_head_control_is_not_reused_for_a_get_hit(self):
+        endpoints = [{'full_url': 'https://app.example.com/api/a', 'method': 'HEAD'},
+                     {'full_url': 'https://app.example.com/api/b', 'method': 'GET'}]
+        _, calls = self._validate(endpoints, lambda m, u: _Answer(404 if '/rdm-' in u else 200))
+        self.assertEqual(sorted(m for m, u, _ in calls if '/rdm-' in u), ['GET', 'HEAD'])
+
+    def test_a_failed_control_keeps_the_endpoint_hittable(self):
+        def answer(method, url):
+            if '/rdm-' in url:
+                raise requests.ConnectionError('reset')
+            return _Answer(200, SPA_SHELL)
+        out, _ = self._validate([{'full_url': 'https://app.example.com/api/read', 'method': 'GET'}], answer)
+        self.assertEqual(out[0]['validation_status'], 'hittable')
+
+    def test_the_ssrf_guard_runs_on_the_control_too(self):
+        seen = []
+
+        def guard(url):
+            seen.append(url)
+            return '/rdm-' not in url        # refuse only the control
+        out, calls = self._validate([{'full_url': 'https://app.example.com/api/read', 'method': 'GET'}],
+                                    lambda m, u: _Answer(200, SPA_SHELL), guard=guard)
+        self.assertTrue(any('/rdm-' in u for u in seen))
+        self.assertFalse(any('/rdm-' in u for _, u, _ in calls))
+        self.assertEqual(out[0]['validation_status'], 'hittable')    # no conclusion: kept
+
+    def test_a_not_hittable_status_sends_no_control(self):
+        out, calls = self._validate([{'full_url': 'https://app.example.com/missing', 'method': 'GET'}],
+                                    lambda m, u: _Answer(404))
+        self.assertEqual(out[0]['validation_status'], 'not_hittable')
+        self.assertEqual(len(calls), 1)
+
+    def test_an_roe_excluded_host_is_never_probed_or_controlled(self):
+        scope = js_recon._ProbeScope(roots=('example.com',), roe_excluded=('admin.example.com',))
+        out, calls = self._validate([{'full_url': 'https://admin.example.com/api/x', 'method': 'GET'}],
+                                    lambda m, u: _Answer(200, SPA_SHELL), scope=scope)
+        self.assertEqual(calls, [])
+        self.assertEqual(out[0]['validation_error'], 'out_of_scope')
+
+    def test_validation_off_sends_nothing(self):
+        calls = []
+        out = js_recon._validate_extracted_endpoints(
+            [{'full_url': 'https://app.example.com/api/read', 'method': 'GET'}],
+            {'JS_RECON_VALIDATE_ENDPOINTS': False}, _EXAMPLE_SCOPE,
+            request_func=lambda *a, **k: calls.append(a) or _Answer(200))
+        self.assertEqual(calls, [])
+        self.assertEqual(out[0]['validation_status'], 'unvalidated')
+
+    def test_the_summary_counts_catch_all(self):
+        summary = js_recon._build_summary({'endpoints': [
+            {'validation_status': 'catch_all'}, {'validation_status': 'catch_all'},
+            {'validation_status': 'hittable'}]})
+        self.assertEqual(summary['endpoint_validation']['catch_all'], 2)
+        self.assertEqual(summary['endpoints_hittable'], 1)
 
 
 if __name__ == '__main__':

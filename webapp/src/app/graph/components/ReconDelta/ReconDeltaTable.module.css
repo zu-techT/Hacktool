@@ -113,6 +113,20 @@
   color: #ef4444;
 }
 
+/* Circuit breakers: the newer run could not fully re-check some sources. */
+.coverageBanner {
+  margin: var(--space-2) var(--space-3) 0;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-xs);
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  border-radius: var(--radius-sm, 4px);
+}
+:global([data-theme='dark']) .coverageBanner {
+  color: #fbbf24;
+}
+
 .empty {
   padding: var(--space-6, var(--space-4));
   text-align: center;
@@ -220,22 +234,33 @@
   position: sticky;
   top: 0;
   padding: var(--space-2);
-  background: var(--bg-tertiary);
-  border-bottom: 1px solid var(--border-default);
+  background: var(--table-header-bg);
+  border-bottom: 1px solid var(--table-header-border);
   text-align: left;
   font-size: 10px;
+  font-weight: var(--font-semibold);
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--text-tertiary);
+  color: var(--table-header-fg);
   white-space: nowrap;
 }
 
 .table td {
   padding: var(--space-1) var(--space-2);
-  border-bottom: 1px solid var(--border-subtle, var(--border-default));
-  color: var(--text-primary);
+  border-bottom: 1px solid var(--table-row-border);
+  color: var(--table-cell-fg);
   vertical-align: top;
 }
+
+.table tbody tr:nth-child(even) {
+  background: var(--table-row-zebra-bg);
+}
+
+.table tbody tr:hover,
+.table tbody tr:nth-child(even):hover {
+  background: var(--table-row-hover-bg);
+}
+
 
 .added { color: #059669; }
 .removed { color: #ef4444; }

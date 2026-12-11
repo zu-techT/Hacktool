@@ -1,9 +1,25 @@
 'use client'
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Play, Loader2, ArrowRight, Upload, FileText, Trash2, Info } from 'lucide-react'
 import { Modal, Tooltip, WikiInfoButton } from '@/components/ui'
+import {
+  type IpTargetMatcher, type ProjectRoots, type TypedHostnamePolicy, admitsPartialHost, ipModeRefusal, ipTargetMatcher,
+  typedHostnameRefusal,
+} from '@/lib/partialReconScope'
+import { type ScopeGroup, groupLabel, ipHostnameModeOf } from '@/lib/scopeGroups'
+import { ipHostnameModeLabel } from '@/lib/ipHostnameModeLabels'
+import { isValidDomain } from '@/lib/validation'
+import { announceProjectWrite } from '@/lib/projectVersion'
+import { errorMessage, fetchJson, formatApiError, readApiError, toApiError } from '@/lib/apiError'
 import type { GraphInputs, PartialReconParams, UserTargets } from '@/lib/recon-types'
+import { useOpenApiSourceLabels } from '@/hooks/useOpenApiSourceLabels'
+import { readKeySettings, useOwnerKeys } from '@/hooks/useOwnerCatalog'
+import { useProjectRow } from '@/hooks/useProjectRow'
+import { useCredentialKeys } from '@/hooks/useCredentialKeys'
+import { CredentialShortcut } from '@/components/settings/CredentialShortcut'
+import { publicDocumentUrl, type OpenApiSourceRow } from '@/lib/openapiSourceStatus'
 import { SECTION_INPUT_MAP, SECTION_NODE_MAP, SECTION_ENRICH_MAP } from '../nodeMapping'
 import { WORKFLOW_TOOLS } from './workflowDefinition'
 import { INPUT_LOGIC_TOOLTIPS } from './inputLogicTooltips'
@@ -15,9 +31,14 @@ interface PartialReconModalProps {
   onConfirm: (params: PartialReconParams) => void
   projectId?: string
   targetDomain?: string
-  subdomainPrefixes?: string[]
+  /** The project's roots as the form holds them; shown when graph-inputs cannot be fetched. */
+  projectRoots?: string[]
   isStarting?: boolean
   userId?: string
+  /** OpenAPI: the project's configured documents, listed with their last status. */
+  openapiSources?: unknown
+  /** IP mode only: the project's addresses, the only hosts a typed URL may name. */
+  ipTargets?: string[] | null
 }
 
 // --- API key requirements per tool ---
@@ -60,13 +81,30 @@ const TOOL_API_KEYS: Record<string, ApiKeyReq[]> = {
   ],
 }
 
-const TOOL_DESCRIPTIONS: Record<string, string> = {
+/** The stored keys behind a requirement: Censys reads a token and an organization id. */
+function keyNamesOf(req: ApiKeyReq): string[] {
+  return req.key === 'censysApiToken' ? ['censysApiToken', 'censysOrgId'] : [req.key]
+}
+
+export const TOOL_DESCRIPTIONS: Record<string, string> = {
   WebCachePoison:
     'Detects web cache poisoning and web cache deception on live URLs. Runs the WCVS breadth engine, ' +
     'then a native confirmation (cache oracle, isolated cache-buster, framework hypotheses, ' +
     'baseline-poison-clean persistence check, confidence scoring). ' +
     'Targets are loaded from the graph (BaseURLs + Endpoints). You can also provide custom URLs below. ' +
     'Confirmed findings are merged as Vulnerability nodes (source=cache_poisoning) -- duplicates are updated, not recreated.',
+  SerializedScan:
+    'Passively scans response headers, Set-Cookie values and enumerated parameters for serialized-object ' +
+    'signatures (native Java, polymorphic JSON, XMLDecoder, XStream, SnakeYAML, PHP, Python pickle, .NET ' +
+    'BinaryFormatter / ViewState, Ruby Marshal, Hessian). It never deserializes and sends no traffic of its own. ' +
+    'Targets are loaded from the graph (BaseURLs + Endpoints). You can also provide custom URLs below. ' +
+    'Each hit is merged as an info-severity Vulnerability candidate (source=serialized_scan) the agent confirms out of band.',
+  RouteExposure:
+    'Requests the routes in the graph (BaseURLs + Endpoints) and routes it generates (internal, admin and ' +
+    'debug paths, .git and .env files, backup copies, older API versions), without credentials and, where ' +
+    'your authentication profile covers the host, logged in. GET and HEAD only; state-changing paths are never ' +
+    'requested. You can also provide custom URLs below. Results are merged as Vulnerability nodes ' +
+    '(source=route_exposure): leads the agent confirms, and findings a signature proves.',
   SubdomainDiscovery:
     'Discovers subdomains using 5 tools in parallel (crt.sh, HackerTarget, Subfinder, Amass, Knockpy), ' +
     'filters wildcards with Puredns, then resolves full DNS records (A, AAAA, MX, NS, TXT, SOA, CNAME) for each. ' +
@@ -86,6 +124,11 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     'Targets are loaded from the graph (IPs + open ports from prior port scanning). ' +
     'You can also provide custom subdomains or IPs below. ' +
     'Port, Service, Technology, Vulnerability, and CVE nodes are merged into the existing graph.',
+  Tlsx:
+    'Grabs the TLS certificate on each open non-HTTP port with a single handshake (SMTPS, IMAPS, LDAPS, and any odd TLS port). ' +
+    'Targets are loaded from the graph (IPs + open ports from prior port scanning); you can also provide custom IPs and ports below. ' +
+    'Certificate nodes, IP HAS_CERTIFICATE edges, COVERS_HOST edges to the SAN hostnames already in the graph as Subdomains, ' +
+    'and TLS posture on the Service are merged into the existing graph. This run adds no Subdomain: other SAN names stay on the certificate.',
   Httpx:
     'Probes HTTP services on discovered ports and subdomains using httpx. ' +
     'Detects live services, technologies, SSL/TLS certificates, and response metadata. ' +
@@ -97,6 +140,12 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     'Targets are loaded from the graph (BaseURLs from prior HTTP probing). ' +
     'You can also provide custom URLs below. ' +
     'Endpoint, Parameter, BaseURL, and ExternalDomain nodes are merged into the existing graph.',
+  OpenAPI:
+    'Imports the endpoints declared in Swagger 2.0 and OpenAPI 3.0/3.1 documents, without calling a declared operation. ' +
+    'It fetches the project\'s configured documents and, with Auto-discover on, looks for more on graph BaseURLs. ' +
+    'Custom URLs below are fetched as specification documents even with Auto-discover off, and must sit under the project scope. ' +
+    'Each operation becomes an Endpoint, with its declared Parameters, under the BaseURL of the API server it names; ' +
+    'what a document read again no longer declares is withdrawn.',
   ZapAjaxSpider:
     'Browser-driven crawling with OWASP ZAP Ajax Spider. Executes JavaScript and SPA interactions to discover API endpoints that static crawlers can miss. ' +
     'Targets are loaded from graph BaseURLs, with optional endpoint seeding from settings. You can also provide custom URLs below. ' +
@@ -139,6 +188,12 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     'Targets are loaded from the graph (BaseURLs from prior HTTP probing). ' +
     'You can also provide custom URLs below. ' +
     'Endpoint and BaseURL nodes are merged into the existing graph.',
+  IpAttribution:
+    'Re-tags every IP already in the graph as a shared edge (a CDN edge serving many companies), dedicated ' +
+    '(its default certificate covers a target domain) or unknown, from the CDN signals the graph holds and one ' +
+    'TLS handshake without SNI per IP with port 443 open (capped, paced at the engagement rate ceiling, off in stealth mode). ' +
+    'Graph targets only: it updates existing IP nodes and creates none. ' +
+    'Useful after a partial scan added IPs, or when the step was off during the original scan.',
   EndpointAiClassifier:
     'Re-runs the AI surface classifier over every Endpoint and Parameter already in the graph. ' +
     'Stamps Endpoint.ai_interface_type (llm-chat / llm-completion / llm-embedding / llm-tool-call / sse-stream / mcp / llm-graphql / non-llm), ' +
@@ -184,8 +239,10 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     'Discovers hidden virtual hosts on every target IP using two crafted curl probes per candidate hostname: ' +
     'L7 (overrides the HTTP Host header) catches classic vhosts, L4 (uses --resolve to force the TLS SNI) catches ingress / k8s / Cloudflare routing. ' +
     'Each response is compared to a baseline (raw IP request) and anomalies become Vulnerability nodes with source="vhost_sni_enum". ' +
-    'Candidate hostnames come from the graph (Subdomains, ExternalDomains, TLS SANs, CNAMEs, PTR records resolving to the target IP) ' +
+    'Candidate hostnames come from the graph (Subdomains, ExternalDomains, TLS SANs and CNAMEs on the target IP) ' +
     'plus the bundled vhost-common.txt wordlist (~2,300 prefixes) and any custom wordlist set in the project. ' +
+    'In an IP-mode project they are the hostnames recorded on each target IP instead (never on a shared CDN edge, none in IP only), ' +
+    'and only the full hostnames of the custom wordlist join them. ' +
     'You can also provide custom subdomains (added as candidate hostnames) and IPs (added as extra targets) below.',
   GraphqlScan:
     'Active GraphQL security scanner. Discovers GraphQL endpoints from crawled BaseURLs + Endpoints + JS findings, ' +
@@ -203,6 +260,7 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   Shodan:
     'Passive OSINT enrichment using the Shodan API (or free InternetDB fallback). ' +
     'Enriches discovered IPs with geolocation, OS, ISP, open ports, service banners, reverse DNS hostnames, and known CVEs. ' +
+    'In an IP-mode project reverse DNS is off in IP only, and this run writes no hostname: a full run records them under Hostnames on target IPs. ' +
     'Targets are loaded from the graph (IPs from prior Subdomain Discovery). ' +
     'Port, Service, Subdomain, ExternalDomain, DNSRecord, Vulnerability, and CVE nodes are merged into the existing graph.',
   Urlscan:
@@ -220,6 +278,13 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     'Enriches discovered IPs with open ports, services, certificates, threat intelligence, malware associations, DNS records, and vulnerabilities. ' +
     'Targets are loaded from the graph (IPs from prior Subdomain Discovery). Only sub-tools with valid API keys will run. ' +
     'Subdomain, Port, Service, ExternalDomain, DNSRecord, ThreatPulse, Malware, Certificate, Vulnerability, and CVE nodes are merged into the existing graph.',
+  OriginDiscovery:
+    'Looks for the real origin server behind a CDN or WAF. Targets are the CDN-fronted hosts already in the graph (from a prior HTTP probe); ' +
+    'a subdomain you enter below is treated as fronted on your word. IPs are never entered by hand: an origin IP is what this run finds. ' +
+    'Candidate origins come from non-CDN subdomains, SPF/MX records, certificate transparency, the favicon hash on internet-wide scanners and DNS history; ' +
+    'private, internal and RoE-excluded addresses are dropped before any probe. Each candidate is fetched directly and its page, TLS certificate and headers ' +
+    'are compared with the fronted site. A confirmed origin is merged as an IP with a HAS_ORIGIN edge from its Subdomain and a Vulnerability ' +
+    '(type=waf_bypass, source=origin_discovery) -- duplicates are updated, not recreated.',
 }
 
 // --- Validation helpers ---
@@ -228,7 +293,6 @@ const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/
 const IPV6_RE = /^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$/
 const CIDR_V4_RE = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/
 const CIDR_V6_RE = /^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\/\d{1,3}$/
-const HOSTNAME_RE = /^([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/
 
 function validateIp(value: string): string | null {
   if (IPV4_RE.test(value)) {
@@ -260,13 +324,37 @@ function validatePort(value: string): string | null {
   return null
 }
 
-function validateUrl(value: string, projectDomain?: string): string | null {
+/** The run's scope in one line: each group (`*.api.example.com (enumerated)`,
+ *  `example.com: www (listed)`), or the bare roots when the groups are unknown. */
+function describeScope(scope: ProjectRoots): string {
+  return scope.groups.length
+    ? scope.groups.map(groupLabel).join('; ')
+    : `under ${scope.roots.join(', ')}`
+}
+
+// A typed host must pass the same rule the orchestrator and the recon container
+// apply (§4.6): strictly under an enumerated scan root, one of a listed group's
+// hosts, or a scan root itself only when Root is on. In IP mode the run's root is
+// the `ip-targets.<id>` placeholder, so the rule is theirs for IP mode instead:
+// an address is one of the project's, CIDR-aware, and a name passes the saved
+// hostname policy (typedHostnameRefusal; filter_partial_user_input decides).
+function validateUrl(value: string, scope: ProjectRoots, ipTargets: IpTargetMatcher | null,
+  hostnamePolicy: TypedHostnamePolicy | null = null): string | null {
   try {
     const url = new URL(value)
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return `URL must use http or https: ${value}`
     if (!url.hostname) return `URL has no hostname: ${value}`
-    if (projectDomain && !url.hostname.endsWith('.' + projectDomain) && url.hostname !== projectDomain) {
-      return `${url.hostname} is out of scope (not a subdomain of ${projectDomain})`
+    if (ipTargets) {
+      // URL keeps an IPv6 host's brackets; the server's urlsplit drops them.
+      const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+      if (ipTargets.has(host)) return null
+      const isName = !/^[\d.]+$/.test(host) && !host.includes(':')
+      return isName && hostnamePolicy
+        ? typedHostnameRefusal(host, hostnamePolicy)
+        : `${host} is not one of this project's target IPs`
+    }
+    if (scope.roots.length && !admitsPartialHost(scope, url.hostname)) {
+      return `${url.hostname} is out of scope for this run (${describeScope(scope)})`
     }
     return null
   } catch {
@@ -274,10 +362,10 @@ function validateUrl(value: string, projectDomain?: string): string | null {
   }
 }
 
-function validateSubdomain(value: string, projectDomain: string): string | null {
-  if (!HOSTNAME_RE.test(value)) return `Invalid hostname: ${value}`
-  if (projectDomain && !value.endsWith('.' + projectDomain) && value !== projectDomain) {
-    return `${value} is not a subdomain of ${projectDomain}`
+function validateSubdomain(value: string, scope: ProjectRoots): string | null {
+  if (!isValidDomain(value)) return `Invalid hostname: ${value}`
+  if (scope.roots.length && !admitsPartialHost(scope, value)) {
+    return `${value} is out of scope for this run (${describeScope(scope)})`
   }
   return null
 }
@@ -313,30 +401,109 @@ const labelStyle = { fontSize: '11px', fontWeight: 600, color: 'var(--text-secon
 const hintStyle = { fontSize: '10px', color: 'var(--text-muted, #64748b)', marginTop: '2px' }
 const errorListStyle = { marginTop: '4px', display: 'flex', flexDirection: 'column' as const, gap: '2px' }
 const errorLineStyle = { fontSize: '10px', color: '#f87171' }
+const noteStyle = {
+  fontSize: '11px', color: 'var(--text-secondary, #94a3b8)', lineHeight: '1.5', padding: '8px 12px',
+  borderRadius: '6px', backgroundColor: 'var(--bg-secondary, #1e293b)',
+  border: '1px solid var(--border-color, #334155)', overflowWrap: 'anywhere' as const,
+}
+const legacyGraphStyle = {
+  ...noteStyle, color: 'var(--status-warning-text)', backgroundColor: 'var(--status-warning-bg)',
+  border: '1px solid var(--status-warning)',
+}
+const errorBoxStyle = {
+  fontSize: '11px', color: '#f87171', lineHeight: '1.5', padding: '8px 12px', borderRadius: '6px',
+  backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.2)',
+}
+const linkButtonStyle = {
+  background: 'none', border: 'none', padding: '0 0 0 6px', color: '#60a5fa',
+  cursor: 'pointer', fontSize: '12px', fontFamily: 'inherit',
+}
+
+// A Domain batch can hold 50 roots; past this many the summary collapses.
+const ROOTS_SHOWN = 3
+
+function RootsSummary({ roots }: { roots: readonly string[] }) {
+  const [expanded, setExpanded] = useState(false)
+  const hidden = roots.length - ROOTS_SHOWN
+  return (
+    <span data-testid="partial-recon-roots" style={{ overflowWrap: 'anywhere' }}>
+      {(expanded ? roots : roots.slice(0, ROOTS_SHOWN)).join(', ')}
+      {hidden > 0 && (
+        <button type="button" onClick={() => setExpanded(v => !v)} style={linkButtonStyle}>
+          {expanded ? 'show less' : `+${hidden} more`}
+        </button>
+      )}
+    </span>
+  )
+}
 
 // --- Component ---
 
-export function PartialReconModal({
+/**
+ * Mounted only while open: its hooks read the account's keys (`users/:uid/settings`), which the
+ * closed modal of every project settings visit never shows. Each open starts from a fresh state.
+ */
+export function PartialReconModal(props: PartialReconModalProps) {
+  return props.isOpen && props.toolId ? <OpenPartialReconModal {...props} /> : null
+}
+
+function OpenPartialReconModal({
   isOpen,
   toolId,
   onClose,
   onConfirm,
   projectId,
   targetDomain = '',
-  subdomainPrefixes = [],
+  projectRoots,
   isStarting = false,
   userId,
+  openapiSources,
+  ipTargets,
 }: PartialReconModalProps) {
   const [graphInputs, setGraphInputs] = useState<GraphInputs | null>(null)
+  // The SAVED project's row, which the settings page holds current (every write reaches it): no
+  // request when it is fresh. Unread or unreadable, both reads below are null.
+  const { data: savedRow } = useProjectRow(projectId)
+  // The saved project's scope groups: what the orchestrator judges typed input by.
+  const scopeGroups = useMemo<ScopeGroup[] | null>(
+    () => (Array.isArray(savedRow?.scopeGroups) ? savedRow.scopeGroups : null),
+    [savedRow],
+  )
   const [loadingInputs, setLoadingInputs] = useState(false)
-  const [userSettings, setUserSettings] = useState<Record<string, string> | null>(null)
+  // Set when the graph could not be read: the counts are then unknown, not zero.
+  const [graphReadError, setGraphReadError] = useState<string | null>(null)
+  const [userSettings, setUserSettings] = useState<Record<string, unknown> | null>(null)
+  // A collaborator's form: the run spends the project owner's keys (step 5.7).
+  const ownerKeys = useOwnerKeys()
+  const queryClient = useQueryClient()
+  // The inline editors' reader/writer: a key saved below leaves the missing list at once.
+  const keys = useCredentialKeys()
   const [customSubdomains, setCustomSubdomains] = useState('')
+  const [ipHostnames, setIpHostnames] = useState<{ mode: string; recorded: number | null } | null>(null)
+  // The SAVED project's hostname policy (04_ui_spec.md §5): what the
+  // orchestrator and the container judge typed names by, not the open form.
+  const savedPolicy = useMemo<TypedHostnamePolicy | null>(
+    () => (savedRow
+      ? { mode: savedRow.ipHostnameMode, include: savedRow.ipHostnameInclude, exclude: savedRow.ipHostnameExclude }
+      : null),
+    [savedRow],
+  )
   const [customIps, setCustomIps] = useState('')
   const [ipAttachTo, setIpAttachTo] = useState<string | null>(null)
   const [customPorts, setCustomPorts] = useState('')
   const [customUrls, setCustomUrls] = useState('')
   const [urlAttachTo, setUrlAttachTo] = useState<string | null>(null)
   const [includeGraphTargets, setIncludeGraphTargets] = useState(true)
+  // SubdomainDiscovery: the roots the operator left ticked (null = the default, all).
+  const [discoveryPick, setDiscoveryPick] = useState<string[] | null>(null)
+  // OpenAPI: the configured documents with their last status (D19).
+  const openapiRows = useMemo(
+    () => (Array.isArray(openapiSources) ? openapiSources as OpenApiSourceRow[] : [])
+      .filter(row => row && typeof row === 'object' && row.url && row.enabled !== false),
+    [openapiSources],
+  )
+  const openapiLabels = useOpenApiSourceLabels(
+    toolId === 'OpenAPI' ? graphInputs?.openapiSourceStatus : undefined, openapiRows)
 
   // Nuclei sub-feature toggles (override project settings)
   const [nucleiCveLookup, setNucleiCveLookup] = useState(true)
@@ -349,6 +516,32 @@ export function PartialReconModal({
   const [uploadError, setUploadError] = useState<string | null>(null)
   const jsFileInputRef = useRef<HTMLInputElement>(null)
 
+  // IP mode: the saved hostname mode and how many names the last run recorded.
+  const isIpProject = ipTargets != null
+  useEffect(() => {
+    if (!isOpen || !projectId || !isIpProject) {
+      setIpHostnames(null)
+      return
+    }
+    let alive = true
+    setIpHostnames(null)
+    fetchJson<{ mode?: unknown; totals?: { recorded?: unknown } }>(
+      `/api/projects/${encodeURIComponent(projectId)}/ip-hostnames?limit=1`, undefined,
+      "Couldn't read the project's hostname mode",
+    )
+      .then(body => {
+        if (!alive) return
+        setIpHostnames(typeof body?.mode === 'string'
+          ? { mode: body.mode, recorded: typeof body.totals?.recorded === 'number' ? body.totals.recorded : null }
+          : null)
+      })
+      .catch(() => { if (alive) setIpHostnames(null) })
+    return () => { alive = false }
+  }, [isOpen, projectId, isIpProject])
+
+  // A string, so a fresh projectRoots array on every parent render does not refetch.
+  const formRootsKey = (projectRoots?.length ? projectRoots : (targetDomain ? [targetDomain] : [])).join(',')
+
   useEffect(() => {
     if (!isOpen || !toolId || !projectId) return
     setLoadingInputs(true)
@@ -359,38 +552,59 @@ export function PartialReconModal({
     setCustomUrls('')
     setUrlAttachTo(null)
     setIncludeGraphTargets(true)
+    setDiscoveryPick(null)
     setNucleiCveLookup(true)
     setNucleiMitre(true)
     setNucleiSecurityChecks(true)
     setUploadedJsFiles([])
     setUploadError(null)
-    fetch(`/api/recon/${projectId}/graph-inputs/${toolId}`)
-      .then(res => res.ok ? res.json() : null)
-      .then((data: GraphInputs | null) => {
-        setGraphInputs(data || { domain: targetDomain || null, existing_subdomains_count: 0, existing_ips_count: 0, existing_ports_count: 0, source: 'settings' })
+    // Without the route, offer the roots the form holds; the orchestrator
+    // re-derives them from the saved project either way.
+    const formRoots = formRootsKey ? formRootsKey.split(',').sort() : []
+    const fallback: GraphInputs = {
+      domain: formRoots[0] || null, domains: formRoots, stale_domains: [], empty_domains: [],
+      existing_subdomains_count: 0, existing_ips_count: 0, existing_ports_count: 0, source: 'settings',
+    }
+    // Opening another tool or project before these answer must not let them land in its modal
+    // (PROJ-16): each run of this effect aborts the reads of the one before, and drops what still
+    // answers. The project's own row comes from the shared row query, not from here.
+    const reads = new AbortController()
+    const { signal } = reads
+    setGraphReadError(null)
+    fetchJson<(GraphInputs & { degraded?: string; code?: string }) | null>(
+      `/api/recon/${projectId}/graph-inputs/${toolId}`, { signal }, 'Could not read the graph',
+    )
+      .then((data) => {
+        if (signal.aborted) return
+        setGraphInputs(data || fallback)
+        if (data?.degraded === 'graph_unavailable') {
+          setGraphReadError(formatApiError({ reason: 'Could not read the graph', code: data.code, status: 0 }))
+        }
         setLoadingInputs(false)
       })
-      .catch(() => {
-        setGraphInputs({ domain: targetDomain || null, existing_subdomains_count: 0, existing_ips_count: 0, existing_ports_count: 0, source: 'settings' })
+      .catch((err) => {
+        if (signal.aborted) return
+        setGraphInputs(fallback)
+        setGraphReadError(errorMessage(err, 'Could not read the graph'))
         setLoadingInputs(false)
       })
     // Fetch existing uploaded JS files for JsRecon
     if (toolId === 'JsRecon') {
-      fetch(`/api/js-recon/${projectId}/upload`)
+      fetch(`/api/js-recon/${projectId}/upload`, { signal })
         .then(res => res.ok ? res.json() : null)
-        .then(data => setUploadedJsFiles(data?.files || []))
-        .catch(() => setUploadedJsFiles([]))
+        .then(data => { if (!signal.aborted) setUploadedJsFiles(data?.files || []) })
+        .catch(() => { if (!signal.aborted) setUploadedJsFiles([]) })
     }
     // Fetch user settings for API key warnings (only for tools that need keys)
     if (userId && TOOL_API_KEYS[toolId]) {
-      fetch(`/api/users/${userId}/settings`)
-        .then(r => r.ok ? r.json() : null)
-        .then(s => setUserSettings(s || {}))
-        .catch(() => setUserSettings(null))
+      readKeySettings(queryClient, userId, ownerKeys)
+        .then(s => { if (!signal.aborted) setUserSettings(s || {}) })
+        .catch(() => { if (!signal.aborted) setUserSettings(null) })
     } else {
       setUserSettings(null)
     }
-  }, [isOpen, toolId, projectId, targetDomain, userId])
+    return () => reads.abort()
+  }, [isOpen, toolId, projectId, formRootsKey, userId, ownerKeys, queryClient])
 
   // JS file upload handlers (JsRecon only)
   const handleJsFileUpload = useCallback(async (file: File) => {
@@ -402,17 +616,17 @@ export function PartialReconModal({
       formData.append('file', file)
       const res = await fetch(`/api/js-recon/${projectId}/upload`, { method: 'POST', body: formData })
       if (!res.ok) {
-        const data = await res.json()
-        setUploadError(data.error || 'Upload failed')
+        setUploadError((await readApiError(res, 'Upload failed')).message)
         return
       }
+      announceProjectWrite(projectId, (await res.json()).projectUpdatedAt)
       const listRes = await fetch(`/api/js-recon/${projectId}/upload`)
       if (listRes.ok) {
         const data = await listRes.json()
         setUploadedJsFiles(data.files || [])
       }
-    } catch {
-      setUploadError('Upload failed')
+    } catch (err) {
+      setUploadError(toApiError(err, 'Upload failed').message)
     } finally {
       setIsUploading(false)
       if (jsFileInputRef.current) jsFileInputRef.current.value = ''
@@ -421,24 +635,69 @@ export function PartialReconModal({
 
   const handleJsFileDelete = useCallback(async (filename: string) => {
     if (!projectId) return
+    setUploadError(null)
     try {
-      await fetch(`/api/js-recon/${projectId}/upload?name=${encodeURIComponent(filename)}`, { method: 'DELETE' })
+      const res = await fetch(`/api/js-recon/${projectId}/upload?name=${encodeURIComponent(filename)}`, { method: 'DELETE' })
+      if (res.ok) announceProjectWrite(projectId, (await res.json()).projectUpdatedAt)
+      else setUploadError((await readApiError(res, 'Could not delete the file')).message)
       const listRes = await fetch(`/api/js-recon/${projectId}/upload`)
       if (listRes.ok) {
         const data = await listRes.json()
         setUploadedJsFiles(data.files || [])
       }
-    } catch { /* ignore */ }
+    } catch (err) {
+      setUploadError(toApiError(err, 'Could not delete the file').message)
+    }
   }, [projectId])
 
-  const domain = graphInputs?.domain || targetDomain || ''
+  // The roots this run covers. A route that predates multi-root runs sent only `domain`.
+  const domains = useMemo(
+    () => graphInputs?.domains ?? (graphInputs?.domain ? [graphInputs.domain] : []),
+    [graphInputs],
+  )
+  const domain = domains[0] || ''
+  // This run's groups; without them (an older webapp, a failed read) the rule
+  // falls back to "under a root", and the server still applies the full one.
+  const partialScope = useMemo<ProjectRoots>(() => {
+    const wanted = new Set(domains.map(d => d.toLowerCase()))
+    return {
+      mode: 'batch', roots: domains, wildcardRoots: [],
+      groups: (scopeGroups ?? []).filter(g => wanted.has(g.scanRoot)),
+    }
+  }, [domains, scopeGroups])
+  const staleDomains = graphInputs?.stale_domains ?? []
+  // Domain nodes built under the old scope model (§4.11.6): the start route
+  // refuses until a full recon rebuilds the graph, so Run is off here too.
+  const legacyGraph = graphInputs?.legacy_graph ?? []
+  const oldModelGraph = !loadingInputs && legacyGraph.length > 0
+  const emptyDomains = graphInputs?.empty_domains ?? []
+  const isSubdomainDiscovery = toolId === 'SubdomainDiscovery'
+  const enumerableDomains = useMemo(
+    () => graphInputs?.discovery_domains ?? domains,
+    [graphInputs?.discovery_domains, domains],
+  )
+  // SubdomainDiscovery runs only on the roots allowed to enumerate that are still
+  // ticked; every other tool covers all of `domains`.
+  const runDomains = useMemo(
+    () => isSubdomainDiscovery
+      ? enumerableDomains.filter(root => discoveryPick === null || discoveryPick.includes(root))
+      : domains,
+    [isSubdomainDiscovery, enumerableDomains, discoveryPick, domains],
+  )
+  const toggleDiscoveryRoot = useCallback((root: string, on: boolean) => {
+    setDiscoveryPick(prev => {
+      const current = prev ?? enumerableDomains
+      return on ? [...new Set([...current, root])] : current.filter(r => r !== root)
+    })
+  }, [enumerableDomains])
   const isPortScanner = toolId === 'Naabu' || toolId === 'Masscan'
   const isNmap = toolId === 'Nmap'
+  const isTlsx = toolId === 'Tlsx'
   const isHttpx = toolId === 'Httpx'
   const isNuclei = toolId === 'Nuclei'
   const isGraphql = toolId === 'GraphqlScan'
   const isSecurityChecks = toolId === 'SecurityChecks'
-  const isResourceEnum = toolId === 'Katana' || toolId === 'ZapAjaxSpider' || toolId === 'Hakrawler' || toolId === 'Jsluice' || toolId === 'Ffuf' || toolId === 'Kiterunner' || toolId === 'JsRecon' || toolId === 'SupplyChainRecon' || isNuclei
+  const isResourceEnum = toolId === 'Katana' || toolId === 'OpenAPI' || toolId === 'ZapAjaxSpider' || toolId === 'Hakrawler' || toolId === 'Jsluice' || toolId === 'Ffuf' || toolId === 'Kiterunner' || toolId === 'JsRecon' || toolId === 'SupplyChainRecon' || isNuclei
   const isArjun = toolId === 'Arjun'
   const isGau = toolId === 'Gau'
   const isParamSpider = toolId === 'ParamSpider'
@@ -447,26 +706,51 @@ export function PartialReconModal({
   const isSubdomainTakeover = toolId === 'SubdomainTakeover'
   const isVhostSni = toolId === 'VhostSni'
   const isWebCachePoison = toolId === 'WebCachePoison'
+  const isSerializedScan = toolId === 'SerializedScan'
+  const isRouteExposure = toolId === 'RouteExposure'
   const isOriginDiscovery = toolId === 'OriginDiscovery'
-  const hasUserInputs = isPortScanner || isNmap || isHttpx || isResourceEnum || isArjun || isGau || isParamSpider || isSecurityChecks || isShodan || isOsintEnrichment || isGraphql || isSubdomainTakeover || isVhostSni || isWebCachePoison || isOriginDiscovery
-  const hasIpInput = isPortScanner || isNmap || isHttpx || isSecurityChecks || isShodan || isOsintEnrichment || isVhostSni
-  const hasSubdomainInput = toolId === 'Naabu' || isHttpx || isGau || isParamSpider || isSecurityChecks || isSubdomainTakeover || isVhostSni || isOriginDiscovery
-  const hasPortInput = isNmap || isHttpx
+  const hasUserInputs = isPortScanner || isNmap || isTlsx || isHttpx || isResourceEnum || isArjun || isGau || isParamSpider || isSecurityChecks || isShodan || isOsintEnrichment || isGraphql || isSubdomainTakeover || isVhostSni || isWebCachePoison || isSerializedScan || isRouteExposure || isOriginDiscovery
+  const hasIpInput = isPortScanner || isNmap || isTlsx || isHttpx || isSecurityChecks || isShodan || isOsintEnrichment || isVhostSni
+  const toolTakesSubdomains = toolId === 'Naabu' || isHttpx || isGau || isParamSpider || isSecurityChecks || isSubdomainTakeover || isVhostSni || isOriginDiscovery
+  // IP mode: the saved Hostnames on target IPs mode; unknown (still loading, or
+  // unreadable) reads as IP only, as the container reads it.
+  const hostnameMode = ipHostnameModeOf(savedPolicy?.mode ?? ipHostnames?.mode)
+  const hostnamePolicy = useMemo<TypedHostnamePolicy | null>(
+    () => (ipTargets != null ? { ...savedPolicy, mode: hostnameMode } : null),
+    [ipTargets, savedPolicy, hostnameMode],
+  )
+  const namesScanned = hostnameMode === 'record_filter' || hostnameMode === 'scan_all'
+  // A typed hostname in an IP project only where the policy scans names: the
+  // orchestrator and the container refuse every one in IP only and Record
+  // hostnames, and a box whose every line is refused would only disable Run.
+  const hasSubdomainInput = toolTakesSubdomains && (ipTargets == null || namesScanned)
+  const hasPortInput = isNmap || isTlsx || isHttpx
   // GraphqlScan / WebCachePoison SECTION_INPUT_MAP = [BaseURL, Endpoint]. Per
   // PROMPT.ADD_PARTIAL_RECON.md, BaseURL-accepting tools get a URL textarea;
   // Endpoint is graph-only (never manually entered).
-  const hasUrlInput = isResourceEnum || isArjun || isSecurityChecks || isGraphql || isWebCachePoison
+  const hasUrlInput = isResourceEnum || isArjun || isSecurityChecks || isGraphql || isWebCachePoison || isSerializedScan || isRouteExposure
 
-  // Subdomain validation
+  // Subdomain validation. IP mode: the saved policy's pattern half and the hard
+  // guardrail (typedHostnameRefusal); the addresses are re-checked at run time.
   const subdomainValidation = useMemo(
-    () => validateLines(customSubdomains, v => validateSubdomain(v, domain)),
-    [customSubdomains, domain],
+    () => validateLines(customSubdomains, v => hostnamePolicy
+      ? typedHostnameRefusal(v, hostnamePolicy)
+      : validateSubdomain(v, partialScope)),
+    [customSubdomains, partialScope, hostnamePolicy],
   )
+
+  // The project's addresses in IP mode, CIDR-aware: the only hosts a typed IP,
+  // CIDR or URL may name (B-20, B-22).
+  const ipTargetSet = useMemo(
+    () => ipTargets ? ipTargetMatcher(ipTargets) : null,
+    [ipTargets],
+  )
+  const ipModeRefused = ipModeRefusal(toolId, ipTargets != null, hostnameMode)
 
   // IP validation
   const ipValidation = useMemo(
-    () => validateLines(customIps, validateIp),
-    [customIps],
+    () => validateLines(customIps, v => validateIp(v) ?? (ipTargetSet ? ipTargetSet.outside(v) : null)),
+    [customIps, ipTargetSet],
   )
 
   // Port validation (Nmap only)
@@ -477,8 +761,8 @@ export function PartialReconModal({
 
   // URL validation (resource enum tools: Katana, Hakrawler) -- must be in project scope
   const urlValidation = useMemo(
-    () => validateLines(customUrls, v => validateUrl(v, domain)),
-    [customUrls, domain],
+    () => validateLines(customUrls, v => validateUrl(v, partialScope, ipTargetSet, hostnamePolicy)),
+    [customUrls, partialScope, ipTargetSet, hostnamePolicy],
   )
 
   const hasValidationErrors = (hasSubdomainInput && subdomainValidation.errors.length > 0)
@@ -489,16 +773,21 @@ export function PartialReconModal({
   // Compute missing API keys for the current tool
   const missingApiKeys = useMemo(() => {
     if (!toolId || !userSettings || !TOOL_API_KEYS[toolId]) return []
-    return TOOL_API_KEYS[toolId].filter(req => !userSettings[req.key])
-  }, [toolId, userSettings])
+    return TOOL_API_KEYS[toolId].filter(req => keyNamesOf(req).some(name => !userSettings[name] && !keys.isSet(name)))
+  }, [toolId, userSettings, keys])
+  const missingKeyNames = [...new Set(missingApiKeys.flatMap(keyNamesOf))]
+    .filter(name => !userSettings?.[name] && !keys.isSet(name))
 
-  // Build dropdown options: graph subdomains + custom subdomains (live)
+  // Build dropdown options: graph subdomains + custom subdomains (live). In IP
+  // mode only a target's own label: the link is written as a RESOLVES_TO that
+  // later runs read as forward DNS, so a name may never take typed IPs (B-20).
   const attachToOptions = useMemo(() => {
-    const graphSubs = graphInputs?.existing_subdomains || []
+    const graphSubs = (graphInputs?.existing_subdomains || [])
+      .filter(s => !ipTargetSet || ipTargetSet.isLabel(s))
     const customSubs = customSubdomains
       .split('\n')
       .map(s => s.trim().toLowerCase())
-      .filter(s => s && HOSTNAME_RE.test(s) && (s.endsWith('.' + domain) || s === domain))
+      .filter(s => s && isValidDomain(s) && admitsPartialHost(partialScope, s) && !ipTargetSet)
     // Deduplicate, graph first
     const seen = new Set<string>()
     const options: { value: string; label: string; source: string }[] = []
@@ -509,7 +798,7 @@ export function PartialReconModal({
       if (!seen.has(s)) { seen.add(s); options.push({ value: s, label: s, source: 'custom' }) }
     }
     return options
-  }, [graphInputs?.existing_subdomains, customSubdomains, domain])
+  }, [graphInputs?.existing_subdomains, customSubdomains, partialScope, ipTargetSet])
 
   // Build dropdown options for URL attachment: existing BaseURLs from graph
   const urlAttachToOptions = useMemo(() => {
@@ -531,7 +820,7 @@ export function PartialReconModal({
   }, [urlAttachToOptions, urlAttachTo])
 
   const handleRun = useCallback(() => {
-    if (!domain || hasValidationErrors) return
+    if (!runDomains.length || hasValidationErrors || ipModeRefused) return
 
     if (hasUserInputs) {
       const subdomains = hasSubdomainInput ? customSubdomains.split('\n').map(s => s.trim()).filter(Boolean) : []
@@ -543,7 +832,8 @@ export function PartialReconModal({
         ? {
             subdomains, ips, ip_attach_to: ipAttachTo,
             ...(ports.length ? { ports } : {}),
-            ...(urls.length ? { urls, url_attach_to: urlAttachTo } : {}),
+            // OpenAPI attaches what a document declares to the API server it names (D13).
+            ...(urls.length ? { urls, url_attach_to: toolId === 'OpenAPI' ? null : urlAttachTo } : {}),
           }
         : undefined
 
@@ -558,7 +848,7 @@ export function PartialReconModal({
 
       const params = {
         tool_id: toolId || '',
-        graph_inputs: { domain },
+        graph_inputs: { domains: runDomains },
         user_inputs: [],
         user_targets: userTargets,
         ...(includeGraphTargets ? {} : { include_graph_targets: false }),
@@ -578,13 +868,13 @@ export function PartialReconModal({
 
       onConfirm({
         tool_id: toolId || '',
-        graph_inputs: { domain },
+        graph_inputs: { domains: runDomains },
         user_inputs: [],
         ...(includeGraphTargets ? {} : { include_graph_targets: false }),
         ...nucleiOverrides,
       })
     }
-  }, [domain, hasValidationErrors, hasUserInputs, hasSubdomainInput, hasIpInput, hasPortInput, hasUrlInput, isNmap, toolId, onConfirm, customSubdomains, customIps, ipAttachTo, customPorts, customUrls, urlAttachTo, includeGraphTargets, isNuclei, nucleiCveLookup, nucleiMitre, nucleiSecurityChecks])
+  }, [runDomains, hasValidationErrors, ipModeRefused, hasUserInputs, hasSubdomainInput, hasIpInput, hasPortInput, hasUrlInput, isNmap, toolId, onConfirm, customSubdomains, customIps, ipAttachTo, customPorts, customUrls, urlAttachTo, includeGraphTargets, isNuclei, nucleiCveLookup, nucleiMitre, nucleiSecurityChecks])
 
   if (!isOpen || !toolId) return null
 
@@ -592,12 +882,14 @@ export function PartialReconModal({
   const outputNodeTypes = SECTION_NODE_MAP[toolId] || []
   const enrichNodeTypes = SECTION_ENRICH_MAP[toolId] || []
   const hasNoGraphTargets = (isPortScanner && !loadingInputs && (graphInputs?.existing_ips_count ?? 0) === 0)
-    || (isNmap && !loadingInputs && (graphInputs?.existing_ports_count ?? 0) === 0)
+    || ((isNmap || isTlsx) && !loadingInputs && (graphInputs?.existing_ports_count ?? 0) === 0)
     || (isHttpx && !loadingInputs && (graphInputs?.existing_ports_count ?? 0) === 0 && (graphInputs?.existing_subdomains_count ?? 0) === 0)
     || (toolId === 'JsRecon' && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0 && uploadedJsFiles.length === 0)
     || (isNuclei && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0 && (graphInputs?.existing_subdomains_count ?? 0) === 0)
     || (isGraphql && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0)
     || (isWebCachePoison && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0)
+    || (isSerializedScan && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0)
+    || (isRouteExposure && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0)
     || (toolId === 'ZapAjaxSpider' && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0)
     || (isResourceEnum && !isNuclei && toolId !== 'JsRecon' && toolId !== 'ZapAjaxSpider' && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0)
     || (isArjun && !loadingInputs && (graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0)
@@ -606,19 +898,63 @@ export function PartialReconModal({
     || (isSecurityChecks && !loadingInputs && (graphInputs?.existing_ips_count ?? 0) === 0 && (graphInputs?.existing_subdomains_count ?? 0) === 0 && (graphInputs?.existing_baseurls_count ?? 0) === 0)
     || (toolId === 'Shodan' && !loadingInputs && (graphInputs?.existing_ips_count ?? 0) === 0)
     || (toolId === 'OsintEnrichment' && !loadingInputs && (graphInputs?.existing_ips_count ?? 0) === 0)
+    || (toolId === 'IpAttribution' && !loadingInputs && (graphInputs?.existing_ips_count ?? 0) === 0)
   const hasJsUploads = toolId === 'JsRecon' && uploadedJsFiles.length > 0
   const hasNoCustomTargets = (!hasSubdomainInput || !customSubdomains.trim()) && (!hasIpInput || !customIps.trim()) && !customPorts.trim() && (!hasUrlInput || !customUrls.trim()) && !hasJsUploads
   const noTargetsToScan = hasUserInputs && !isGau && !isParamSpider && !includeGraphTargets && hasNoCustomTargets
-  const nmapNoPorts = isNmap && !includeGraphTargets && !customPorts.trim()
+  const nmapNoPorts = (isNmap || isTlsx) && !includeGraphTargets && !customPorts.trim()
   const httpxNoPorts = isHttpx && !includeGraphTargets && !customPorts.trim() && !customSubdomains.trim()
   const resourceEnumNoUrls = isResourceEnum && !includeGraphTargets && !customUrls.trim() && !hasJsUploads
   const webCachePoisonNoUrls = isWebCachePoison && !includeGraphTargets && !customUrls.trim()
+  const serializedScanNoUrls = isSerializedScan && !includeGraphTargets && !customUrls.trim()
+  const routeExposureNoUrls = isRouteExposure && !includeGraphTargets && !customUrls.trim()
   const zapAjaxSpiderNoUrls = toolId === 'ZapAjaxSpider' && !loadingInputs && !customUrls.trim() && (!includeGraphTargets || ((graphInputs?.existing_baseurls_count ?? 0) === 0 && (graphInputs?.existing_endpoints_count ?? 0) === 0))
   const arjunNoUrls = isArjun && !includeGraphTargets && !customUrls.trim()
   const securityChecksNoUrls = isSecurityChecks && !includeGraphTargets && !customUrls.trim() && !customSubdomains.trim() && !customIps.trim()
   const shodanNoIps = isShodan && !includeGraphTargets && !customIps.trim()
   const osintNoIps = isOsintEnrichment && !includeGraphTargets && !customIps.trim()
+  // Graph targets only: the step tags existing IP nodes and creates none.
+  const ipAttributionNoIps = toolId === 'IpAttribution' && !loadingInputs && (graphInputs?.existing_ips_count ?? 0) === 0
   const originDiscoveryNoFronted = isOriginDiscovery && !loadingInputs && !customSubdomains.trim() && (!includeGraphTargets || (graphInputs?.fronted_count ?? 0) === 0)
+  // One condition for `disabled` and the look of the button, so a refused run
+  // never renders as clickable.
+  const runDisabled = !runDomains.length || isStarting || hasValidationErrors || noTargetsToScan || nmapNoPorts || httpxNoPorts || resourceEnumNoUrls || zapAjaxSpiderNoUrls || arjunNoUrls || webCachePoisonNoUrls || serializedScanNoUrls || routeExposureNoUrls || securityChecksNoUrls || shodanNoIps || osintNoIps || ipAttributionNoIps || originDiscoveryNoFronted || oldModelGraph || !!ipModeRefused
+
+  const inputCounts: string | null = (isNmap || isTlsx)
+    ? `(${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_ports_count ?? 0} ports, ${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
+    : isHttpx
+    ? `(${graphInputs?.existing_subdomains_count ?? 0} subdomains, ${graphInputs?.existing_ports_count ?? 0} ports, ${graphInputs?.existing_baseurls_count ?? 0} existing URLs)`
+    : toolId === 'JsRecon'
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints${uploadedJsFiles.length ? `, ${uploadedJsFiles.length} uploaded` : ''})`
+    : toolId === 'ZapAjaxSpider'
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
+    : isNuclei
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints, ${graphInputs?.existing_subdomains_count ?? 0} Subdomains)`
+    : isGraphql
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints${graphInputs?.existing_graphql_endpoints_count ? `, ${graphInputs.existing_graphql_endpoints_count} already-flagged GraphQL` : ''})`
+    : isWebCachePoison
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
+    : isSerializedScan
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
+    : isRouteExposure
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
+    : isResourceEnum
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs)`
+    : isArjun
+    ? `(${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
+    : isSecurityChecks
+    ? `(${graphInputs?.existing_subdomains_count ?? 0} subdomains, ${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_baseurls_count ?? 0} BaseURLs)`
+    : isGau || isParamSpider
+    ? `(${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
+    : toolId === 'Naabu'
+    ? `(${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
+    : toolId === 'Masscan'
+    ? `(${graphInputs?.existing_ips_count ?? 0} IPs)`
+    : toolId === 'Shodan'
+    ? `(${graphInputs?.existing_ips_count ?? 0} IPs)`
+    : toolId === 'OsintEnrichment' || toolId === 'IpAttribution'
+    ? `(${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
+    : null
 
   return (
     <Modal
@@ -658,37 +994,12 @@ export function PartialReconModal({
               ))}
             </div>
             <div style={{ fontSize: '13px', fontFamily: 'monospace', color: 'var(--text-primary, #e2e8f0)' }}>
-              {loadingInputs ? 'Loading...' : isNmap
-                ? `${domain || 'No domain'} (${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_ports_count ?? 0} ports, ${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
-                : isHttpx
-                ? `${domain || 'No domain'} (${graphInputs?.existing_subdomains_count ?? 0} subdomains, ${graphInputs?.existing_ports_count ?? 0} ports, ${graphInputs?.existing_baseurls_count ?? 0} existing URLs)`
-                : toolId === 'JsRecon'
-                ? `${domain || 'No domain'} (${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints${uploadedJsFiles.length ? `, ${uploadedJsFiles.length} uploaded` : ''})`
-                : toolId === 'ZapAjaxSpider'
-                ? `${domain || 'No domain'} (${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
-                : isNuclei
-                ? `${domain || 'No domain'} (${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints, ${graphInputs?.existing_subdomains_count ?? 0} Subdomains)`
-                : isGraphql
-                ? `${domain || 'No domain'} (${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints${graphInputs?.existing_graphql_endpoints_count ? `, ${graphInputs.existing_graphql_endpoints_count} already-flagged GraphQL` : ''})`
-                : isWebCachePoison
-                ? `${domain || 'No domain'} (${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
-                : isResourceEnum
-                ? `${domain || 'No domain'} (${graphInputs?.existing_baseurls_count ?? 0} BaseURLs)`
-                : isArjun
-                ? `${domain || 'No domain'} (${graphInputs?.existing_baseurls_count ?? 0} BaseURLs, ${graphInputs?.existing_endpoints_count ?? 0} Endpoints)`
-                : isSecurityChecks
-                ? `${domain || 'No domain'} (${graphInputs?.existing_subdomains_count ?? 0} subdomains, ${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_baseurls_count ?? 0} BaseURLs)`
-                : isGau || isParamSpider
-                ? `${domain || 'No domain'} (${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
-                : toolId === 'Naabu'
-                ? `${domain || 'No domain'} (${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
-                : toolId === 'Masscan'
-                ? `${domain || 'No domain'} (${graphInputs?.existing_ips_count ?? 0} IPs)`
-                : toolId === 'Shodan'
-                ? `${domain || 'No domain'} (${graphInputs?.existing_ips_count ?? 0} IPs)`
-                : toolId === 'OsintEnrichment'
-                ? `${domain || 'No domain'} (${graphInputs?.existing_ips_count ?? 0} IPs, ${graphInputs?.existing_subdomains_count ?? 0} subdomains)`
-                : domain || 'No domain configured'}
+              {loadingInputs ? 'Loading...' : (
+                <>
+                  {domains.length ? <RootsSummary roots={domains} /> : (inputCounts ? 'No scan root' : 'No scan root configured')}
+                  {inputCounts ? ` ${inputCounts}` : null}
+                </>
+              )}
             </div>
           </div>
 
@@ -729,10 +1040,51 @@ export function PartialReconModal({
           </div>
         </div>
 
+        {ipModeRefused && (
+          <div style={legacyGraphStyle} role="alert" data-testid="partial-recon-ip-mode-refused">
+            Not available for an IP-mode project. {ipModeRefused}
+          </div>
+        )}
+        {oldModelGraph && (
+          <div style={legacyGraphStyle} role="alert" data-testid="partial-recon-legacy-graph">
+            This project&apos;s graph was built before the current scope model
+            (old domain nodes: <strong>{legacyGraph.join(', ')}</strong>). Run a full recon first;
+            partial recon is off until then.
+          </div>
+        )}
+        {!loadingInputs && graphReadError && (
+          <div style={legacyGraphStyle} role="alert" data-testid="partial-recon-graph-unreadable">
+            {graphReadError}. The graph counts below are unknown, not zero.
+          </div>
+        )}
+        {!loadingInputs && staleDomains.length > 0 && (
+          <div style={noteStyle} data-testid="partial-recon-stale">
+            <strong>{staleDomains.join(', ')}</strong>: no longer a scan root of this project, not scanned; the next full recon removes {staleDomains.length === 1 ? 'it' : 'them'}.
+          </div>
+        )}
+        {!loadingInputs && emptyDomains.length > 0 && (
+          <div style={noteStyle} data-testid="partial-recon-empty">
+            <strong>{emptyDomains.join(', ')}</strong>: no recon data yet.
+          </div>
+        )}
+
         {/* Tools info */}
         <div style={{ fontSize: '11px', color: 'var(--text-secondary, #94a3b8)', lineHeight: '1.6' }}>
           {TOOL_DESCRIPTIONS[toolId] || 'Runs this pipeline phase independently and merges results into the existing graph.'}
         </div>
+
+        {toolId === 'OpenAPI' && openapiRows.length > 0 && (
+          <div style={noteStyle} data-testid="openapi-source-status">
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>Configured documents</div>
+            {openapiRows.map((row, i) => (
+              <div key={row.id ?? i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                {/* The location only: a query string can carry a token. */}
+                <span style={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }}>{publicDocumentUrl(row.url ?? '') ?? row.url}</span>
+                <span style={{ whiteSpace: 'nowrap' }}>{openapiLabels[i] ?? 'Status unknown'}</span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* API key warning */}
         {missingApiKeys.length > 0 && (
@@ -750,7 +1102,12 @@ export function PartialReconModal({
               </div>
             ))}
             <div style={{ fontSize: '10px', color: 'var(--text-muted, #64748b)', marginTop: '2px' }}>
-              Configure API keys in Global Settings to get full results.
+              Add them here to get full results. Each one is saved for all your projects.
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' }}>
+              {missingKeyNames.map(name => (
+                <CredentialShortcut key={name} settingsKey={name} keys={keys} optional compact />
+              ))}
             </div>
           </div>
         )}
@@ -771,12 +1128,12 @@ export function PartialReconModal({
         )}
 
         {/* No targets warning */}
-        {hasNoGraphTargets && includeGraphTargets && hasNoCustomTargets && (
+        {hasNoGraphTargets && includeGraphTargets && hasNoCustomTargets && !graphReadError && (
           <div style={{
             fontSize: '11px', color: '#facc15', lineHeight: '1.5', padding: '8px 12px', borderRadius: '6px',
             backgroundColor: 'rgba(234, 179, 8, 0.08)', border: '1px solid rgba(234, 179, 8, 0.2)',
           }}>
-            {isNmap
+            {(isNmap || isTlsx)
               ? 'No ports found in graph. Run Naabu first to discover open ports, or provide custom targets below.'
               : isHttpx
               ? 'No subdomains or ports found in graph. Run Subdomain Discovery + Port Scanning first, or provide custom subdomains below.'
@@ -790,12 +1147,16 @@ export function PartialReconModal({
               ? 'No BaseURLs found in graph. Run HTTP Probing (Httpx) first to discover live URLs, or provide custom URLs below.'
               : isArjun
               ? 'No BaseURLs or Endpoints found in graph. Run Resource Enumeration (Katana/Hakrawler) first, or provide custom URLs below.'
+              : isRouteExposure
+              ? 'No BaseURLs or Endpoints found in graph. Run HTTP Probing (Httpx) and Resource Enumeration first, or provide custom URLs below.'
               : isSecurityChecks
               ? 'No IPs, subdomains, or BaseURLs found in graph. Run Subdomain Discovery and HTTP Probing first to populate the graph.'
               : toolId === 'Shodan'
               ? 'No IPs found in graph. Run Subdomain Discovery first to populate IPs, or provide custom IPs below.'
               : toolId === 'OsintEnrichment'
               ? 'No IPs found in graph. Run Subdomain Discovery first to populate IPs for OSINT enrichment.'
+              : toolId === 'IpAttribution'
+              ? 'No IPs found in graph. Run a scan first: IP attribution tags the IPs already in the graph.'
               : 'No IPs found in graph. Run Subdomain Discovery first to populate the graph, or provide custom targets below.'}
           </div>
         )}
@@ -812,7 +1173,7 @@ export function PartialReconModal({
             fontSize: '11px', color: '#f87171', lineHeight: '1.5', padding: '8px 12px', borderRadius: '6px',
             backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.2)',
           }}>
-            Nmap requires ports to scan. Provide custom ports below or enable graph targets (which include existing ports from Naabu/Masscan).
+            {`${isTlsx ? 'TLS Certificate Grab' : 'Nmap'} requires ports to scan. Provide custom ports below or enable graph targets (which include existing ports from Naabu/Masscan).`}
           </div>
         )}
         {httpxNoPorts && !noTargetsToScan && (
@@ -828,7 +1189,9 @@ export function PartialReconModal({
             fontSize: '11px', color: '#f87171', lineHeight: '1.5', padding: '8px 12px', borderRadius: '6px',
             backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.2)',
           }}>
-            {toolId === 'Jsluice'
+            {toolId === 'OpenAPI'
+              ? 'OpenAPI needs a document URL or graph BaseURLs. Provide a specification URL below or enable graph targets.'
+              : toolId === 'Jsluice'
               ? 'Jsluice requires URLs to analyze. Provide custom URLs below or enable graph targets (which include existing Endpoints from Katana/Hakrawler).'
               : toolId === 'JsRecon'
               ? 'JS Recon requires URLs to analyze for JavaScript files. Provide custom URLs below or enable graph targets (which include existing BaseURLs + Endpoints).'
@@ -861,6 +1224,22 @@ export function PartialReconModal({
             backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.2)',
           }}>
             Web Cache Poisoning requires live URLs to test. Provide custom URLs below or enable graph targets (which include existing BaseURLs + Endpoints from crawling).
+          </div>
+        )}
+        {serializedScanNoUrls && !noTargetsToScan && (
+          <div style={{
+            fontSize: '11px', color: '#f87171', lineHeight: '1.5', padding: '8px 12px', borderRadius: '6px',
+            backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.2)',
+          }}>
+            The serialized object scan reads targets from the graph. Provide custom URLs below or enable graph targets (existing BaseURLs + Endpoints from crawling).
+          </div>
+        )}
+        {routeExposureNoUrls && !noTargetsToScan && (
+          <div style={{
+            fontSize: '11px', color: '#f87171', lineHeight: '1.5', padding: '8px 12px', borderRadius: '6px',
+            backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.2)',
+          }}>
+            Route Exposure needs routes to request. Provide custom URLs below or enable graph targets (existing BaseURLs + Endpoints from crawling).
           </div>
         )}
         {securityChecksNoUrls && !noTargetsToScan && (
@@ -896,14 +1275,31 @@ export function PartialReconModal({
           </div>
         )}
 
+        {ipTargets != null && hostnameMode === 'record_only' && ipHostnames != null && ipHostnames.recorded !== null && (
+          <div style={noteStyle} data-testid="partial-recon-ip-recorded">
+            {ipHostnames.recorded} name{ipHostnames.recorded === 1 ? '' : 's'} recorded, not scanned
+            (Hostnames on target IPs: {ipHostnameModeLabel('record_only')}).
+          </div>
+        )}
+        {toolTakesSubdomains && ipTargets != null && !namesScanned && !ipModeRefused && (
+          <div style={noteStyle} data-testid="partial-recon-ip-names-off">
+            Typed hostnames are not taken with Hostnames on target IPs set to{' '}
+            {ipHostnameModeLabel(hostnameMode)}: no hostname is a target, only the target IPs.
+          </div>
+        )}
+
         {/* === Section A - Custom Subdomains (only for tools that consume Subdomain) === */}
         {hasSubdomainInput && (
           <div>
-            <div style={labelStyle}>Custom subdomains (optional, one per line)</div>
+            <div style={labelStyle}>
+              {ipTargets != null ? 'Custom hostnames' : 'Custom subdomains'} (optional, one per line)
+            </div>
             <textarea
               value={customSubdomains}
               onChange={e => setCustomSubdomains(e.target.value)}
-              placeholder={`api.${domain || 'example.com'}\nstaging.${domain || 'example.com'}`}
+              placeholder={ipTargets != null
+                ? 'app.example.com\nshop.example.com'
+                : `api.${domain || 'example.com'}\nstaging.${domain || 'example.com'}`}
               rows={2}
               style={textareaStyle(subdomainValidation.errors.length > 0)}
             />
@@ -912,6 +1308,11 @@ export function PartialReconModal({
                 {subdomainValidation.errors.map((err, i) => (
                   <div key={i} style={errorLineStyle}>Line {err.line}: {err.error}</div>
                 ))}
+              </div>
+            ) : ipTargets != null ? (
+              <div style={hintStyle} data-testid="partial-recon-ip-names-recheck">
+                Re-checked at run time: every address the name resolves to must be one of your target IPs
+                (Hostnames on target IPs: {ipHostnameModeLabel(hostnameMode)}).
               </div>
             ) : (
               <div style={hintStyle}>Will be DNS-resolved and added to the graph as Subdomain nodes</div>
@@ -937,7 +1338,9 @@ export function PartialReconModal({
                 ))}
               </div>
             ) : (
-              <div style={hintStyle}>{isNmap || isHttpx
+              <div style={hintStyle}>{isTlsx
+                ? 'IPv4, IPv6, or CIDR ranges (/24-/32). Each open non-HTTP port gets one TLS handshake (graph + custom).'
+                : isNmap || isHttpx
                 ? 'IPv4, IPv6, or CIDR ranges (/24-/32). Will be probed on all ports (graph + custom).'
                 : 'IPv4, IPv6, or CIDR ranges (/24-/32)'}</div>
             )}
@@ -1036,7 +1439,9 @@ export function PartialReconModal({
                 ))}
               </div>
             ) : (
-              <div style={hintStyle}>{isArjun
+              <div style={hintStyle}>{toolId === 'OpenAPI'
+                ? 'Full URLs of specification documents (http/https). Each is fetched as a document, even with Auto-discover off.'
+                : isArjun
                 ? 'Full endpoint URLs to test for hidden query/body parameters (e.g. /api/users, /login, /admin/settings).'
                 : toolId === 'Jsluice'
                 ? 'Full URLs to JS files. Will be downloaded and analyzed for hidden endpoints and secrets.'
@@ -1048,11 +1453,14 @@ export function PartialReconModal({
                 ? 'GraphQL endpoint URLs (e.g. /graphql, /api/graphql). Bypasses auto-discovery and tests these directly via introspection + graphql-cop checks.'
                 : isWebCachePoison
                 ? 'Full URLs (http/https) to test for cache poisoning. Only cacheable URLs are probed; tests use benign canaries in isolated cache buckets.'
+                : isRouteExposure
+                ? 'Full URLs (http/https). Each is requested with GET, without credentials and logged in, together with the routes generated next to it.'
                 : 'Full URLs (http/https). Will be crawled to discover endpoints and parameters.'}</div>
             )}
 
-            {/* Dropdown: associate URLs to BaseURL */}
-            {customUrls.trim() && urlValidation.errors.length === 0 && (
+            {/* Dropdown: associate URLs to BaseURL. Not for OpenAPI, whose
+                endpoints go under the server each document declares. */}
+            {toolId !== 'OpenAPI' && customUrls.trim() && urlValidation.errors.length === 0 && (
               <div style={{ marginTop: '8px' }}>
                 <div style={labelStyle}>Associate URLs to</div>
                 <select
@@ -1150,15 +1558,50 @@ export function PartialReconModal({
           </div>
         )}
 
-        {/* Subdomain prefix warning (SubdomainDiscovery only) */}
-        {toolId === 'SubdomainDiscovery' && subdomainPrefixes.length > 0 && (
-          <div style={{
-            fontSize: '11px', color: '#f87171', lineHeight: '1.5', padding: '8px 12px', borderRadius: '6px',
-            backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.2)',
-          }}>
-            This project has subdomain prefixes locked to <strong>{subdomainPrefixes.join(', ')}</strong>.
-            Partial recon ignores this filter and runs full discovery to find all subdomains.
-            New subdomains found outside the prefix list will still be added to the graph.
+        {/* SubdomainDiscovery: which roots to enumerate */}
+        {isSubdomainDiscovery && !loadingInputs && !ipModeRefused && (domains.length > 1 || (domains.length === 1 && enumerableDomains.length === 0)) && (
+          <div>
+            <div style={labelStyle}>Scan roots to enumerate</div>
+            <div
+              data-testid="partial-recon-discovery-list"
+              style={{
+                maxHeight: '168px', overflowY: 'auto', padding: '6px 8px', borderRadius: '6px',
+                border: '1px solid var(--border-color, #334155)', backgroundColor: 'var(--bg-secondary, #1e293b)',
+                display: 'flex', flexDirection: 'column', gap: '4px',
+              }}
+            >
+              {domains.map(root => {
+                const enumerable = enumerableDomains.includes(root)
+                return (
+                  <label
+                    key={root}
+                    style={{
+                      display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', minWidth: 0,
+                      cursor: enumerable ? 'pointer' : 'default',
+                      color: enumerable ? 'var(--text-primary, #e2e8f0)' : 'var(--text-muted, #64748b)',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={enumerable && (discoveryPick === null || discoveryPick.includes(root))}
+                      disabled={!enumerable}
+                      onChange={e => toggleDiscoveryRoot(root, e.target.checked)}
+                      style={{ accentColor: '#3b82f6', flexShrink: 0 }}
+                    />
+                    <span style={{ fontFamily: 'monospace', overflowWrap: 'anywhere', minWidth: 0 }}>{root}</span>
+                    {!enumerable && <span style={{ fontSize: '10px', whiteSpace: 'nowrap' }}>listed hosts only</span>}
+                  </label>
+                )
+              })}
+            </div>
+            <div style={hintStyle}>Only an enumerated scope group (a *.name entry) runs subdomain discovery; a listed group scans exactly its hosts.</div>
+          </div>
+        )}
+        {isSubdomainDiscovery && !loadingInputs && !ipModeRefused && domains.length > 0 && runDomains.length === 0 && (
+          <div style={errorBoxStyle}>
+            {enumerableDomains.length === 0
+              ? 'No scan root in this project may be enumerated: only an enumerated scope group (a *.name entry) runs subdomain discovery.'
+              : 'Tick at least one scan root to enumerate.'}
           </div>
         )}
 
@@ -1210,14 +1653,14 @@ export function PartialReconModal({
           <button
             type="button"
             onClick={handleRun}
-            disabled={!domain || isStarting || hasValidationErrors || noTargetsToScan || nmapNoPorts || httpxNoPorts || resourceEnumNoUrls || zapAjaxSpiderNoUrls || arjunNoUrls || webCachePoisonNoUrls || securityChecksNoUrls || shodanNoIps || osintNoIps || originDiscoveryNoFronted}
+            disabled={runDisabled}
             style={{
               padding: '8px 16px', borderRadius: '6px', border: 'none',
               backgroundColor: '#3b82f6', color: '#fff',
-              cursor: !domain || isStarting || hasValidationErrors || noTargetsToScan || nmapNoPorts || httpxNoPorts || resourceEnumNoUrls || zapAjaxSpiderNoUrls || arjunNoUrls || webCachePoisonNoUrls || securityChecksNoUrls || shodanNoIps || osintNoIps || originDiscoveryNoFronted ? 'not-allowed' : 'pointer',
+              cursor: runDisabled ? 'not-allowed' : 'pointer',
               fontSize: '13px',
               display: 'flex', alignItems: 'center', gap: '6px',
-              opacity: !domain || isStarting || hasValidationErrors || noTargetsToScan || nmapNoPorts || httpxNoPorts || resourceEnumNoUrls || zapAjaxSpiderNoUrls || arjunNoUrls || webCachePoisonNoUrls || securityChecksNoUrls || shodanNoIps || osintNoIps || originDiscoveryNoFronted ? 0.5 : 1,
+              opacity: runDisabled ? 0.5 : 1,
             }}
           >
             {isStarting ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <Play size={14} />}

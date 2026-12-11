@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
 import { Prisma } from '@prisma/client'
 import { getTrufflehogSource, rejectTrufflehogSecretFields } from '@/lib/trufflehogSources'
+import { internalError } from '@/lib/routeErrors'
 
 interface RouteParams {
   params: Promise<{ projectId: string; profileId: string }>
@@ -11,8 +12,8 @@ interface RouteParams {
 export async function PATCH(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId, profileId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'scan:secrets', { projectId })
+    if (auth instanceof NextResponse) return auth
 
     // Scoped to the project, not just the id: a profile id from another project
     // must 404, not update.
@@ -48,19 +49,15 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
     })
     return NextResponse.json({ profile: updated })
   } catch (error) {
-    console.error('Error updating TruffleHog profile:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 },
-    )
+    return internalError(error, 'Failed to save the source', { log: 'Error updating TruffleHog profile' })
   }
 }
 
 export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId, profileId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'scan:secrets', { projectId })
+    if (auth instanceof NextResponse) return auth
 
     const profile = await prisma.trufflehogScanProfile.findFirst({
       where: { id: profileId, projectId },
@@ -71,10 +68,6 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
     await prisma.trufflehogScanProfile.delete({ where: { id: profileId } })
     return NextResponse.json({ ok: true })
   } catch (error) {
-    console.error('Error deleting TruffleHog profile:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 },
-    )
+    return internalError(error, 'Failed to delete the source', { log: 'Error deleting TruffleHog profile' })
   }
 }

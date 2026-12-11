@@ -5,8 +5,10 @@ Contains methods for updating Neo4j graph with GraphQL security scan results.
 Separated from recon_mixin.py for better organization.
 """
 
+from urllib.parse import urlparse
 from typing import Dict, List, Optional
 from datetime import datetime, timezone
+from graph_db.endpoint_paths import normalize_endpoint_path
 
 
 # ---------------------------------------------------------------------------
@@ -124,9 +126,8 @@ class GraphQLMixin:
 
                 try:
                     # Parse endpoint URL to get path and baseurl
-                    from urllib.parse import urlparse
                     parsed = urlparse(endpoint_url)
-                    path = parsed.path or "/"
+                    path = normalize_endpoint_path(parsed.path or "/")
                     baseurl = f"{parsed.scheme}://{parsed.netloc}"
 
                     # Build GraphQL enrichment properties
@@ -200,6 +201,7 @@ class GraphQLMixin:
                                         e.created_at = datetime()
                         SET e += $props
                         SET e.updated_at = datetime()
+                        SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
                         MERGE (bu)-[:HAS_ENDPOINT]->(e)
                         RETURN e.path as path, e.is_graphql as was_graphql
                         """,
@@ -236,7 +238,7 @@ class GraphQLMixin:
 
                     # Parse endpoint URL
                     parsed = urlparse(endpoint_url)
-                    path = parsed.path or "/"
+                    path = normalize_endpoint_path(parsed.path or "/")
                     baseurl = f"{parsed.scheme}://{parsed.netloc}"
 
                     # Generate unique vulnerability ID.
@@ -367,6 +369,7 @@ class GraphQLMixin:
                                         e.is_graphql = true,
                                         e.created_at = datetime()
                         SET e.updated_at = datetime()
+                        SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
                         MERGE (bu)-[:HAS_ENDPOINT]->(e)
                         MERGE (e)-[:HAS_VULNERABILITY]->(v)
                         """,
@@ -445,6 +448,7 @@ class GraphQLMixin:
                                                     e.is_graphql = true,
                                                     e.created_at = datetime()
                                     SET e.updated_at = datetime()
+                                    SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
                                     MERGE (bu)-[:HAS_ENDPOINT]->(e)
                                     MERGE (e)-[:HAS_VULNERABILITY]->(v)
                                     """,

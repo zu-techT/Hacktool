@@ -2,12 +2,15 @@
 
 import { memo, useState, useRef, useEffect, useCallback } from 'react'
 import Link from 'next/link'
-import { CalendarClock, GitCompare, Waypoints, Table2, Terminal, Shield, Search, Download, Loader2, SquareTerminal, Filter, Plus, Trash2, X, ChevronDown, Code, Target, Zap, Flag, Key, Server, Boxes, LockKeyhole, Bug, Network, Mail, ShieldAlert, Package, PackageSearch, History, Layers, Bot, Radiation, Swords, Droplets, ListOrdered } from 'lucide-react'
+import { CalendarClock, GitCompare, Waypoints, Table2, Terminal, Shield, Search, Download, Loader2, SquareTerminal, Filter, Plus, Trash2, X, ChevronDown, Code, Target, Zap, Flag, Key, Server, Boxes, LockKeyhole, Bug, Network, Mail, ShieldAlert, Package, PackageSearch, History, Layers, Bot, Radiation, Swords, Droplets, DoorOpen, ListOrdered, EyeOff, SlidersHorizontal, ScrollText } from 'lucide-react'
 import { Toggle } from '@/components/ui'
-import { AUTO_2D_THRESHOLD } from '../GraphCanvas'
+import { useCan, useRbacFlags } from '@/hooks/useCan'
+import { useProjectAccess } from '@/hooks/useRefusal'
+import { myAccessMeets } from '@/lib/readOnlyProject'
+import { AUTO_2D_THRESHOLD } from '../../config/graph'
 import styles from './ViewTabs.module.css'
 
-export type ViewMode = 'graph' | 'graphViews' | 'table' | 'sessions' | 'terminal' | 'roe'
+export type ViewMode = 'graph' | 'graphViews' | 'table' | 'sessions' | 'terminal' | 'roe' | 'logs'
 
 export type TableViewMode =
   | 'nodeDetails'
@@ -30,9 +33,12 @@ export type TableViewMode =
   | 'supplyChainSca'
   | 'dnsDrift'
   | 'webCachePoison'
+  | 'routeExposure'
   | 'reconDelta'
   | 'scanSchedule'
   | 'triage'
+  | 'nodeFilters'
+  | 'muted'
 
 const TABLE_MODE_LABELS: Record<TableViewMode, string> = {
   nodeDetails: 'Node Inspector',
@@ -55,9 +61,12 @@ const TABLE_MODE_LABELS: Record<TableViewMode, string> = {
   supplyChainSca: 'Supply-Chain SCA',
   dnsDrift: 'DNS Drift',
   webCachePoison: 'Web Cache Poisoning',
+  routeExposure: 'Route Exposure',
   reconDelta: 'Recon Delta',
   scanSchedule: 'Scans',
   triage: 'Priority Board',
+  nodeFilters: 'Mute Rules',
+  muted: 'Muted Nodes',
 }
 
 /**
@@ -66,7 +75,7 @@ const TABLE_MODE_LABELS: Record<TableViewMode, string> = {
  * real one. Kept as one list because the icon and the label used to compute this
  * separately and drifted apart the moment a tab was added.
  */
-const OWN_TAB_MODES: readonly TableViewMode[] = ['reconDelta', 'scanSchedule', 'triage']
+const OWN_TAB_MODES: readonly TableViewMode[] = ['reconDelta', 'scanSchedule', 'triage', 'nodeFilters']
 
 /** The mode the table dropdown should present itself as. */
 export function dropdownMode(mode: TableViewMode | null | undefined): TableViewMode {
@@ -118,7 +127,9 @@ function UnseenBadge({ count }: { count?: number }) {
 }
 
 export interface TunnelInfo {
+  /** The tunnel process runs; whether it forwards is `status` (src/lib/tunnelDisplay.ts). */
   active: boolean
+  status?: string
   host?: string
   port?: number
   srvPort?: number
@@ -129,10 +140,40 @@ export interface TunnelStatus {
   chisel: TunnelInfo
 }
 
+/** What the Mute Rules tab needs to badge itself; see `/api/projects/[id]/node-filters/status`. */
+export interface NodeFilterStatus {
+  armed: boolean
+  mode: 'denylist' | 'allowlist'
+  activeRules: number
+  activeKinds: number
+  runningApply: boolean
+}
+
+/**
+ * The pill on the Mute Rules tab while the rules are armed for new scans.
+ * Deliberately not the red unseen-badge colour: it is a standing state, not
+ * something new to look at.
+ */
+function ArmedBadge({ status }: { status?: NodeFilterStatus | null }) {
+  if (!status?.armed) return null
+  const rules = status.activeRules
+  const kinds = status.activeKinds
+  const title =
+    `${rules} rule${rules === 1 ? '' : 's'} in ${kinds} kind${kinds === 1 ? '' : 's'} ` +
+    `will be applied to the next recon scan (${status.mode})`
+  return (
+    <span className={styles.armedBadge} title={title} aria-label={title}>
+      {rules > 999 ? '999+' : rules}
+    </span>
+  )
+}
+
 interface DataFilterView {
   id: string
   name: string
   description?: string
+  /** Set when the view's Cypher names a Domain the graph no longer has. */
+  staleNote?: string | null
 }
 
 interface ViewTabsProps {
@@ -150,8 +191,6 @@ interface ViewTabsProps {
   filteredRows?: number
   // Sessions badge
   sessionCount?: number
-  // Tunnel status
-  tunnelStatus?: TunnelStatus
   // Data filter selector
   dataFilters?: DataFilterView[]
   selectedFilterId?: string | null
@@ -164,6 +203,8 @@ interface ViewTabsProps {
   unseenCounts?: Partial<Record<TableViewMode, number>>
   /** Sum of the above, badged on the table tab itself. */
   unseenTotal?: number
+  /** Mute Rules armed state, for the pill on its tab. */
+  nodeFilterStatus?: NodeFilterStatus | null
   // JS Recon table controls
   jsReconSearch?: string
   onJsReconSearchChange?: (value: string) => void
@@ -196,7 +237,6 @@ export const ViewTabs = memo(function ViewTabs({
   totalRows,
   filteredRows,
   sessionCount,
-  tunnelStatus,
   dataFilters,
   selectedFilterId,
   onSelectFilter,
@@ -205,6 +245,7 @@ export const ViewTabs = memo(function ViewTabs({
   onTableViewModeChange,
   unseenCounts,
   unseenTotal,
+  nodeFilterStatus,
   jsReconSearch,
   onJsReconSearchChange,
   onJsReconExportCsv,
@@ -220,12 +261,27 @@ export const ViewTabs = memo(function ViewTabs({
   onToggleRender,
   nodeCount = 0,
 }: ViewTabsProps) {
+  // The raw Kali terminal is platform:kali_terminal's (its ticket route decides). With the
+  // REDAMON_SHARED_TOOLS_COMPAT escape hatch on, an older account may still open it without the
+  // permission, so the tab stays and the ticket route answers.
+  const canOpenTerminal = useCan('platform:kali_terminal')
+  const sharedToolsCompat = useRbacFlags()?.sharedToolsCompat === true
+  // The terminal's ticket asks Exploitation & shells (W+X) on the open project (step 5.2): the owner, or
+  // a Read + Write share with that toggle; a read share never offers it (step 4.11). No myAccess
+  // (sharing off): the owner's own project, as before.
+  const terminalForThisProject = myAccessMeets(useProjectAccess(), 'W+X')
+  // Saved logs are raw data: logs:read in the set, and Raw data & files (R*) on the open project.
+  // Both hooks run on every render; the routes decide every call the tab makes.
+  const canReadLogs = useCan('logs:read')
+  const logsForThisProject = myAccessMeets(useProjectAccess(), 'R*')
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const [tableMenuOpen, setTableMenuOpen] = useState(false)
   const dropdownRef = useRef<HTMLDivElement>(null)
   const tableMenuRef = useRef<HTMLDivElement>(null)
 
   const selectedFilter = dataFilters?.find(f => f.id === selectedFilterId)
+  // The dropdown tab is active for every table mode that has no tab of its own.
+  const dropdownActive = activeView === 'table' && !OWN_TAB_MODES.includes(tableViewMode)
   const hasFilters = dataFilters && dataFilters.length > 0
 
   // Close dropdown on outside click
@@ -326,6 +382,15 @@ export const ViewTabs = memo(function ViewTabs({
                           {f.description && (
                             <span className={styles.filterDropdownDesc}>{f.description}</span>
                           )}
+                          {f.staleNote && (
+                            <span
+                              className={styles.filterDropdownDesc}
+                              style={{ color: 'var(--status-warning-text)' }}
+                              data-testid="graph-view-stale"
+                            >
+                              May need an update: {f.staleNote}
+                            </span>
+                          )}
                         </div>
                         <button
                           className={styles.filterDropdownDelete}
@@ -384,12 +449,24 @@ export const ViewTabs = memo(function ViewTabs({
           <ListOrdered size={14} />
           <span>Priority Board</span>
         </button>
+        <button
+          role="tab"
+          aria-selected={activeView === 'table' && tableViewMode === 'nodeFilters'}
+          className={`${styles.tab} ${activeView === 'table' && tableViewMode === 'nodeFilters' ? styles.tabActive : ''}`}
+          onClick={() => { onTableViewModeChange?.('nodeFilters'); onViewChange('table') }}
+        >
+          <SlidersHorizontal size={14} />
+          <span className={styles.tabLabelWithPill}>
+            Mute Rules
+            <ArmedBadge status={nodeFilterStatus} />
+          </span>
+        </button>
 
         <div ref={tableMenuRef} className={styles.tableMenuContainer}>
           <button
             role="tab"
-            aria-selected={activeView === 'table' && tableViewMode !== 'reconDelta' && tableViewMode !== 'scanSchedule' && tableViewMode !== 'triage'}
-            className={`${styles.tab} ${activeView === 'table' && tableViewMode !== 'reconDelta' && tableViewMode !== 'scanSchedule' && tableViewMode !== 'triage' ? styles.tabActive : ''}`}
+            aria-selected={dropdownActive}
+            className={`${styles.tab} ${dropdownActive ? styles.tabActive : ''}`}
             onClick={() => onViewChange('table')}
           >
             {(() => {
@@ -414,6 +491,8 @@ export const ViewTabs = memo(function ViewTabs({
                 : mode === 'supplyChainSca' ? PackageSearch
                 : mode === 'dnsDrift' ? History
                 : mode === 'webCachePoison' ? Droplets
+                : mode === 'routeExposure' ? DoorOpen
+                : mode === 'muted' ? EyeOff
                 : Table2
               return <Icon size={14} />
             })()}
@@ -441,6 +520,12 @@ export const ViewTabs = memo(function ViewTabs({
               >
                 <Table2 size={12} /> All Nodes
                 <UnseenBadge count={unseenCounts?.all} />
+              </button>
+              <button
+                className={`${styles.tableDropdownItem} ${tableViewMode === 'muted' ? styles.tableDropdownItemActive : ''}`}
+                onClick={() => { onTableViewModeChange?.('muted'); setTableMenuOpen(false); onViewChange('table') }}
+              >
+                <EyeOff size={12} /> Muted Nodes
               </button>
               <button
                 className={`${styles.tableDropdownItem} ${tableViewMode === 'jsRecon' ? styles.tableDropdownItemActive : ''}`}
@@ -490,6 +575,13 @@ export const ViewTabs = memo(function ViewTabs({
               >
                 <Key size={12} /> Secrets & Credentials
                 <UnseenBadge count={unseenCounts?.secrets} />
+              </button>
+              <button
+                className={`${styles.tableDropdownItem} ${tableViewMode === 'routeExposure' ? styles.tableDropdownItemActive : ''}`}
+                onClick={() => { onTableViewModeChange?.('routeExposure'); setTableMenuOpen(false); onViewChange('table') }}
+              >
+                <DoorOpen size={12} /> Route Exposure
+                <UnseenBadge count={unseenCounts?.routeExposure} />
               </button>
               <button
                 className={`${styles.tableDropdownItem} ${tableViewMode === 'netInitAccess' ? styles.tableDropdownItemActive : ''}`}
@@ -583,15 +675,17 @@ export const ViewTabs = memo(function ViewTabs({
             <span className={styles.badge}>{sessionCount}</span>
           )}
         </button>
-        <button
-          role="tab"
-          aria-selected={activeView === 'terminal'}
-          className={`${styles.tab} ${activeView === 'terminal' ? styles.tabActive : ''}`}
-          onClick={() => onViewChange('terminal')}
-        >
-          <SquareTerminal size={14} />
-          <span>RedAmon Terminal</span>
-        </button>
+        {(canOpenTerminal || sharedToolsCompat) && terminalForThisProject && (
+          <button
+            role="tab"
+            aria-selected={activeView === 'terminal'}
+            className={`${styles.tab} ${activeView === 'terminal' ? styles.tabActive : ''}`}
+            onClick={() => onViewChange('terminal')}
+          >
+            <SquareTerminal size={14} />
+            <span>RedAmon Terminal</span>
+          </button>
+        )}
         {/* Navigates to the dedicated AI Attack Surface page (not a graph view). */}
         <Link href="/ai-attack-surface" className={styles.tab}>
           <Swords size={14} />
@@ -606,6 +700,17 @@ export const ViewTabs = memo(function ViewTabs({
           <Shield size={14} />
           <span>RoE</span>
         </button>
+        {canReadLogs && logsForThisProject && (
+          <button
+            role="tab"
+            aria-selected={activeView === 'logs'}
+            className={`${styles.tab} ${activeView === 'logs' ? styles.tabActive : ''}`}
+            onClick={() => onViewChange('logs')}
+          >
+            <ScrollText size={14} />
+            <span>Logs</span>
+          </button>
+        )}
       </div>
 
       <div className={styles.rightSection}>

@@ -524,12 +524,15 @@ class TestCollectGraphCandidates:
         assert "admin.example.com" in out
 
     def test_pulls_tls_sans(self):
+        # The shape http_probe ACTUALLY produces: tls.certificate.san. The old
+        # fixture encoded tls_subject_alt_names, a key nothing writes, which is
+        # why source 3 shipped dead (Phase 4).
         recon = {
             "http_probe": {
                 "by_url": {
                     "https://5.5.5.5": {
                         "host": "5.5.5.5",
-                        "tls_subject_alt_names": ["*.acme.com", "internal.acme.com"],
+                        "tls": {"certificate": {"san": ["*.acme.com", "internal.acme.com"]}},
                     },
                 },
                 "by_host": {},
@@ -539,16 +542,42 @@ class TestCollectGraphCandidates:
         assert "acme.com" in out  # *. wildcard stripped
         assert "internal.acme.com" in out
 
-    def test_pulls_external_domains(self):
+    def test_pulls_tlsx_sans(self):
+        # Source 8: tlsx by_target matched on the scanned IP.
         recon = {
-            "external_domains_aggregated": [
-                {"name": "external.acme.com", "ips": ["5.5.5.5"]},
-                {"name": "wrongip.acme.com", "ips": ["1.1.1.1"]},
-            ],
+            "tlsx": {
+                "by_target": {
+                    "5.5.5.5:993": {"scanned_ip": "5.5.5.5", "ip": "5.5.5.5",
+                                    "san": ["mail.acme.com", "acme.com"]},
+                },
+            },
         }
         out = _collect_graph_candidates(recon, "5.5.5.5")
-        assert "external.acme.com" in out
-        assert "wrongip.acme.com" not in out
+        assert "mail.acme.com" in out
+        assert "acme.com" in out
+
+    def test_pulls_external_domains(self):
+        # The aggregate's own keys (recon/helpers/external_domains.py). The
+        # source read `name` / `ips`, which nothing writes (B-17).
+        recon = {
+            "external_domains_aggregated": [
+                {"domain": "external.example.com", "ips_seen": ["203.0.113.5"]},
+                {"domain": "wrongip.example.com", "ips_seen": ["198.51.100.1"]},
+            ],
+        }
+        out = _collect_graph_candidates(recon, "203.0.113.5")
+        assert "external.example.com" in out
+        assert "wrongip.example.com" not in out
+
+    def test_builds_the_external_domains_aggregate_when_absent(self):
+        # Phase A runs before the pipeline aggregates them (B-17).
+        recon = {"urlscan": {"external_domains": [
+            {"domain": "external.example.com", "source": "urlscan", "ip": "203.0.113.5"},
+            {"domain": "wrongip.example.com", "source": "urlscan", "ip": "198.51.100.1"},
+        ]}}
+        out = _collect_graph_candidates(recon, "203.0.113.5")
+        assert "external.example.com" in out
+        assert "wrongip.example.com" not in out
 
     def test_pulls_cnames(self):
         recon = {
@@ -564,13 +593,20 @@ class TestCollectGraphCandidates:
         assert "app-prod.internal.example.com" in out
 
     def test_pulls_ptr(self):
+        # IP mode records each PTR hostname in the dns block with its address.
         recon = {
-            "ip_recon": {
-                "5.5.5.5": {"reverse_dns": "web-prod-7.internal.example.com"},
-            },
+            "dns": {"subdomains": {
+                "web-prod-7.internal.example.com": {"ips": {"ipv4": ["5.5.5.5"], "ipv6": []}},
+            }},
         }
         out = _collect_graph_candidates(recon, "5.5.5.5")
         assert "web-prod-7.internal.example.com" in out
+
+    def test_an_ip_recon_key_is_not_a_source(self):
+        # Nothing writes combined_result["ip_recon"]; reading it only hid that
+        # the PTR names already arrive through the dns block.
+        recon = {"ip_recon": {"5.5.5.5": {"reverse_dns": "web-prod-7.internal.example.com"}}}
+        assert _collect_graph_candidates(recon, "5.5.5.5") == []
 
     def test_empty_recon_returns_empty(self):
         assert _collect_graph_candidates({}, "5.5.5.5") == []
@@ -623,20 +659,34 @@ class TestBuildFindingRecord:
         assert f["layer"] == "L7"
         assert "Hidden Virtual Host" in f["name"]
         assert "admin" in f["description"]
-        assert f["id"].startswith("vhost_sni_admin_example_com_")
-        assert f["id"].endswith("_l7")
+        assert f["id"] == vsm.finding_id("admin.example.com", "1.2.3.4", 443, "L7")
 
     def test_l4_finding(self):
         f = _build_finding_record(self._anomaly(layer="L4", internal_pattern_match=None), "1.2.3.4", {})
         assert f["type"] == "hidden_sni_route"
         assert "SNI-Routed" in f["name"]
-        assert f["id"].endswith("_l4")
+        assert f["id"] == vsm.finding_id("admin.example.com", "1.2.3.4", 443, "L4")
 
     def test_both_layer_finding(self):
         f = _build_finding_record(self._anomaly(layer="both", severity="high", internal_pattern_match=None), "1.2.3.4", {})
         assert f["type"] == "host_header_bypass"
         assert "Routing Inconsistency" in f["name"]
-        assert f["id"].endswith("_both")
+        assert f["id"] == vsm.finding_id("admin.example.com", "1.2.3.4", 443, "both")
+
+    def test_both_layers_serving_the_same_page_is_a_hidden_vhost(self):
+        f = _build_finding_record(self._anomaly(layer="both", severity="medium", layers_differ=False),
+                                  "1.2.3.4", {})
+        assert f["type"] == "hidden_vhost"
+        assert f["name"] == "Hidden Virtual Host: admin.example.com"
+        assert "SNI" in f["description"]
+        # The id keeps its layer, so an existing finding is renamed in place.
+        assert f["id"] == vsm.finding_id("admin.example.com", "1.2.3.4", 443, "both")
+
+    def test_both_layers_disagreeing_is_a_routing_inconsistency(self):
+        f = _build_finding_record(self._anomaly(layer="both", severity="medium", layers_differ=True),
+                                  "1.2.3.4", {})
+        assert f["type"] == "host_header_bypass"
+        assert f["name"] == "Routing Inconsistency (L7 vs L4): admin.example.com"
 
     def test_id_is_deterministic(self):
         f1 = _build_finding_record(self._anomaly(), "1.2.3.4", {})
@@ -650,9 +700,10 @@ class TestBuildFindingRecord:
 
     def test_id_safe_chars_only(self):
         f = _build_finding_record(self._anomaly(hostname="weird.host:with*chars.com"), "1.2.3.4", {})
-        # All non-[a-z0-9.] in hostname become _, port preserved
-        assert ":" not in f["id"]
-        assert "*" not in f["id"]
+        # A hash, whatever the hostname holds.
+        prefix, digest = f["id"][:len("vhost_sni_")], f["id"][len("vhost_sni_"):]
+        assert prefix == "vhost_sni_"
+        assert len(digest) == 20 and all(c in "0123456789abcdef" for c in digest)
 
 
 # ===========================================================================
@@ -779,9 +830,11 @@ class TestRunVhostSniEnrichment:
         assert cr["vhost_sni"]["summary"]["high_severity"] == 0
 
     def test_l7_only_anomaly_creates_low_finding(self):
-        # blog (no internal keyword) returns different status -> low
+        # blog (no internal keyword) returns different status -> low. It comes
+        # from a certificate SAN: a name DNS points at this IP is never hidden.
         cr = self._basic_recon()
-        cr["dns"] = {"subdomains": {"blog.example.com": {"ips": {"ipv4": ["1.2.3.4"], "ipv6": []}}}}
+        cr["http_probe"] = {"by_url": {"https://1.2.3.4": {
+            "host": "1.2.3.4", "tls": {"certificate": {"san": ["blog.example.com"]}}}}}
         settings = self._basic_settings()
         settings["VHOST_SNI_CUSTOM_WORDLIST"] = ""  # only graph candidate
         responses = {

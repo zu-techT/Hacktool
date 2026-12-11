@@ -31,6 +31,7 @@ Security teams running compliance audits, blue teamers validating hardening base
 - CVE lookup -- compliance focus, not vulnerability enumeration
 - MITRE CWE/CAPEC enrichment -- not classifying CVEs
 - All OSINT providers (Shodan, Censys, URLScan, etc.) -- passive enrichment not needed
+- OpenAPI import (fetches API specification documents from the target)
 
 ### How it works
 1. Subdomain discovery enumerates all hostnames under the target domain
@@ -76,6 +77,7 @@ Security teams running compliance audits, blue teamers validating hardening base
 
     // --- httpx: all probes enabled for header auditing ---
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 50,
     httpxTimeout: 15,
     httpxRetries: 2,
@@ -131,6 +133,7 @@ Security teams running compliance audits, blue teamers validating hardening base
     // --- DISABLE JS analysis ---
     jsluiceEnabled: false,
     jsReconEnabled: false,
+    jsReconTrufflehogEnabled: false,
     // Supply Chain: harvest the served package set and verdict it against the
     // OFFLINE OSV database (passive, no extra target traffic).
     supplyChainReconEnabled: true,
@@ -141,6 +144,7 @@ Security teams running compliance audits, blue teamers validating hardening base
     // --- DISABLE directory/API fuzzing ---
     ffufEnabled: false,
     kiterunnerEnabled: false,
+    openapiEnabled: false,
 
     // --- DISABLE parameter discovery ---
     arjunEnabled: false,

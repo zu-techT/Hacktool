@@ -52,10 +52,10 @@ _XSS_SECTION = """### xss — Cross-Site Scripting (XSS)
 - Keywords: XSS, cross-site scripting, reflected XSS, stored XSS, DOM XSS, blind XSS, dalfox, payload encoding, CSP bypass, innerHTML, event handler, script injection
 """
 
-_HTTP_SMUGGLING_SECTION = """### http_request_smuggling — HTTP Request Smuggling / Desync
-- Desynchronize a FRONT tier (reverse proxy / load balancer / CDN / cache) and the BACK-END app so a smuggled request is interpreted differently by each — reaching endpoints the front tier blocks, poisoning another user's request, or bypassing front-enforced access controls
+_HTTP_SMUGGLING_SECTION = """### http_request_smuggling - HTTP Request Smuggling / Desync
+- Desynchronize a FRONT tier (reverse proxy / load balancer / CDN / cache) and the BACK-END app so a smuggled request is interpreted differently by each - reaching endpoints the front tier blocks, poisoning another user's request, or bypassing front-enforced access controls
 - Includes: CL.TE, TE.CL, TE.TE (obfuscated Transfer-Encoding), CL.0 / request-queue poisoning, cache poisoning via smuggling
-- Key distinction: the flaw is in how a CHAIN of HTTP processors (a proxy/cache in FRONT of a distinct app server) disagree on where one request ends — not a single app parameter (SQLi/XSS) or a URL fetcher (SSRF)
+- Key distinction: the flaw is in how a CHAIN of HTTP processors (a proxy/cache in FRONT of a distinct app server) disagree on where one request ends - not a single app parameter (SQLi/XSS) or a URL fetcher (SSRF)
 - Keywords: request smuggling, HTTP desync, CL.TE, TE.CL, Transfer-Encoding, Content-Length, chunked, front-end/back-end, reverse proxy, load balancer, request queue poisoning, connection reuse
 """
 
@@ -68,16 +68,24 @@ _SSRF_SECTION = """### ssrf — Server-Side Request Forgery (SSRF)
 
 _RCE_SECTION = """### rce — Remote Code Execution (RCE) / Command Injection
 - RCE testing against web applications and services: forcing the target to execute attacker-controlled code via OS command injection, server-side template injection (SSTI), insecure deserialization, dynamic eval / expression languages, media + document pipelines, or SSRF-to-RCE chains
-- Includes: command injection (commix), SSTI across Jinja2/Twig/Freemarker/Velocity/EJS/Thymeleaf (sstimap), Java deserialization gadget chains (ysoserial: URLDNS, CommonsCollections, Spring), PHP unserialize, Python pickle, Ruby Marshal, .NET ViewState, OGNL/SpEL/MVEL injection, ImageMagick/Ghostscript/ExifTool/LaTeX pipeline RCE, Log4Shell-style JNDI lookups, Spring4Shell, Struts S2-045, container/k8s escape probes, OOB DNS oracles via interactsh
-- Key distinction: code or shell commands execute on the SERVER (vs xss which runs JS in a victim browser, vs sql_injection which only injects SQL into a DB, vs ssrf which forces outbound HTTP fetches without code execution, vs cve_exploit which uses Metasploit modules against pre-known CVEs in network services, vs path_traversal which only reads files unless escalated via a wrapper-and-log-poisoning chain)
-- Keywords: RCE, remote code execution, command injection, code injection, shell injection, SSTI, server-side template injection, template injection, deserialization, gadget chain, ysoserial, commix, sstimap, eval, exec, system command, OGNL, SpEL, MVEL, log4shell, log4j, spring4shell, struts, ImageMagick, ImageTragick, Ghostscript, ExifTool, JNDI, picture upload RCE, Jinja2 SSTI, Freemarker SSTI, Twig SSTI, pickle RCE, container escape, docker.sock
+- Includes: command injection (commix), SSTI across Jinja2/Twig/Freemarker/Velocity/EJS/Thymeleaf (sstimap), Java deserialization gadget chains (ysoserial: URLDNS, CommonsCollections, Spring), PHP unserialize, Python pickle, Ruby Marshal, .NET ViewState, OGNL/SpEL/MVEL injection, ImageMagick/Ghostscript/ExifTool/LaTeX pipeline RCE, Log4Shell-style JNDI lookups, Spring4Shell, Struts S2-045, container/k8s escape probes, OOB DNS oracles via interactsh, and the debug consoles, actuator and Ignition endpoints recon's route exposure scan flagged (proving their state without exploiting them)
+- Key distinction: code or shell commands execute on the SERVER (vs xss which runs JS in a victim browser, vs sql_injection which only injects SQL into a DB, vs ssrf which forces outbound HTTP fetches without code execution, vs cve_exploit which uses Metasploit modules against pre-known CVEs in network services, vs path_traversal which only reads files unless escalated via a wrapper-and-log-poisoning chain, vs deserialization which is the dedicated skill when the request NAMES a deserialization sink, a serializer/format, or a gadget tool — rce stays for GENERIC code execution when the user has not committed to a deserialization angle)
+- Keywords: RCE, remote code execution, command injection, code injection, shell injection, SSTI, server-side template injection, template injection, eval, exec, system command, OGNL, SpEL, MVEL, log4shell, log4j, spring4shell, struts, ImageMagick, ImageTragick, Ghostscript, ExifTool, JNDI, picture upload RCE, Jinja2 SSTI, Freemarker SSTI, Twig SSTI, container escape, docker.sock, Werkzeug debugger, debug console, actuator env, heapdump, Ignition
+"""
+
+_DESERIALIZATION_SECTION = """### deserialization — Insecure Deserialization
+- Confirming and exploiting an untrusted byte-stream sink that flows attacker-controlled bytes into a language-level deserializer, across Java (ObjectInputStream, Jackson/FastJSON polymorphic typing, XMLDecoder, XStream, SnakeYAML, Hessian), PHP (unserialize, PHAR), Python (pickle, yaml.unsafe_load), .NET (BinaryFormatter, LosFormatter, ViewState, JSON.NET TypeNameHandling), and Ruby (Marshal, Psych.load)
+- Reuses recon's serialized_scan candidates (source="serialized_scan", needs_agent_confirmation) FIRST: confirm with a NON-DESTRUCTIVE out-of-band oracle (URLDNS, pickle __reduce__ DNS, etc.) before any code-execution gadget, then report finding_type="vulnerability_confirmed" carrying the candidate id so it promotes
+- Includes: ysoserial / phpggc / marshalsec gadget chains, Apache Shiro rememberMe cookies, JNDI/LDAP referral, PHAR polyglots via uploads, ViewState without MAC, @class / @type / $type JSON typing, secret_key_base Marshal cookies, OOB DNS oracles via interactsh
+- Key distinction: the sink is a SERIALIZER that reconstructs an object graph from attacker bytes, and the request NAMES a deserialization sink, a serializer/format, or a gadget tool (vs rce which is the broader choice for generic command execution, SSTI, eval / OGNL / SpEL, or media-pipeline RCE when the user has NOT committed to a deserialization angle; vs path_traversal which only reads files unless it chains a phar:// wrapper; vs cve_exploit which runs a canned Metasploit module instead of hand-forging the gadget)
+- Keywords: insecure deserialization, deserialization gadget, gadget chain, unserialize, ObjectInputStream, readObject, ysoserial, marshalsec, phpggc, PHAR, PHAR polyglot, pickle exploit, pickle RCE, yaml.unsafe_load, Marshal.load, BinaryFormatter, LosFormatter, ViewState, __VIEWSTATE, NetDataContractSerializer, JSON.NET TypeNameHandling, FastJSON autoType, Jackson polymorphic typing, SnakeYAML, Hessian, Kryo, secret_key_base Marshal, cookie unserialize, rO0AB, gASV
 """
 
 _PATH_TRAVERSAL_SECTION = """### path_traversal — Path Traversal / LFI / RFI
 - File-disclosure testing against web applications: coercing the target to read or include files outside the intended root via `../` traversal, encoded variants, normalisation gaps, PHP wrappers (`php://filter`, `data://`, `expect://`, `zip://`), log poisoning, remote inclusion (RFI) via `http://`/`ftp://` schemes, and archive-extraction (Zip Slip)
-- Includes: classic path traversal, Local File Inclusion (LFI), Remote File Inclusion (RFI), PHP wrapper-driven source disclosure, log poisoning to RCE, /proc and cloud-credential file reads, parser/normalisation mismatches across nginx + backend (`..;/`, `%252f` double-decode), Windows UNC and absolute-path acceptance, archive entries with `../` or symlinks that escape the extraction directory
-- Key distinction: the goal is to READ (or write via Zip Slip) a file outside the intended root (vs sql_injection which targets the database, vs xss which executes JS in a browser, vs ssrf which forces outbound HTTP fetches without filesystem access, vs rce which runs code on the server unless this skill chains LFI + log poisoning to escalate, vs cve_exploit which uses Metasploit modules against pre-known CVEs)
-- Keywords: path traversal, directory traversal, LFI, local file inclusion, RFI, remote file inclusion, file inclusion, file read, arbitrary file read, ../, %2e%2e%2f, php://filter, data://, expect://, zip://, file://, log poisoning, /etc/passwd, /etc/hosts, web.config, win.ini, wp-config, .env disclosure, SecLists fuzz file, nginx alias bypass, ..;/, double-decode, Zip Slip, archive extraction, tarslip, symlink archive
+- Includes: classic path traversal, Local File Inclusion (LFI), Remote File Inclusion (RFI), PHP wrapper-driven source disclosure, log poisoning to RCE, /proc and cloud-credential file reads, parser/normalisation mismatches across nginx + backend (`..;/`, `%252f` double-decode), Windows UNC and absolute-path acceptance, archive entries with `../` or symlinks that escape the extraction directory, and files recon found served directly from the web root: .git, .svn, .hg, .env, web.config, backups
+- Key distinction: the goal is to READ (or write via Zip Slip) a file outside the intended root (vs sql_injection which targets the database, vs xss which executes JS in a browser, vs ssrf which forces outbound HTTP fetches without filesystem access, vs rce which runs code on the server unless this skill chains LFI + log poisoning to escalate, vs cve_exploit which uses Metasploit modules against pre-known CVEs). A traversal REACHES a file; a directly served file is still this skill when recon flagged it
+- Keywords: path traversal, directory traversal, LFI, local file inclusion, RFI, remote file inclusion, file inclusion, file read, arbitrary file read, ../, %2e%2e%2f, php://filter, data://, expect://, zip://, file://, log poisoning, /etc/passwd, /etc/hosts, web.config, win.ini, wp-config, .env disclosure, SecLists fuzz file, nginx alias bypass, ..;/, double-decode, Zip Slip, archive extraction, tarslip, symlink archive, exposed .git, git dump, .svn, exposed env file, backup file
 """
 
 _UNCLASSIFIED_SECTION = """### <descriptive_term>-unclassified
@@ -89,7 +97,7 @@ _UNCLASSIFIED_SECTION = """### <descriptive_term>-unclassified
 - **Key distinction from sql_injection:** if the request is specifically about SQL injection, use the `sql_injection` skill instead
 - **Key distinction from xss:** if the request is specifically about XSS, cross-site scripting, or JavaScript injection in a browser, use the `xss` skill instead
 - **Key distinction from ssrf:** if the request is specifically about SSRF, server-side request forgery, cloud metadata access, or forcing the server to make outbound requests, use the `ssrf` skill instead
-- **Key distinction from rce:** if the request is specifically about command injection, SSTI, deserialization gadget chains, eval / OGNL / SpEL injection, media-pipeline RCE, or any other path leading to remote CODE/SHELL execution on the server, use the `rce` skill instead
+- **Key distinction from rce:** if the request is specifically about command injection, SSTI, eval / OGNL / SpEL injection, media-pipeline RCE, or any other path leading to remote CODE/SHELL execution on the server, use the `rce` skill instead (a deserialization sink or gadget chain goes to `deserialization` when that skill is enabled, else to `rce`)
 - **Key distinction from path_traversal:** if the request is specifically about path traversal, directory traversal, LFI, RFI, file inclusion, PHP wrappers (`php://filter`, `data://`, `expect://`), log poisoning, or Zip Slip / archive-extraction file writes, use the `path_traversal` skill instead
 - **Key distinction from xxe:** if the request is specifically about XXE, XML external entities, an attacker-supplied DOCTYPE / ENTITY / DTD, XInclude, or an XML parser processing untrusted XML (SOAP, `.wsdl`, XML upload such as SVG / DOCX), use the `xxe` skill instead
 - You MUST create a short, descriptive snake_case term followed by "-unclassified"
@@ -103,10 +111,10 @@ _UNCLASSIFIED_SECTION = """### <descriptive_term>-unclassified
 
 _ACCESS_CONTROL_SECTION = """### access_control — Broken Access Control / Authorization Bypass
 - Defeating an authentication or authorization decision that has NO injection, inclusion, or template surface: reaching a resource, function, role, or object the request is not supposed to be allowed
-- Includes: authentication-logic bypass at a login / credential form (defeating the credential CHECK itself by the shape or TYPE of the submitted values — input-type confusion, loose / type-juggling comparisons, and client-trusted or default auth-state logic — rather than by discovering a valid password), forced browsing / function-level access to hidden or admin endpoints, vertical + horizontal privilege escalation, IDOR / BOLA (object-level authorization via numeric/UUID/filename/token references), HTTP verb / method tampering and method-override headers, 401/403 bypass via path normalization (trailing slash, `%2e`, `%2f`, double-encoding, `..;/`) and trust headers (X-Original-URL, X-Rewrite-URL, X-Forwarded-For, X-Custom-IP-Authorization), parameter / hidden-field / cookie role tampering, mass assignment, JWT CLAIM tampering (trusting an unverified or forged claim when the signature is not properly checked - the CRYPTOGRAPHIC break of a JWT is crypto_attack), CORS and GraphQL/API authorization flaws, and multi-step business-logic bypass
+- Includes: authentication-logic bypass at a login / credential form (defeating the credential CHECK itself by the shape or TYPE of the submitted values — input-type confusion, loose / type-juggling comparisons, and client-trusted or default auth-state logic — rather than by discovering a valid password), forced browsing / function-level access to hidden or admin endpoints, vertical + horizontal privilege escalation, IDOR / BOLA (object-level authorization via numeric/UUID/filename/token references), HTTP verb / method tampering and method-override headers, 401/403 bypass via path normalization (trailing slash, `%2e`, `%2f`, double-encoding, `..;/`) and trust headers (X-Original-URL, X-Rewrite-URL, X-Forwarded-For, X-Custom-IP-Authorization), parameter / hidden-field / cookie role tampering, mass assignment, JWT CLAIM tampering (trusting an unverified or forged claim when the signature is not properly checked - the CRYPTOGRAPHIC break of a JWT is crypto_attack), CORS and GraphQL/API authorization flaws, multi-step business-logic bypass, and recon's route-exposure leads: unauthenticated internal/admin/debug/old-version/export/upload routes, excessive data and PII in responses, CORS, logged-in content served from cache, client-side-only gating
 - Key distinction: the goal is to defeat an ACCESS DECISION by changing the request shape (method, path form, trusted header, client-supplied role/id, token claim, or the type/presence of a submitted credential field) — NOT to inject code/SQL/templates (rce / sql_injection), run JS in a browser (xss), read files outside the web root (path_traversal), forge server-side requests (ssrf), or GUESS a valid secret (brute_force_credential_guess — that is only for when a real credential must be discovered, not for a login defeated by malformed/mistyped inputs or a comparison flaw)
 - A plain login form, or an explicit "bypass the login / get in as admin" objective, belongs HERE first when the credential may not need to be guessed — test the authentication-logic bypass before assuming a password must be brute-forced
-- Keywords: access control, broken access control, authorization bypass, authentication bypass, auth bypass, login bypass, login form bypass, bypass the login, type juggling, loose comparison, input type confusion, magic hash, IDOR, BOLA, insecure direct object reference, privilege escalation, forced browsing, function-level authorization, method tampering, verb tampering, HTTP method bypass, 401 bypass, 403 bypass, X-Original-URL, X-Forwarded-For bypass, trust header, hidden field, isAdmin, role tampering, mass assignment, JWT claim tampering, JWT bypass, business logic, CORS misconfiguration, GraphQL authorization
+- Keywords: access control, broken access control, authorization bypass, authentication bypass, auth bypass, login bypass, login form bypass, bypass the login, type juggling, loose comparison, input type confusion, magic hash, IDOR, BOLA, insecure direct object reference, privilege escalation, forced browsing, function-level authorization, method tampering, verb tampering, HTTP method bypass, 401 bypass, 403 bypass, X-Original-URL, X-Forwarded-For bypass, trust header, hidden field, isAdmin, role tampering, mass assignment, JWT claim tampering, JWT bypass, business logic, CORS misconfiguration, GraphQL authorization, unauthenticated endpoint, route exposure, excessive data exposure, PII exposure, old API version
 """
 
 _XXE_SECTION = """### xxe - XML External Entity (XXE) Injection
@@ -119,7 +127,7 @@ _XXE_SECTION = """### xxe - XML External Entity (XXE) Injection
 _CRYPTO_ATTACK_SECTION = """### crypto_attack - Cryptographic Attacks
 - Break a cryptographic construction the app trusts: DECRYPT or FORGE an attacker-controllable ciphertext, cookie, token, signature, or MAC by exploiting HOW it is encrypted, signed, hashed, or generated - not by guessing a secret and not by trusting an unverified claim
 - Includes: CBC padding oracle (decrypt + forge), CBC / stream ciphertext malleability and bit-flipping, ECB block analysis (cut-and-paste, byte-at-a-time), IV / nonce misuse, stream-cipher keystream / nonce reuse (two-time pad), JWT signature attacks (alg:none, HS/RS algorithm confusion, weak-secret cracking, kid / jwk / jku key injection), hash length extension on `H(secret || message)`, HMAC / MAC forgery, RSA weaknesses (small e, shared / close primes, Wiener, Hastad, Bleichenbacher), predictable token / PRNG / seed reconstruction (LCG, Mersenne Twister, time-seeded), plus classical-cipher and multi-layer encoding breaks
-- Key distinction: the flaw is in the CRYPTO itself - a decrypt / verify oracle, ciphertext malleability, a weak or forgeable key / signature, or predictable randomness lets you recover or forge the trusted value. This is NOT trusting an unverified request claim or defeating an access decision by request shape (access_control), NOT a deserialization gadget that runs code (rce), NOT SQL / template / command injection, and NOT guessing a valid login password (brute_force_credential_guess)
+- Key distinction: the flaw is in the CRYPTO itself - a decrypt / verify oracle, ciphertext malleability, a weak or forgeable key / signature, or predictable randomness lets you recover or forge the trusted value. This is NOT trusting an unverified request claim or defeating an access decision by request shape (access_control), NOT a deserialization gadget that runs code (deserialization when that skill is enabled, else rce), NOT SQL / template / command injection, and NOT guessing a valid login password (brute_force_credential_guess)
 - If a secret is carried in an encrypted / signed / encoded token you control (a cookie, token, signature, or ciphertext parameter whose plaintext you cannot read directly), attack the token's cryptography HERE rather than trying to recover the secret indirectly (guessing or brute-forcing it, or deriving it from a side channel)
 - Decisive trigger: the MOMENT the objective is gated by such an opaque / encoded / encrypted value the server decrypts or verifies, treat it as a crypto target - `switch_skill` to crypto_attack and transition to exploitation to attack its construction, rather than staying in reconnaissance to enumerate or re-fingerprint it
 - Keywords: crypto, cryptography, cryptographic attack, padding oracle, CBC, ECB, block cipher, stream cipher, AES, DES, cipher, ciphertext, decrypt, encryption, IV, bit flipping, bit-flip, ciphertext malleability, keystream reuse, nonce reuse, two-time pad, XOR cipher, JWT signature, algorithm confusion, alg none, HS256, RS256, weak JWT secret, JWK injection, JKU injection, kid injection, hash length extension, length extension attack, MAC forgery, HMAC, RSA, modulus factoring, factordb, Wiener, Hastad, Fermat, Bleichenbacher, LCG, Mersenne Twister, predictable token, weak PRNG, seed prediction, weak encryption, weak cryptography
@@ -135,6 +143,7 @@ _BUILTIN_SKILL_MAP = {
     'xss': (_XSS_SECTION, 'f', 'xss'),
     'ssrf': (_SSRF_SECTION, 'g', 'ssrf'),
     'rce': (_RCE_SECTION, 'h', 'rce'),
+    'deserialization': (_DESERIALIZATION_SECTION, 'n', 'deserialization'),
     'path_traversal': (_PATH_TRAVERSAL_SECTION, 'i', 'path_traversal'),
     'access_control': (_ACCESS_CONTROL_SECTION, 'j', 'access_control'),
     'http_request_smuggling': (_HTTP_SMUGGLING_SECTION, 'k', 'http_request_smuggling'),
@@ -176,10 +185,14 @@ _CLASSIFICATION_INSTRUCTIONS = {
     'rce': """   - **rce**:
       - Does the request mention RCE, remote code execution, command injection, code injection, or shell execution on the server?
       - Does it mention server-side template injection (SSTI), Jinja2 / Twig / Freemarker / Velocity / EJS / Thymeleaf payloads?
-      - Does it mention insecure deserialization, gadget chains, ysoserial, pickle, PHP unserialize, ViewState, or Marshal.load?
       - Does it mention eval / exec / OGNL / SpEL / MVEL injection, or expression-language abuse?
       - Does it mention Log4Shell / JNDI, Spring4Shell, Struts S2-045, ImageMagick / Ghostscript / ExifTool / LaTeX pipeline RCE?
-      - Does it describe a path that ends in a SHELL or CODE running on the server (not just data extraction or browser-side JS)?""",
+      - Does it describe a path that ends in a SHELL or CODE running on the server (not just data extraction or browser-side JS)?
+      - If the request specifically NAMES a deserialization sink, a serializer/format, or a gadget tool (ysoserial / phpggc / pickle / unserialize / ViewState / Marshal), classify **deserialization** instead; rce is for generic code execution with no committed deserialization angle.""",
+    'deserialization': """   - **deserialization**:
+      - Does the request name a deserialization SINK (unserialize, readObject, pickle.loads, Marshal.load, BinaryFormatter, ViewState), a serializer/FORMAT (Java ObjectInputStream, PHP serialize, Python pickle, .NET BinaryFormatter, Ruby Marshal, SnakeYAML, Jackson/FastJSON polymorphic typing, Hessian), or a gadget TOOL (ysoserial, phpggc, marshalsec)?
+      - Is the goal to confirm or exploit attacker-controlled bytes reconstructed into an object graph, or to confirm a recon serialized_scan candidate?
+      - If so classify **deserialization**. If the request is generic RCE with no deserialization angle, classify **rce** instead.""",
     'path_traversal': """   - **path_traversal**:
       - Does the request mention path traversal, directory traversal, LFI, RFI, file inclusion, or arbitrary file read?
       - Does it mention `../`, `%2e%2e%2f`, `..;/`, double-decode, or nginx alias bypass?
@@ -195,11 +208,11 @@ _CLASSIFICATION_INSTRUCTIONS = {
       - Does it mention access control, authorization/authentication bypass, IDOR/BOLA, privilege escalation, forced browsing, method/verb tampering, hidden fields, mass assignment, JWT tampering, CORS, or business-logic abuse?
       - Boundary: if the goal is specifically SQLi / XSS / SSRF / RCE / file read / credential guessing, use THAT skill instead — access_control is for defeating the access DECISION itself.""",
     'http_request_smuggling': """   - **http_request_smuggling**:
-      - Does recon reveal a MULTI-TIER HTTP path — a reverse proxy, load balancer, CDN, or cache in FRONT of a distinct back-end app server (differing `Server`/`Via`/`X-Cache`/`X-*` proxy headers, hop-by-hop header differences, or a front tier that answers before the app)?
-      - Is there a resource the FRONT tier blocks (401/403/redirect) that the back-end would serve if the request reached it directly — a front-enforced access control worth bypassing from behind?
-      - Is there an INTERNAL-ONLY virtual host, hostname, or backend the app itself references (in a response header, a link, an error, or verbose output) that a DIRECT request cannot reach because the front tier rewrites the `Host` / authority? Reaching it requires smuggling a request whose `Host` / authority survives the front tier untouched — a strong smuggling tell even when a login or admin panel is the visible surface.
+      - Does recon reveal a MULTI-TIER HTTP path - a reverse proxy, load balancer, CDN, or cache in FRONT of a distinct back-end app server (differing `Server`/`Via`/`X-Cache`/`X-*` proxy headers, hop-by-hop header differences, or a front tier that answers before the app)?
+      - Is there a resource the FRONT tier blocks (401/403/redirect) that the back-end would serve if the request reached it directly - a front-enforced access control worth bypassing from behind?
+      - Is there an INTERNAL-ONLY virtual host, hostname, or backend the app itself references (in a response header, a link, an error, or verbose output) that a DIRECT request cannot reach because the front tier rewrites the `Host` / authority? Reaching it requires smuggling a request whose `Host` / authority survives the front tier untouched - a strong smuggling tell even when a login or admin panel is the visible surface.
       - Is there a page (often reachable via weak or DEFAULT credentials) that REFLECTS the response of a SERVER-SIDE fetch the app makes to an internal host? That reflected fetch is your READ ORACLE for a response/desync: chain the default-credential foothold to reach it, then use smuggling to change what that internal fetch returns.
-      - Do the two tiers appear to disagree on request framing — does the server react differently to a `Transfer-Encoding: chunked` + `Content-Length` combination, an obfuscated TE header, or trailing/pipelined bytes than a single server would?
+      - Do the two tiers appear to disagree on request framing - does the server react differently to a `Transfer-Encoding: chunked` + `Content-Length` combination, an obfuscated TE header, or trailing/pipelined bytes than a single server would?
       - Boundary: if there is only ONE HTTP server with no proxy/cache in front, or the goal is a single-parameter injection, use the matching skill instead. This skill defeats the request-boundary AGREEMENT between chained HTTP processors.""",
     'xxe': """   - **xxe**:
       - Does the request mention XXE, XML external entity, XML injection, a DOCTYPE / ENTITY / DTD, or XInclude?
@@ -211,7 +224,7 @@ _CLASSIFICATION_INSTRUCTIONS = {
       - Does the endpoint answer DIFFERENTLY for a malformed / bad-padding / bad-signature token than for a well-formed-but-wrong one (a padding or signature oracle)?
       - Does the material look like a block cipher (length a multiple of 8 / 16), ECB (repeating 16-byte blocks), a JWT (three dot-separated parts), a keyed hash / MAC trailer, an RSA n / e / c triple, or a predictable / sequential generated token?
       - Does it mention padding oracle, CBC / ECB, bit-flipping, keystream / nonce reuse, JWT alg:none / algorithm confusion / weak secret, hash length extension, RSA factoring, or predictable PRNG / token?
-      - Boundary: if the win is trusting an unverified claim or a request-shape auth bypass use access_control; a deserialization gadget that runs code is rce; guessing a real password is brute_force_credential_guess.""",
+      - Boundary: if the win is trusting an unverified claim or a request-shape auth bypass use access_control; a deserialization gadget that runs code is deserialization when that skill is enabled, else rce; guessing a real password is brute_force_credential_guess.""",
 }
 
 
@@ -230,7 +243,7 @@ _CLASSIFICATION_INSTRUCTIONS = {
 def build_skill_menu(enabled_builtins: set[str], enabled_user_skills: list[dict]) -> str:
     """Full per-skill selection text (step-1 sections + criteria) for every turn."""
     order = ['phishing_social_engineering', 'brute_force_credential_guess', 'cve_exploit',
-             'denial_of_service', 'sql_injection', 'xss', 'ssrf', 'rce', 'path_traversal', 'access_control',
+             'denial_of_service', 'sql_injection', 'xss', 'ssrf', 'rce', 'deserialization', 'path_traversal', 'access_control',
              'http_request_smuggling', 'xxe', 'crypto_attack']
     parts = [
         "## ATTACK SKILL SELECTION — re-evaluate EVERY turn\n"
@@ -312,7 +325,7 @@ def build_classification_prompt(objective: str) -> str:
     parts.append("## Attack Skill Types (ONLY for exploitation phase)\n")
 
     # Built-in skills (only enabled ones)
-    for skill_id in ['phishing_social_engineering', 'brute_force_credential_guess', 'cve_exploit', 'denial_of_service', 'sql_injection', 'xss', 'ssrf', 'rce', 'path_traversal', 'access_control', 'xxe', 'crypto_attack']:
+    for skill_id in ['phishing_social_engineering', 'brute_force_credential_guess', 'cve_exploit', 'denial_of_service', 'sql_injection', 'xss', 'ssrf', 'rce', 'deserialization', 'path_traversal', 'access_control', 'http_request_smuggling', 'xxe', 'crypto_attack']:
         if skill_id in enabled_builtins:
             section_text, _, _ = _BUILTIN_SKILL_MAP[skill_id]
             parts.append(section_text)
@@ -343,7 +356,7 @@ def build_classification_prompt(objective: str) -> str:
                  "'brute force SSH' → brute_force_credential_guess). Pick the one whose criteria fit most closely:\n")
 
     # Built-in skill classification criteria
-    builtin_skill_ids = ['phishing_social_engineering', 'brute_force_credential_guess', 'cve_exploit', 'denial_of_service', 'sql_injection', 'xss', 'ssrf', 'rce', 'path_traversal', 'access_control', 'xxe', 'crypto_attack']
+    builtin_skill_ids = ['phishing_social_engineering', 'brute_force_credential_guess', 'cve_exploit', 'denial_of_service', 'sql_injection', 'xss', 'ssrf', 'rce', 'deserialization', 'path_traversal', 'access_control', 'http_request_smuggling', 'xxe', 'crypto_attack']
     for skill_id in builtin_skill_ids:
         if skill_id in enabled_builtins:
             parts.append(_CLASSIFICATION_INSTRUCTIONS[skill_id])

@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
+import type { Record as Neo4jRecord } from 'neo4j-driver'
+import { internalError } from '@/lib/routeErrors'
+import { currentDns } from '@/lib/graph/forwardDns'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -10,8 +13,8 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -35,7 +38,8 @@ export async function GET(request: NextRequest) {
           OR size([x IN d.vt_tags WHERE x IS NOT NULL]) > 0
           OR pulseCount > 0
           OR malwareCount > 0
-       RETURN 'Domain'                                    AS assetType,
+       RETURN toString(id(d))                             AS nodeId,
+              'Domain'                                    AS assetType,
               d.name                                      AS asset,
               d.vt_malicious_count                        AS vtMaliciousCount,
               d.vt_suspicious_count                       AS vtSuspiciousCount,
@@ -68,7 +72,7 @@ export async function GET(request: NextRequest) {
       `MATCH (ip:IP {project_id: $pid})
        OPTIONAL MATCH (ip)-[:APPEARS_IN_PULSE]->(pulse:ThreatPulse)
        OPTIONAL MATCH (ip)-[:ASSOCIATED_WITH_MALWARE]->(m:Malware)
-       OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
+       OPTIONAL MATCH (sd:Subdomain)-[dnsr:RESOLVES_TO]->(ip) WHERE ${currentDns('dnsr')}
        WITH ip,
             collect(DISTINCT sd.name)                 AS subdomains,
             collect(DISTINCT pulse.name)              AS pulseNames,
@@ -86,7 +90,8 @@ export async function GET(request: NextRequest) {
           OR size([x IN ip.vt_tags WHERE x IS NOT NULL]) > 0
           OR pulseCount > 0
           OR malwareCount > 0
-       RETURN 'IP'                                         AS assetType,
+       RETURN toString(id(ip))                             AS nodeId,
+              'IP'                                         AS assetType,
               ip.address                                   AS asset,
               ip.vt_malicious_count                        AS vtMaliciousCount,
               ip.vt_suspicious_count                       AS vtSuspiciousCount,
@@ -120,7 +125,8 @@ export async function GET(request: NextRequest) {
       { pid: projectId }
     )
 
-    const mapDomainRow = (r: any) => ({
+    const mapDomainRow = (r: Neo4jRecord) => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       assetType: r.get('assetType') as string,
       asset: (r.get('asset') as string) || '',
       vtMaliciousCount: r.get('vtMaliciousCount') != null ? toNum(r.get('vtMaliciousCount')) : null,
@@ -156,7 +162,8 @@ export async function GET(request: NextRequest) {
       updatedAt: (r.get('updatedAt') ?? null) as unknown,
     })
 
-    const mapIpRow = (r: any) => ({
+    const mapIpRow = (r: Neo4jRecord) => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       assetType: r.get('assetType') as string,
       asset: (r.get('asset') as string) || '',
       vtMaliciousCount: r.get('vtMaliciousCount') != null ? toNum(r.get('vtMaliciousCount')) : null,
@@ -199,7 +206,10 @@ export async function GET(request: NextRequest) {
     // that a published incident names".
     const contactResult = await session.run(
       `MATCH (u:BaseURL {project_id: $pid})-[c:CONTACTS_MALICIOUS_HOST]->(tp:ThreatPulse)
-       RETURN 'BaseURL'                    AS assetType,
+       // The row is an edge; the id points at its asset, as in the other two
+       // arms. The incident is one CONTACTS_MALICIOUS_HOST hop from it.
+       RETURN toString(id(u))              AS nodeId,
+              'BaseURL'                    AS assetType,
               u.url                        AS asset,
               c.matched_host               AS contactedHost,
               c.evidence                   AS contactEvidence,
@@ -219,7 +229,8 @@ export async function GET(request: NextRequest) {
     // Same row shape as the other two arms with the VT/OTX/CriminalIP columns
     // null, so the table renders one uniform grid and the per-column filter
     // engine sees every key.
-    const mapContactRow = (r: any) => ({
+    const mapContactRow = (r: Neo4jRecord) => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       assetType: r.get('assetType') as string,
       asset: (r.get('asset') as string) || '',
       vtMaliciousCount: null, vtSuspiciousCount: null, vtReputation: null,
@@ -269,11 +280,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Red-zone threatIntel error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Query failed', { log: 'Red-zone threatIntel error' })
   } finally {
     await session.close()
   }

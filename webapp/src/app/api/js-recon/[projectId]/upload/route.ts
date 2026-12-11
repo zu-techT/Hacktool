@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
 import { mkdir, readdir, stat, unlink } from 'fs/promises'
 import { existsSync } from 'fs'
 import path from 'path'
+import { declaredBodyTooLarge } from '@/lib/roe/upload'
+import { internalError } from '@/lib/routeErrors'
 
 const JS_RECON_UPLOAD_PATH = process.env.JS_RECON_UPLOAD_PATH || '/data/js-recon-uploads'
 const MAX_FILE_SIZE = 10 * 1024 * 1024 // 10 MB
@@ -30,13 +32,12 @@ function isAllowedExtension(filename: string): boolean {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'recon:read', { projectId })
+    if (auth instanceof NextResponse) return auth
     if (!PROJECT_ID_RE.test(projectId)) {
       return NextResponse.json({ error: 'Invalid project ID' }, { status: 400 })
     }
 
-    // Skip DB lookup -- project may not exist yet (pre-generated ID during creation)
     const projectDir = path.join(JS_RECON_UPLOAD_PATH, projectId)
     if (!existsSync(projectDir)) {
       return NextResponse.json({ files: [] })
@@ -63,8 +64,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     return NextResponse.json({ files })
   } catch (error) {
-    console.error('Error listing JS Recon uploads:', error)
-    return NextResponse.json({ error: 'Failed to list files' }, { status: 500 })
+    return internalError(error, 'Failed to list files', { log: 'Error listing JS Recon uploads' })
   }
 }
 
@@ -74,16 +74,26 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'scan:uploads', { projectId })
+    if (auth instanceof NextResponse) return auth
     if (!PROJECT_ID_RE.test(projectId)) {
       return NextResponse.json({ error: 'Invalid project ID' }, { status: 400 })
     }
 
-    // Skip DB lookup -- project may not exist yet (pre-generated ID during creation).
-    // The projectId format validation above is sufficient for directory creation.
+    // The id becomes a directory name; the format check above is what makes that safe.
 
-    const formData = await request.formData()
+    const lengthProblem = declaredBodyTooLarge(request, MAX_FILE_SIZE)
+    if (lengthProblem) return lengthProblem
+
+    let formData: FormData
+    try {
+      formData = await request.formData()
+    } catch {
+      return NextResponse.json(
+        { error: 'The upload could not be read as multipart form data.', code: 'invalid_multipart' },
+        { status: 400 }
+      )
+    }
     const file = formData.get('file') as File | null
 
     if (!file) {
@@ -92,7 +102,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     if (file.size > MAX_FILE_SIZE) {
       return NextResponse.json(
-        { error: `File too large. Maximum size is ${MAX_FILE_SIZE / 1024 / 1024}MB` },
+        { error: `File too large. Maximum size is ${MAX_FILE_SIZE / 1024 / 1024}MB`, code: 'file_too_large', limitBytes: MAX_FILE_SIZE },
         { status: 400 }
       )
     }
@@ -122,7 +132,9 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const buffer = Buffer.from(await file.arrayBuffer())
     await writeFileFs(filePath, buffer)
 
-    // Update jsReconUploadedFiles in the project (skip if project doesn't exist yet -- during creation)
+    // Record the file in jsReconUploadedFiles. Its new updatedAt goes back to the
+    // settings form, whose save is a compare-and-swap on it.
+    let projectUpdatedAt: Date | null = null
     try {
       const currentFiles = (await prisma.project.findUnique({
         where: { id: projectId },
@@ -130,21 +142,24 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       }))?.jsReconUploadedFiles || []
 
       if (!currentFiles.includes(filename)) {
-        await prisma.project.update({
+        const updated = await prisma.project.update({
           where: { id: projectId },
-          data: { jsReconUploadedFiles: [...currentFiles, filename] }
+          data: { jsReconUploadedFiles: [...currentFiles, filename] },
+          select: { updatedAt: true },
         })
+        projectUpdatedAt = updated.updatedAt
       }
     } catch {
-      // Project may not exist yet (pre-generated ID during creation) -- file is on disk, DB update will happen on save
+      // Best-effort: the guard above found the project, so this fails only on a
+      // database error or a delete in between, and the file stays on disk unrecorded.
     }
 
     return NextResponse.json({
       uploaded: { name: filename, size: file.size, path: filePath },
+      projectUpdatedAt,
     })
   } catch (error) {
-    console.error('Error uploading JS file:', error)
-    return NextResponse.json({ error: 'Failed to upload file' }, { status: 500 })
+    return internalError(error, 'Failed to upload file', { log: 'Error uploading JS file' })
   }
 }
 
@@ -154,8 +169,8 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'scan:uploads', { projectId })
+    if (auth instanceof NextResponse) return auth
     const filename = request.nextUrl.searchParams.get('name')
 
     if (!filename) {
@@ -180,14 +195,14 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
 
     // Remove from jsReconUploadedFiles
     const updatedFiles = (project.jsReconUploadedFiles || []).filter(f => f !== safeName)
-    await prisma.project.update({
+    const updated = await prisma.project.update({
       where: { id: projectId },
-      data: { jsReconUploadedFiles: updatedFiles }
+      data: { jsReconUploadedFiles: updatedFiles },
+      select: { updatedAt: true },
     })
 
-    return NextResponse.json({ deleted: safeName })
+    return NextResponse.json({ deleted: safeName, projectUpdatedAt: updated.updatedAt })
   } catch (error) {
-    console.error('Error deleting JS file:', error)
-    return NextResponse.json({ error: 'Failed to delete file' }, { status: 500 })
+    return internalError(error, 'Failed to delete file', { log: 'Error deleting JS file' })
   }
 }

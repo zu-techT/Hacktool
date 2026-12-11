@@ -1,60 +1,52 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
-import { internalKeyHeaders } from '@/lib/agentAuth'
+import { requirePermission } from '@/lib/authz/guards'
+import { withRouteErrors } from '@/lib/routeErrors'
+import { agentErrorResponse } from '../agentProxy'
+import { callAgentForDownload, safeDownloadName, streamDownload } from '../downloadProxy'
 
-const AGENT_API_URL = process.env.AGENT_API_URL || process.env.NEXT_PUBLIC_AGENT_API_URL || 'http://localhost:8080'
+const FAILED = 'Failed to download file'
 
-export async function GET(request: NextRequest) {
+/**
+ * The workspace-relative path of `path` in project `projectId`'s workspace, or null when it points
+ * anywhere else. A relative path is already workspace-relative; an absolute one must sit under
+ * `/workspace/<projectId>/` (where the agent and kali-sandbox mount the project's workspace). No
+ * `..` segment is accepted, so nothing climbs out before the agent's own confinement check.
+ */
+function projectWorkspacePath(projectId: string, path: string): string | null {
+  const prefix = `/workspace/${projectId}/`
+  const relative = path.startsWith('/') ? (path.startsWith(prefix) ? path.slice(prefix.length) : null) : path
+  if (!relative) return null
+  if (relative.split(/[\\/]/).some(segment => segment === '..')) return null
+  return relative
+}
+
+/**
+ * Download one file of a project's agent workspace. The caller names the project and needs
+ * workspace:read (Raw data & files) on it; the agent reads the file from that project's workspace
+ * only (`/workspace/download`). A file outside the project's workspace (a sandbox's `/tmp`, say,
+ * which no project or user scope covers) is not a download this route makes.
+ */
+export const GET = withRouteErrors(FAILED, async (request: NextRequest) => {
   const path = request.nextUrl.searchParams.get('path')
   const projectId = request.nextUrl.searchParams.get('projectId')
-  // projectId is optional here: when present we enforce project ownership; when
-  // absent this is the legacy /tmp-only in-chat download flow (session-gated by
-  // middleware), which has no project to scope to.
-  if (projectId) {
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+  if (!projectId) {
+    return NextResponse.json({ error: 'A download needs its projectId: files are read from that project\'s workspace only' }, { status: 400 })
   }
+  const auth = await requirePermission(request, 'workspace:read', { projectId })
+  if (auth instanceof NextResponse) return auth
 
   if (!path) {
     return NextResponse.json({ error: 'Missing path parameter' }, { status: 400 })
   }
-
-  try {
-    // When projectId is provided, use the project-scoped workspace download
-    // (direct bind-mount read, no kali_shell base64 round-trip). Falls back
-    // to the legacy /files endpoint for the existing /tmp/-only flow so we
-    // don't break in-chat downloads from older messages.
-    const agentUrl = projectId
-      ? `${AGENT_API_URL}/workspace/download?projectId=${encodeURIComponent(projectId)}&path=${encodeURIComponent(path)}`
-      : `${AGENT_API_URL}/files?path=${encodeURIComponent(path)}`
-    // The legacy /files endpoint now requires the internal key (it was an
-    // unauthenticated command-injection surface). /workspace/download ignores
-    // the header today, so sending it on both paths is safe and future-proof.
-    const resp = await fetch(agentUrl, { headers: internalKeyHeaders() })
-
-    if (!resp.ok) {
-      const text = await resp.text()
-      return NextResponse.json({ error: text }, { status: resp.status })
-    }
-
-    const buffer = await resp.arrayBuffer()
-    const contentDisposition = resp.headers.get('Content-Disposition') || `attachment; filename="${path.split('/').pop()}"`
-    const contentType = resp.headers.get('Content-Type') || 'application/octet-stream'
-
-    return new NextResponse(buffer, {
-      status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Content-Disposition': contentDisposition,
-        'Content-Length': String(buffer.byteLength),
-        'Cache-Control': 'no-cache',
-      },
-    })
-  } catch (error) {
-    console.error('File proxy error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to download file' },
-      { status: 500 }
-    )
+  const relative = projectWorkspacePath(projectId, path)
+  if (relative === null) {
+    return NextResponse.json({ error: 'The file is outside this project\'s workspace' }, { status: 400 })
   }
-}
+
+  const agentPath = `/workspace/download?projectId=${encodeURIComponent(projectId)}&path=${encodeURIComponent(relative)}`
+  const call = await callAgentForDownload(request, agentPath, {}, FAILED, 60_000)
+  if (!call.ok) return call.response
+  const resp = call.res
+  if (!resp.ok) return agentErrorResponse(resp, FAILED)
+  return streamDownload(resp, safeDownloadName(relative))
+})

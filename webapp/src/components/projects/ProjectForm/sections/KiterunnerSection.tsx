@@ -8,6 +8,7 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { FileImportButton } from '../FileImportButton'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -21,7 +22,7 @@ export function KiterunnerSection({ data, updateField, onRun }: KiterunnerSectio
   const [isOpen, setIsOpen] = useState(true)
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Zap size={16} />
@@ -35,13 +36,7 @@ export function KiterunnerSection({ data, updateField, onRun }: KiterunnerSectio
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Kiterunner"
             >
               <Play size={10} /> Run partial recon
@@ -92,7 +87,7 @@ export function KiterunnerSection({ data, updateField, onRun }: KiterunnerSectio
                     onChange={(e) => updateField('kiterunnerRateLimit', parseInt(e.target.value) || 100)}
                     min={1}
                   />
-                  <span className={styles.fieldHint}>Requests/sec. Lower is stealthier</span>
+                  <span className={styles.fieldHint}>Not applied: kr v1.0.2 ignores its delay flag. Under an RoE rate ceiling Kiterunner does not run</span>
                 </div>
                 <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>Connections</label>
@@ -149,8 +144,8 @@ export function KiterunnerSection({ data, updateField, onRun }: KiterunnerSectio
                   <input
                     type="number"
                     className="textInput"
-                    value={data.kiterunnerParallelism ?? 2}
-                    onChange={(e) => updateField('kiterunnerParallelism', parseInt(e.target.value) || 2)}
+                    value={data.kiterunnerParallelism ?? numericDefault('kiterunnerParallelism')}
+                    onChange={(e) => updateField('kiterunnerParallelism', parseInt(e.target.value) || numericDefault('kiterunnerParallelism'))}
                     min={1}
                     max={5}
                   />

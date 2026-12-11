@@ -1,21 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
-import { existsSync, readFileSync, unlinkSync } from 'fs'
-import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
+import { readFile, unlink } from 'fs/promises'
+import { requireLevel, requirePermission } from '@/lib/authz/guards'
+import { reportMayHoldStepContent } from '@/lib/report/stepContent'
+import { internalError } from '@/lib/routeErrors'
 
 interface RouteParams {
   params: Promise<{ id: string; reportId: string }>
 }
 
+/** The report's file is gone (a cleared volume, a removed directory) while its row stayed. */
+function isMissing(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
 /** GET /api/projects/{id}/reports/{reportId} - Download report HTML */
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, reportId } = await params
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
-    const access = await requireProjectAccess(eff, id)
-    if (access instanceof NextResponse) return access
+    const auth = await requirePermission(request, 'reports:read', { projectId: id })
+    if (auth instanceof NextResponse) return auth
 
     const report = await prisma.report.findFirst({
       where: { id: reportId, projectId: id },
@@ -23,12 +29,18 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     if (!report) {
       return NextResponse.json({ error: 'Report not found' }, { status: 404 })
     }
-
-    if (!existsSync(report.filePath)) {
-      return NextResponse.json({ error: 'Report file not found on disk' }, { status: 404 })
+    // A report that holds fireteam step content, or predates the record of it, is raw data.
+    if (reportMayHoldStepContent(report.metrics)) {
+      const raw = requireLevel(auth, 'R*')
+      if (raw) return raw
     }
 
-    const fileBuffer = readFileSync(report.filePath)
+    // Off the event loop: a report is a whole HTML document, and one thread serves every request.
+    const fileBuffer = await readFile(report.filePath).catch((err: unknown) => {
+      if (isMissing(err)) return null
+      throw err
+    })
+    if (!fileBuffer) return NextResponse.json({ error: 'Report file not found on disk' }, { status: 404 })
 
     // Report HTML is template-generated but embeds target-influenced strings,
     // so serve it defensively: block MIME sniffing and neutralize any stored
@@ -47,23 +59,19 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       },
     })
   } catch (error) {
-    console.error('Download report failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Download failed' },
-      { status: 500 }
-    )
+    // An fs message names the report's path on the server; its errno (EACCES,
+    // EISDIR) says the same thing without it.
+    return internalError(error, 'Download failed', { log: 'Download report failed' })
   }
 }
 
 /** DELETE /api/projects/{id}/reports/{reportId} - Delete report (file + DB) */
-export async function DELETE(_request: NextRequest, { params }: RouteParams) {
+export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, reportId } = await params
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
-    const access = await requireProjectAccess(eff, id)
-    if (access instanceof NextResponse) return access
+    const auth = await requirePermission(request, 'reports:delete', { projectId: id })
+    if (auth instanceof NextResponse) return auth
 
     const report = await prisma.report.findFirst({
       where: { id: reportId, projectId: id },
@@ -72,9 +80,17 @@ export async function DELETE(_request: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Report not found' }, { status: 404 })
     }
 
-    // Delete file from disk
-    if (existsSync(report.filePath)) {
-      unlinkSync(report.filePath)
+    // A report imported before each one got its own file can share it with
+    // another project's report: the file goes only with the last row naming it.
+    const sharers = await prisma.report.count({
+      where: { filePath: report.filePath, NOT: { id: report.id } },
+    })
+    if (sharers === 0) {
+      try {
+        await unlink(report.filePath)
+      } catch (err) {
+        if (!isMissing(err)) throw err
+      }
     }
 
     // Delete DB row
@@ -82,10 +98,6 @@ export async function DELETE(_request: NextRequest, { params }: RouteParams) {
 
     return new Response(null, { status: 204 })
   } catch (error) {
-    console.error('Delete report failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Delete failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Delete failed', { log: 'Delete report failed' })
   }
 }

@@ -5,6 +5,7 @@
 # Core dependencies
 python-whois==0.9.6          # WHOIS lookups
 dnspython==2.8.0             # DNS resolution
+publicsuffixlist==1.1.0.20261010  # Public Suffix List; bump with webapp's tldts (README.DEV.md 5.8); wheel sha256 c92763e6b3982c850e9047eb95aa864753ec533f761b18bae4d04226d5e12f1d
 requests>=2.31.0             # HTTP requests
 urllib3>=2.0.0               # HTTP library
 
@@ -42,8 +43,6 @@ mmh3>=4.1.0                  # MurmurHash3, used by ai_signal_catalog favicon lo
 PyYAML>=6.0                  # Parse vendored Julius probe-pack YAML (probe_pack_engine); MIT
 mcp>=1.27.0                  # Official Model Context Protocol SDK (initialize + tools/list); MIT
 yara-python>=4.5.0          # Static MCP tool-poisoning rules (deterministic, no-LLM); Apache-2.0
-prance>=23.6.21.0           # OpenAPI/Swagger $ref-resolving parser; MIT
-openapi-spec-validator>=0.7.1,<0.8  # prance validation backend (OpenAPI 2.0/3.0/3.1); Apache-2.0. Pinned <0.8 to match prance's osv extra (~=0.7.1); newer osv breaks prance's validator import.
 jq>=1.6.0                    # jq.py — Julius models.extract expressions; BSD-2 (bundles libjq)
 
 # Test toolchain (baked so `redamon.sh test` needs no runtime install).

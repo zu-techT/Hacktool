@@ -16,139 +16,135 @@ ONE BaseURL per service, MANY Endpoints per BaseURL.
 """
 import json
 import hashlib
+import ipaddress
+import re
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs
 
 from graph_db.cpe_resolver import _is_ip_address
-
-
-#: Every relationship type a Technology node can carry, and which way it points
-#: relative to the Technology. Used when a versioned detection absorbs a
-#: versionless twin: each is re-parented before the twin is removed.
-#:
-#: USES_TECHNOLOGY    (Endpoint|Service|Port|IP) -> Technology
-#: HAS_TECHNOLOGY     (Port|IP|Parameter)        -> Technology
-#: HAS_KNOWN_CVE      Technology -> CVE
-#: HAS_VULNERABILITY  Technology -> Vulnerability   (GVM)
-_TECH_TWIN_RELATIONSHIPS = (
-    ("USES_TECHNOLOGY", "in"),
-    ("HAS_TECHNOLOGY", "in"),
-    ("HAS_KNOWN_CVE", "out"),
-    ("HAS_VULNERABILITY", "out"),
+from graph_db.mixins.recon.scope import org_for_scan_root
+from graph_db.cert_key import build_cert_key
+from graph_db.schema import NON_RECON_SOURCES
+from graph_db.technology_identity import (  # noqa: F401  re-exported for callers
+    TECH_RELATIONSHIPS as _TECH_TWIN_RELATIONSHIPS,
+    resolve_tech_name,
+    resolve_tech_version,
+    tech_name_key,
 )
+from graph_db.endpoint_paths import split_url
 
 
-def resolve_tech_version(session, name: str, version: str,
-                         user_id: str, project_id: str) -> str:
-    """Return the version to MERGE a Technology node on, collapsing duplicates.
+#: A root page whose exact body this many distinct BaseURLs serve (200 or 403)
+#: is one shared deny or parking page, not each host's own content.
+SHARED_BODY_MIN_BASEURLS = 3
 
-    Technology identity is ``(name, version, user_id, project_id)`` and a
-    versionless detection is stored with ``version: ''`` (Neo4j cannot MERGE on
-    null, so the empty string is the sentinel). Two detectors disagreeing about
-    whether they can read a version therefore produced TWO nodes for the same
-    technology - observed live as React ``18.2.0`` (httpx) alongside React ``''``
-    (wappalyzer). That inflates technology counts, splits the graph view, and
-    can hide a version from version-based matching.
+#: Appended to a Technology MERGE: adds `$detector` to the comma-joined
+#: `detected_by` instead of overwriting it. clear_recon_data spares a Technology
+#: only while `gvm` is listed, so an overwrite let the next full recon delete a
+#: GVM-tagged node with its vulnerabilities. `gvm` stays last, as
+#: absorb_technology keeps it, because clear_gvm_data deletes an exact 'gvm' and
+#: strips only a ',gvm'.
+_ADD_DETECTOR = """
+    WITH t, [s IN split(coalesce(t.detected_by, '') + ',' + $detector, ',')
+             WHERE trim(s) <> '' | trim(s)] AS parts
+    WITH t, reduce(acc = [], s IN parts | CASE WHEN s IN acc THEN acc ELSE acc + s END) AS seen
+    SET t.detected_by = reduce(out = '', s IN [d IN seen WHERE d <> 'gvm'] + [d IN seen WHERE d = 'gvm'] |
+                               CASE WHEN out = '' THEN s ELSE out + ',' + s END)
+"""
 
-    Both directions are handled:
-      - a versionless detection arrives and a versioned node already exists
-        -> reuse the versioned node, do not create the '' twin
-      - a versioned detection arrives and a versionless node exists
-        -> absorb it: move its USES_TECHNOLOGY edges onto the versioned node
-           and delete the twin
 
-    Returns the version string the caller should MERGE on.
+def _asn_label(value) -> str | None:
+    """httpx -asn reports {"as_number": "AS13335", ...}. Stored as the "AS<n>"
+    string Netlas and FOFA write: Neo4j rejects a map property, which would drop
+    the whole Endpoint write."""
+    if isinstance(value, dict):
+        value = value.get("as_number")
+    match = re.search(r"\d+", str(value or ""))
+    return f"AS{match.group(0)}" if match else None
+
+
+def _ip_key(value) -> str:
+    try:
+        return ipaddress.ip_address(str(value).strip().strip("[]")).compressed
+    except ValueError:
+        return str(value or "").strip().lower()
+
+
+def _host_key(value) -> str:
+    return str(value or "").strip().lower().rstrip(".")
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _answer_addresses(recon_data: dict):
+    """Return ``(host, port, reported_ip) -> [address, ...]``: the addresses an
+    httpx answer on host:port is written under (Port, Service, SERVES_URL).
+
+    For a name with several addresses httpx's address is not the one it
+    connected to. Measured on httpx v1.12: `host` is the name, so the parser
+    falls back to `a[0]`, the first resolved address; `host_ip` is kept per
+    name and a concurrent probe of the name's other port overwrites it; and
+    when the first address refuses the port httpx connects to the next one
+    and still names the first. In a domain run the port scan's details name
+    the address each port is open on (S-20): when the port is open on other
+    addresses of the name and not on the reported one, the answer goes to
+    those. The reported address stays when it has the port, when no address
+    has it in the port data, when the details name no address, when the run
+    does not know it as one of the name's, and in IP mode.
     """
-    if version:
-        # Absorb an existing versionless twin into this versioned node.
-        #
-        # Every relationship moves, not just USES_TECHNOLOGY. The original
-        # re-parented that one type and then DETACH DELETEd, so a twin that had
-        # already collected `(Port|IP)-[:HAS_TECHNOLOGY]->`, `-[:HAS_KNOWN_CVE]->`
-        # or GVM's `-[:HAS_VULNERABILITY]->` lost them silently - and the port
-        # scan, which reports versionless services, usually runs BEFORE the HTTP
-        # probe that supplies a version, so the twin normally HAS those edges.
-        session.run(
-            """
-            MERGE (new:Technology {name: $name, version: $version,
-                                   user_id: $uid, project_id: $pid})
-            SET new.updated_at = datetime()
-            """,
-            name=name, version=version, uid=user_id, pid=project_id,
-        )
-        for rel, direction in _TECH_TWIN_RELATIONSHIPS:
-            if direction == "in":
-                existing, moved = f"(other)-[r:`{rel}`]->(old)", f"(other)-[:`{rel}`]->(new)"
-            else:
-                existing, moved = f"(old)-[r:`{rel}`]->(other)", f"(new)-[:`{rel}`]->(other)"
-            # DELETE r is not optional: re-creating the edge on `new` without
-            # dropping it from `old` leaves the twin holding a relationship, and
-            # the zero-degree guard below then refuses to remove it forever.
-            session.run(
-                f"""
-                MATCH (old:Technology {{name: $name, version: '',
-                                       user_id: $uid, project_id: $pid}})
-                MATCH (new:Technology {{name: $name, version: $version,
-                                       user_id: $uid, project_id: $pid}})
-                WITH old, new
-                MATCH {existing}
-                MERGE {moved}
-                DELETE r
-                """,
-                name=name, version=version, uid=user_id, pid=project_id,
-            )
+    if _as_dict(recon_data.get("metadata")).get("ip_mode"):
+        return lambda host, port, reported: [reported]
 
-        # Delete the twin only once it holds nothing. A relationship type this
-        # list does not know about would otherwise be destroyed with no trace;
-        # leaving a duplicate node behind is the far cheaper failure.
-        record = session.run(
-            """
-            MATCH (old:Technology {name: $name, version: '',
-                                   user_id: $uid, project_id: $pid})
-            WHERE NOT (old)--()
-            DELETE old
-            RETURN count(old) AS absorbed
-            """,
-            name=name, uid=user_id, pid=project_id,
-        ).single()
-        if record is not None and not record["absorbed"]:
-            leftover = session.run(
-                """
-                MATCH (old:Technology {name: $name, version: '',
-                                       user_id: $uid, project_id: $pid})-[r]-()
-                RETURN collect(DISTINCT type(r)) AS types
-                """,
-                name=name, uid=user_id, pid=project_id,
-            ).single()
-            if leftover and leftover["types"]:
-                print(f"[!][graph-db] versionless {name} twin kept: unmoved "
-                      f"relationship type(s) {leftover['types']} - add them to "
-                      f"_TECH_TWIN_RELATIONSHIPS")
-        return version
+    open_on: dict = {}
+    known: dict = {}
+    by_host = _as_dict(_as_dict(recon_data.get("port_scan")).get("by_host"))
+    for name, entry in by_host.items():
+        details = [d for d in _as_dict(entry).get("port_details") or [] if isinstance(d, dict)]
+        if not any(d.get("ip") for d in details):
+            continue
+        host = _host_key(name)
+        own = entry.get("ip")
+        addresses = known.setdefault(host, set())
+        if own:
+            addresses.add(_ip_key(own))
+        for d in details:
+            address = d.get("ip") or own
+            if not address:
+                continue
+            addresses.add(_ip_key(address))
+            if str(d.get("protocol") or "tcp").lower() != "tcp":
+                continue
+            try:
+                port = int(d.get("port"))
+            except (TypeError, ValueError):
+                continue
+            open_on.setdefault((host, port), {}).setdefault(_ip_key(address), address)
 
-    # Versionless detection: prefer an existing versioned node for this name.
-    rec = session.run(
-        """
-        MATCH (t:Technology {name: $name, user_id: $uid, project_id: $pid})
-        WHERE t.version <> ''
-        RETURN t.version AS version
-        ORDER BY t.version DESC
-        LIMIT 1
-        """,
-        name=name, uid=user_id, pid=project_id,
-    ).single()
-    return rec["version"] if rec and rec["version"] else ""
+    dns = _as_dict(recon_data.get("dns"))
+    entries = dict(_as_dict(dns.get("subdomains")))
+    if isinstance(recon_data.get("domain"), str):
+        entries.setdefault(recon_data["domain"], _as_dict(dns.get("domain")))
+    for name, entry in entries.items():
+        host = _host_key(name)
+        if host not in known:
+            continue
+        ips = _as_dict(_as_dict(entry).get("ips"))
+        for address in list(ips.get("ipv4") or []) + list(ips.get("ipv6") or []):
+            if address:
+                known[host].add(_ip_key(address))
 
+    def addresses(host, port, reported):
+        found = open_on.get((_host_key(host), port))
+        if not reported or not found:
+            return [reported]
+        reported_key = _ip_key(reported)
+        if reported_key in found or reported_key not in known.get(_host_key(host), ()):
+            return [reported]
+        return list(found.values())
 
-def _split_url(url: str) -> tuple[str, str]:
-    """Return ``(base_url, path)`` where ``base_url = scheme://host:port``
-    and ``path`` is the URL path (defaults to ``'/'``). Query string and
-    fragment are dropped — Endpoint identity is ``(path, method, baseurl)``
-    per the existing Redamon convention (matches js_recon + vuln_scan mixins)."""
-    parsed = urlparse(url)
-    base_url = f"{parsed.scheme}://{parsed.netloc}"
-    path = parsed.path or "/"
-    return base_url, path
+    return addresses
 
 
 class HttpMixin:
@@ -202,6 +198,7 @@ class HttpMixin:
             by_url = http_probe_data.get("by_url", {})
             wappalyzer = http_probe_data.get("wappalyzer", {})
             all_technologies = wappalyzer.get("all_technologies", {})
+            answer_addresses = _answer_addresses(recon_data)
 
             # Process each URL
             for url, url_info in by_url.items():
@@ -213,7 +210,7 @@ class HttpMixin:
                     # Lap-1 Patch D: split URL into base_url (one per service) and
                     # path (one per Endpoint). MERGE BaseURL as a thin node keyed
                     # by base_url; MERGE Endpoint with all the response data.
-                    base_url, path = _split_url(url)
+                    base_url, path = split_url(url)
 
                     # ---- BaseURL: thin "HTTP service" identity node ----------
                     baseurl_props = {
@@ -255,15 +252,28 @@ class HttpMixin:
                         "cname": url_info.get("cname"),
                         "cdn": url_info.get("cdn"),
                         "is_cdn": url_info.get("is_cdn", False),
-                        "asn": url_info.get("asn"),
+                        "asn": _asn_label(url_info.get("asn")),
                         "favicon_hash": url_info.get("favicon_hash"),
                         "is_live": url_info.get("status_code") is not None,
+                        # status_code is the last hop's (httpx follows redirects).
+                        "final_url": url_info.get("final_url"),
+                        "first_status_code": url_info.get("first_status_code"),
+                        "redirect_chain_codes": url_info.get("redirect_chain_codes"),
+                        "redirected_off_host": url_info.get("redirected_off_host"),
                         "source": "http_probe",
                         # AI surface recon (lap-1 Patch D — moved from BaseURL to Endpoint)
                         "is_ai_framework_detected": url_info.get("is_ai_framework_detected"),
                         "ai_framework_name": url_info.get("ai_framework_name"),
                         "ai_frontend_product_guess": url_info.get("ai_frontend_product_guess"),
+                        # Page type (TypeSafe Jev, the pre-filter where Jev gave no answer).
+                        "page_class": url_info.get("page_class"),
+                        "page_class_confidence": url_info.get("page_class_confidence"),
+                        "page_class_source": url_info.get("page_class_source"),
                     }
+                    # Only when httpx labelled the page: a null here would erase a
+                    # category a crawler wrote in an earlier partial run.
+                    if url_info.get("category"):
+                        endpoint_props["category"] = url_info["category"]
                     body_hash = url_info.get("body_hash", {})
                     if body_hash:
                         endpoint_props["body_sha256"] = body_hash.get("body_sha256")
@@ -279,11 +289,14 @@ class HttpMixin:
                         MERGE (e:Endpoint {path: $path, method: 'GET', baseurl: $base_url, user_id: $user_id, project_id: $project_id})
                         SET e += $props,
                             e.updated_at = datetime()
+                        SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
                         """,
                         path=path, base_url=base_url, user_id=user_id, project_id=project_id, props=endpoint_props
                     )
                     stats.setdefault("endpoints_created", 0)
                     stats["endpoints_created"] += 1
+
+                    self._tag_ip_from_httpx(session, url_info, user_id, project_id, stats)
 
                     # ---- BaseURL -[:HAS_ENDPOINT]-> Endpoint ------------------
                     session.run(
@@ -297,64 +310,124 @@ class HttpMixin:
                     )
                     stats["relationships_created"] += 1
 
-                    # Create Certificate node from TLS data if available
+                    # Certificate from TLS data. Keyed on cert_key (not subject_cn),
+                    # so empty-CN / SAN-only certs are stored and two scanners
+                    # observing the same cert converge on one node.
                     if tls_data and tls_data.get("certificate"):
                         cert_data = tls_data.get("certificate", {})
-                        subject_cn = cert_data.get("subject_cn", "")
-                        
+                        subject_cn = cert_data.get("subject_cn") or ""
+                        issuer_raw = cert_data.get("issuer")
+                        issuer_str = ", ".join(issuer_raw) if isinstance(issuer_raw, list) else issuer_raw
+                        not_before = cert_data.get("not_before")
+                        not_after = cert_data.get("not_after")
+                        fingerprint = cert_data.get("fingerprint_sha256") or cert_data.get("fingerprint")
+                        cert_key = build_cert_key(
+                            fingerprint_sha256=fingerprint, subject_cn=subject_cn,
+                            issuer=issuer_str, not_before=not_before, not_after=not_after,
+                        )
+
+                        def _join(value):
+                            if isinstance(value, list):
+                                return ", ".join(str(v) for v in value if v)
+                            return value
+
+                        cert_props = {
+                            "subject_cn": subject_cn or None,
+                            "subject_dn": cert_data.get("subject_dn"),
+                            "subject_org": _join(cert_data.get("subject_org")),
+                            "issuer": issuer_str,
+                            "issuer_cn": cert_data.get("issuer_cn"),
+                            "issuer_dn": cert_data.get("issuer_dn"),
+                            "issuer_org": _join(cert_data.get("issuer_org")),
+                            "serial": cert_data.get("serial"),
+                            "not_before": not_before,
+                            "not_after": not_after,
+                            "san": cert_data.get("san", []),  # full SAN list as presented
+                            "cipher": tls_data.get("cipher"),
+                            "tls_version": tls_data.get("version"),
+                            # Phase 0.6: httpx already pays ~10 TLS handshakes for
+                            # -jarm (default on) and writes it at the URL level,
+                            # NOT inside tls.certificate -- so reading it from the
+                            # cert dict found nothing and the fingerprint was
+                            # thrown away every scan.
+                            "jarm": (cert_data.get("jarm") or tls_data.get("jarm")
+                                     or url_info.get("jarm")),
+                            # Same verdicts the tlsx writer stores. None means the
+                            # probe predates http_probe keeping them, and the
+                            # filter below drops it, so an unknown never overwrites
+                            # a verdict tlsx already wrote on the converged node.
+                            "expired": cert_data.get("expired"),
+                            "self_signed": cert_data.get("self_signed"),
+                            "mismatched": cert_data.get("mismatched"),
+                            "wildcard": cert_data.get("wildcard"),
+                        }
+                        if fingerprint:
+                            cert_props["fingerprint_sha256"] = fingerprint
+                        # Empty is "this scanner saw nothing", not "the cert has
+                        # nothing". Since re-keying on cert_key makes sources
+                        # converge on ONE node, a `SET c += {san: []}` here would
+                        # erase a SAN list another source already stored.
+                        cert_props = {k: v for k, v in cert_props.items()
+                                      if v is not None and v != "" and v != []}
+
+                        # source is first-writer provenance (ON CREATE); observed_by
+                        # accumulates so a cross-source clear can tell sole vs shared.
+                        session.run(
+                            """
+                            MERGE (c:Certificate {cert_key: $cert_key, user_id: $user_id, project_id: $project_id})
+                            ON CREATE SET c.source = 'http_probe'
+                            SET c += $props,
+                                c.observed_by = CASE WHEN 'http_probe' IN coalesce(c.observed_by, [])
+                                                     THEN c.observed_by
+                                                     ELSE coalesce(c.observed_by, []) + 'http_probe' END,
+                                c.updated_at = datetime()
+                            """,
+                            cert_key=cert_key, user_id=user_id, project_id=project_id, props=cert_props
+                        )
+                        stats["certificates_created"] += 1
+
+                        # Reconcile a pre-migration 'legacy:'-keyed duplicate of THIS
+                        # cert. Scoped to recon-owned rows: matching on subject_cn
+                        # alone deleted a GVM certificate that merely shared a
+                        # common name, which is the cross-source data loss Phase
+                        # 0.3 exists to prevent.
                         if subject_cn:
-                            # Build certificate properties
-                            cert_props = {
-                                "subject_cn": subject_cn,
-                                "user_id": user_id,
-                                "project_id": project_id,
-                                "issuer": ", ".join(cert_data.get("issuer", [])) if isinstance(cert_data.get("issuer"), list) else cert_data.get("issuer"),
-                                "not_before": cert_data.get("not_before"),
-                                "not_after": cert_data.get("not_after"),
-                                "san": cert_data.get("san", []),  # Subject Alternative Names as list
-                                "cipher": tls_data.get("cipher"),
-                                "tls_version": tls_data.get("version"),
-                                "source": "http_probe"
-                            }
-                            
-                            # Remove None values
-                            cert_props = {k: v for k, v in cert_props.items() if v is not None}
-                            
-                            # Create Certificate node (unique by subject_cn + project_id)
                             session.run(
                                 """
-                                MERGE (c:Certificate {subject_cn: $subject_cn, user_id: $user_id, project_id: $project_id})
-                                SET c += $props,
-                                    c.updated_at = datetime()
+                                MATCH (old:Certificate {subject_cn: $subject_cn, user_id: $user_id, project_id: $project_id})
+                                WHERE old.cert_key STARTS WITH 'legacy:'
+                                  AND NOT coalesce(old.source, '') IN $non_recon
+                                DETACH DELETE old
                                 """,
-                                subject_cn=subject_cn, user_id=user_id, project_id=project_id, props=cert_props
+                                subject_cn=subject_cn, user_id=user_id, project_id=project_id,
+                                non_recon=list(NON_RECON_SOURCES)
                             )
-                            stats["certificates_created"] += 1
-                            
-                            # Create relationship: Endpoint -[:HAS_CERTIFICATE]-> Certificate
-                            # (Patch D: certificates are observed per-path-response, attach to Endpoint)
-                            session.run(
-                                """
-                                MATCH (e:Endpoint {path: $path, method: 'GET', baseurl: $base_url, user_id: $user_id, project_id: $project_id})
-                                MATCH (c:Certificate {subject_cn: $subject_cn, user_id: $user_id, project_id: $project_id})
-                                MERGE (e)-[:HAS_CERTIFICATE]->(c)
-                                """,
-                                path=path, base_url=base_url, subject_cn=subject_cn,
-                                project_id=project_id, user_id=user_id
-                            )
-                            stats["relationships_created"] += 1
+
+                        # BaseURL -[:HAS_CERTIFICATE]-> Certificate: the documented
+                        # anchor (a cert is presented per host:port, not per path).
+                        session.run(
+                            """
+                            MATCH (u:BaseURL {url: $base_url, user_id: $user_id, project_id: $project_id})
+                            MATCH (c:Certificate {cert_key: $cert_key, user_id: $user_id, project_id: $project_id})
+                            MERGE (u)-[:HAS_CERTIFICATE]->(c)
+                            """,
+                            base_url=base_url, cert_key=cert_key,
+                            project_id=project_id, user_id=user_id
+                        )
+                        stats["relationships_created"] += 1
 
                     # Create relationship: Service -[:SERVES_URL]-> BaseURL
                     # BaseURLs are served by HTTP/HTTPS services running on ports
                     if host:
-                        resolved_ip = url_info.get("ip")
                         # Extract actual port from URL (e.g., http://example.com:8080)
                         # Only use default ports (80/443) if no explicit port in URL
                         parsed_url = urlparse(url)
                         port_number = parsed_url.port or (443 if scheme == "https" else 80)
                         default_service_name = "https" if scheme == "https" else "http"
 
-                        if resolved_ip:
+                        for resolved_ip in answer_addresses(host, port_number, url_info.get("ip")):
+                            if not resolved_ip:
+                                continue
                             # Check if a service already exists for this port/IP (from port scan)
                             # If so, reuse it instead of creating a duplicate with different name
                             existing_service = session.run(
@@ -395,11 +468,13 @@ class HttpMixin:
                             )
                             stats["relationships_created"] += 1
 
-                            # Also ensure Port node exists and is connected to Service
+                            # Also ensure Port node exists and is connected to Service.
+                            # httpx got an answer on it: an active hit, so a port
+                            # only a passive provider had reported is one no more.
                             session.run(
                                 """
                                 MERGE (p:Port {number: $port_number, protocol: 'tcp', ip_address: $ip_addr, user_id: $user_id, project_id: $project_id})
-                                SET p.state = 'open',
+                                SET p.state = 'open', p.passive_only = false,
                                     p.updated_at = datetime()
                                 WITH p
                                 MATCH (svc:Service {name: $service_name, port_number: $port_number, ip_address: $ip_addr, user_id: $user_id, project_id: $project_id})
@@ -448,16 +523,18 @@ class HttpMixin:
                                 "version": tech_version,
                                 "categories": categories,
                                 "confidence": confidence,
-                                "detected_by": "httpx"
                             }
 
                             # Remove None values
                             tech_props = {k: v for k, v in tech_props.items() if v is not None}
 
-                            # Collapse a versionless/versioned twin of the same
-                            # technology onto one node before merging.
+                            # Land on the node another detector already wrote,
+                            # whatever its spelling or version presence.
+                            tech_name = resolve_tech_name(
+                                session, tech_name, user_id, project_id)
                             tech_version = resolve_tech_version(
                                 session, tech_name, tech_version, user_id, project_id)
+                            tech_props["name"] = tech_name
                             tech_props["version"] = tech_version
 
                             # Create Technology node (unique by name + version + tenant)
@@ -467,22 +544,23 @@ class HttpMixin:
                                     MERGE (t:Technology {name: $name, version: $version, user_id: $user_id, project_id: $project_id})
                                     SET t += $props,
                                         t.updated_at = datetime()
-                                    """,
+                                    """ + _ADD_DETECTOR,
                                     name=tech_name, version=tech_version, props=tech_props,
+                                    detector="httpx",
                                     user_id=user_id, project_id=project_id
                                 )
-                                processed_techs.add((tech_name, tech_version))
+                                processed_techs.add((tech_name_key(tech_name), tech_version))
                             else:
                                 session.run(
                                     """
                                     MERGE (t:Technology {name: $name, version: '', user_id: $user_id, project_id: $project_id})
                                     ON CREATE SET t += $props, t.updated_at = datetime()
                                     ON MATCH SET t.updated_at = datetime()
-                                    """,
-                                    name=tech_name, props=tech_props,
+                                    """ + _ADD_DETECTOR,
+                                    name=tech_name, props=tech_props, detector="httpx",
                                     user_id=user_id, project_id=project_id
                                 )
-                                processed_techs.add((tech_name, None))
+                                processed_techs.add((tech_name_key(tech_name), None))
                             stats["technologies_created"] += 1
 
                             # Create relationship: Endpoint -[:USES_TECHNOLOGY]-> Technology
@@ -534,14 +612,19 @@ class HttpMixin:
                             ai_detected_by = "httpx-ai-header"
 
                         try:
+                            # MERGE on the version too: a MERGE without it creates
+                            # a NULL-version node the uniqueness constraint ignores.
+                            ai_tech = resolve_tech_name(session, ai_name, user_id, project_id)
+                            ai_version = resolve_tech_version(
+                                session, ai_tech, "", user_id, project_id)
                             session.run(
                                 """
-                                MERGE (t:Technology {name: $name, user_id: $user_id, project_id: $project_id})
+                                MERGE (t:Technology {name: $name, version: $version, user_id: $user_id, project_id: $project_id})
                                 SET t.category = $category,
                                     t.source = 'ai-surface-recon',
                                     t.updated_at = datetime()
                                 """,
-                                name=ai_name, category=ai_category,
+                                name=ai_tech, version=ai_version, category=ai_category,
                                 user_id=user_id, project_id=project_id,
                             )
                             stats.setdefault("ai_technologies_created", 0)
@@ -550,12 +633,13 @@ class HttpMixin:
                             session.run(
                                 """
                                 MATCH (e:Endpoint {path: $path, method: 'GET', baseurl: $base_url, user_id: $user_id, project_id: $project_id})
-                                MATCH (t:Technology {name: $name, user_id: $user_id, project_id: $project_id})
+                                MATCH (t:Technology {name: $name, version: $version, user_id: $user_id, project_id: $project_id})
                                 MERGE (e)-[r:USES_TECHNOLOGY]->(t)
                                 SET r.detected_by = $detected_by,
                                     r.confidence = coalesce(r.confidence, 100)
                                 """,
-                                path=path, base_url=base_url, name=ai_name, detected_by=ai_detected_by,
+                                path=path, base_url=base_url, name=ai_tech, version=ai_version,
+                                detected_by=ai_detected_by,
                                 user_id=user_id, project_id=project_id,
                             )
                             stats["relationships_created"] += 1
@@ -575,11 +659,12 @@ class HttpMixin:
                             tech_name = wap_tech.get("name", "")
                             tech_version = wap_tech.get("version")  # Can be None
 
-                            # Skip if already processed from httpx
-                            if (tech_name, tech_version) in processed_techs:
+                            # Skip if already processed from httpx. Case-blind:
+                            # the two spell some products differently.
+                            if (tech_name_key(tech_name), tech_version) in processed_techs:
                                 continue
                             # Also skip if httpx found it without version but wappalyzer has version
-                            if (tech_name, None) in processed_techs:
+                            if (tech_name_key(tech_name), None) in processed_techs:
                                 continue
 
                             categories = wap_tech.get("categories", [])
@@ -592,7 +677,6 @@ class HttpMixin:
                                 "version": tech_version,
                                 "categories": categories,
                                 "confidence": confidence,
-                                "detected_by": "wappalyzer"
                             }
 
                             # Remove None values
@@ -601,8 +685,11 @@ class HttpMixin:
                             # Same twin-collapsing as the httpx path above: the two
                             # detectors disagree on version presence often (React
                             # 18.2.0 from httpx vs bare React from wappalyzer).
+                            tech_name = resolve_tech_name(
+                                session, tech_name, user_id, project_id)
                             tech_version = resolve_tech_version(
                                 session, tech_name, tech_version, user_id, project_id)
+                            tech_props["name"] = tech_name
                             tech_props["version"] = tech_version
 
                             # Create Technology node
@@ -612,8 +699,9 @@ class HttpMixin:
                                     MERGE (t:Technology {name: $name, version: $version, user_id: $user_id, project_id: $project_id})
                                     SET t += $props,
                                         t.updated_at = datetime()
-                                    """,
+                                    """ + _ADD_DETECTOR,
                                     name=tech_name, version=tech_version, props=tech_props,
+                                    detector="wappalyzer",
                                     user_id=user_id, project_id=project_id
                                 )
                             else:
@@ -622,8 +710,8 @@ class HttpMixin:
                                     MERGE (t:Technology {name: $name, version: '', user_id: $user_id, project_id: $project_id})
                                     ON CREATE SET t += $props, t.updated_at = datetime()
                                     ON MATCH SET t.updated_at = datetime()
-                                    """,
-                                    name=tech_name, props=tech_props,
+                                    """ + _ADD_DETECTOR,
+                                    name=tech_name, props=tech_props, detector="wappalyzer",
                                     user_id=user_id, project_id=project_id
                                 )
                             stats["technologies_created"] += 1
@@ -707,6 +795,10 @@ class HttpMixin:
             # Update Domain node with http probe metadata
             metadata = recon_data.get("metadata", {})
             root_domain = metadata.get("root_domain", "")
+            # The flat per-tool stamp goes on the org Domain (§4.11.3): a scan
+            # root below its org has no Domain node of its own.
+            if root_domain:
+                root_domain = metadata.get("org_domain") or org_for_scan_root(root_domain, recon_data)
             summary = http_probe_data.get("summary", {})
 
             if root_domain:
@@ -729,7 +821,13 @@ class HttpMixin:
 
             # --- Update Subdomain nodes with HTTP probe status ---
             by_host = http_probe_data.get("by_host", {})
-            for hostname, host_info in by_host.items():
+            # IP mode probes the IP literal while the Subdomain node carries the
+            # placeholder name minted for that IP ("21.40.250.84" -> "21-40-250-84").
+            # A hostname the run scanned is keyed by its own name, which the map
+            # never holds, so it keeps matching its own Subdomain.
+            ip_to_hostname = (recon_data.get("metadata") or {}).get("ip_to_hostname") or {}
+            for probed_host, host_info in by_host.items():
+                hostname = ip_to_hostname.get(probed_host, probed_host)
                 try:
                     status_codes = host_info.get("status_codes", [])  # already sorted int list
                     live_urls = host_info.get("live_urls", [])
@@ -760,12 +858,9 @@ class HttpMixin:
                 except Exception as e:
                     stats["errors"].append(f"Subdomain status update for {hostname}: {e}")
 
-            # Mark resolved subdomains that got no HTTP response at all as "no_http"
+            # Mark resolved subdomains that got no HTTP response at all as "no_http".
+            # Translated like the loop above, or every live IP-mode host is demoted.
             all_probed_hosts = set(by_host.keys())
-            # IP mode probes the IP literal while the Subdomain node carries the
-            # placeholder name minted for that IP ("21.40.250.84" -> "21-40-250-84"),
-            # so translate before the diff or every live IP-mode host is demoted.
-            ip_to_hostname = (recon_data.get("metadata") or {}).get("ip_to_hostname", {})
             all_probed_hosts |= {ip_to_hostname[h] for h in all_probed_hosts if h in ip_to_hostname}
             all_target_subs = set(recon_data.get("subdomains", []))
             no_response_hosts = all_target_subs - all_probed_hosts
@@ -782,6 +877,8 @@ class HttpMixin:
                     hosts=list(no_response_hosts), user_id=user_id, project_id=project_id
                 )
 
+            self._mark_shared_body_clusters(session, user_id, project_id, stats)
+
             print(f"[+][graph-db] Created {stats['baseurls_created']} BaseURL nodes")
             print(f"[+][graph-db] Created/Updated {stats['services_created']} Service nodes")
             print(f"[+][graph-db] Created {stats['technologies_created']} Technology nodes")
@@ -793,3 +890,75 @@ class HttpMixin:
                 print(f"[!][graph-db] {len(stats['errors'])} errors occurred")
 
         return stats
+
+    @staticmethod
+    def _tag_ip_from_httpx(session, url_info: dict, user_id: str, project_id: str,
+                           stats: dict) -> None:
+        """Carry httpx's CDN and ASN to the resolved IP, which IP attribution reads.
+
+        Only ever adds: is_cdn never goes from true to false, a cdn_name or asn
+        another tool wrote first is kept, and cdn_source is 'httpx' only when no
+        tool had tagged the address. Matches the tenant-scoped IP, never creates
+        one. A failure costs this tag only, never the Endpoint.
+        """
+        ip = url_info.get("ip")
+        is_cdn = bool(url_info.get("is_cdn"))
+        asn = _asn_label(url_info.get("asn"))
+        if not ip or not (is_cdn or asn):
+            return
+        try:
+            session.run(
+                """
+                MATCH (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                WITH i, coalesce(i.is_cdn, false) AS already_tagged
+                SET i.cdn_source = CASE WHEN $is_cdn AND NOT already_tagged THEN 'httpx'
+                                        ELSE i.cdn_source END,
+                    i.is_cdn = CASE WHEN $is_cdn THEN true ELSE i.is_cdn END,
+                    i.cdn_name = coalesce(i.cdn_name, $cdn_name),
+                    i.asn = coalesce(i.asn, $asn)
+                """,
+                ip=ip, is_cdn=is_cdn, cdn_name=(url_info.get("cdn") or None) if is_cdn else None,
+                asn=asn, user_id=user_id, project_id=project_id,
+            )
+        except Exception as e:
+            stats["errors"].append(f"httpx IP tag {ip}: {e}")
+
+    @staticmethod
+    def _mark_shared_body_clusters(session, user_id: str, project_id: str, stats: dict) -> None:
+        """Mark root Endpoints whose body many BaseURLs share (shared_body_cluster).
+
+        Recomputed over the whole project on every http_probe write, full or
+        partial, because a partial run does not recreate Endpoints: an Endpoint
+        whose host now serves its own page loses the mark here. The mark tracks
+        target state, so it moves no `updated_at`.
+        """
+        try:
+            row = session.run(
+                """
+                MATCH (bu:BaseURL {user_id: $user_id, project_id: $project_id})-[:HAS_ENDPOINT]->
+                      (e:Endpoint {user_id: $user_id, project_id: $project_id, path: '/'})
+                WHERE e.body_sha256 IS NOT NULL AND e.status_code IN $statuses
+                WITH e.body_sha256 AS body, collect(DISTINCT bu.url) AS bases, collect(DISTINCT e) AS eps
+                WHERE size(bases) >= $min_bases
+                UNWIND eps AS e
+                SET e.shared_body_cluster = size(bases)
+                RETURN collect(elementId(e)) AS clustered
+                """,
+                user_id=user_id, project_id=project_id, statuses=[200, 403],
+                min_bases=SHARED_BODY_MIN_BASEURLS,
+            ).single()
+            clustered = list((row or {}).get("clustered") or [])
+            session.run(
+                """
+                MATCH (e:Endpoint {user_id: $user_id, project_id: $project_id})
+                WHERE e.shared_body_cluster IS NOT NULL AND NOT elementId(e) IN $clustered
+                REMOVE e.shared_body_cluster
+                """,
+                user_id=user_id, project_id=project_id, clustered=clustered,
+            )
+            stats["shared_body_endpoints"] = len(clustered)
+            if clustered:
+                print(f"[+][graph-db] {len(clustered)} root Endpoint(s) serve a page "
+                      f"{SHARED_BODY_MIN_BASEURLS}+ BaseURLs share (shared_body_cluster)")
+        except Exception as e:
+            stats["errors"].append(f"shared body cluster pass failed: {e}")

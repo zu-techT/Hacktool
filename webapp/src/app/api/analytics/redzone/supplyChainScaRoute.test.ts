@@ -6,6 +6,7 @@
  * @vitest-environment node
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest'
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: vi.fn().mockResolvedValue(null) }))
 
 const runCalls: Array<{ cypher: string; params: Record<string, unknown> }> = []
@@ -301,5 +302,30 @@ describe('supplyChainSca: meta totals', () => {
     // an unchecked package as a behavioural finding.
     expect(body.meta.notAnalysed).toBe(7)
     expect(body.meta.byEcosystem).toHaveLength(2)
+  })
+})
+
+describe('supplyChainSca: Node ID', () => {
+  // Each sheet points at the node its row is about: the finding, the package,
+  // the advisory - never the untenanted CVE reference an MCP lookup can't reach.
+  test('each sheet query projects its own row node id', async () => {
+    setDatasets({})
+    await route.GET(makeRequest('p1'))
+    expect(runCalls[0].cypher).toContain('toString(id(f))')
+    expect(runCalls[1].cypher).toContain('toString(id(p))')
+    expect(runCalls[2].cypher).toContain('toString(id(v))')
+    for (const c of runCalls.slice(0, 3)) expect(c.cypher).toMatch(/AS nodeId\b/)
+  })
+
+  test('maps nodeId on all three sheets, null when absent', async () => {
+    setDatasets({
+      verdicts: [{ nodeId: '101', findingId: 'f1', purl: 'p' }],
+      packages: [{ nodeId: '102', purl: 'p' }],
+      advisories: [{ advisoryId: 'GHSA-1', purl: 'p' }],
+    })
+    const body = await (await route.GET(makeRequest('p1'))).json()
+    expect(body.sheets.verdicts[0].nodeId).toBe('101')
+    expect(body.sheets.packages[0].nodeId).toBe('102')
+    expect(body.sheets.advisories[0].nodeId).toBeNull()
   })
 })

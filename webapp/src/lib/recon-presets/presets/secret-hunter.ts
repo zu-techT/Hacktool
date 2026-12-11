@@ -41,7 +41,7 @@ Bug bounty hunters and red teamers who want to maximize credential and secret di
   environment: 'external',
   parameters: {
     // Pipeline modules
-    scanModules: ['domain_discovery', 'http_probe', 'resource_enum', 'vuln_scan', 'js_recon'],
+    scanModules: ['domain_discovery', 'http_probe', 'resource_enum', 'vuln_scan'],
 
     // Stealth
     stealthMode: false,
@@ -57,6 +57,7 @@ Bug bounty hunters and red teamers who want to maximize credential and secret di
 
     // httpx
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 50,
     httpxTimeout: 15,
     httpxRetries: 2,
@@ -142,6 +143,8 @@ Bug bounty hunters and red teamers who want to maximize credential and secret di
     jsReconConcurrency: 15,
     jsReconValidateKeys: true,
     jsReconValidationTimeout: 10,
+    jsReconTrufflehogEnabled: true,
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
     jsReconExtractEndpoints: true,
     jsReconRegexPatterns: true,
     jsReconSourceMaps: true,
@@ -153,7 +156,6 @@ Bug bounty hunters and red teamers who want to maximize credential and secret di
     jsReconIncludeFrameworkJs: true,
     jsReconIncludeArchivedJs: true,
     jsReconMinConfidence: 'low',
-    jsReconStandaloneCrawlDepth: 3,
 
     // ffuf
     ffufEnabled: true,

@@ -18,11 +18,16 @@ Enriches:
 - gvm_scan output: scans[].unique_cves
 """
 
+import gzip
+import io
 import json
 import os
+import re
+import shutil
+import uuid
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 import requests
 
 # Default settings for MITRE enrichment (used when no settings provided)
@@ -100,18 +105,88 @@ def mark_database_updated(settings: Optional[Dict] = None):
     marker_file.write_text(datetime.now().isoformat())
 
 
+def _atomic_write(dest_path: Path, write: Callable[[Path], None]) -> None:
+    """Let `write` fill a sibling temp file, then os.replace it over dest_path, so
+    a failure never truncates dest.
+
+    The replaced file keeps the old one's mode and owner: these files are
+    tracked in the host checkout that recon/ is bind-mounted from, and a
+    root-owned copy left by the scan container is what redamon.sh warns blocks
+    a future `git pull`.
+
+    The temp name is random, not the pid: every scan container is pid 1 and
+    shares this bind-mounted directory, so two concurrent scans would write the
+    same temp file and one could install the other's half-written copy.
+    """
+    tmp = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        write(tmp)
+        try:
+            st = dest_path.stat()
+            os.chmod(tmp, st.st_mode & 0o7777)
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except OSError:
+            pass  # new file, or not permitted: keep the temp file's defaults
+        os.replace(tmp, dest_path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes(dest_path: Path, data: bytes) -> None:
+    _atomic_write(dest_path, lambda tmp: tmp.write_bytes(data))
+
+
+def _catalog_namespace(root, family: str) -> str:
+    """The namespace a MITRE catalog's root element declares, e.g. http://cwe.mitre.org/cwe-8.
+
+    MITRE puts the schema version in the namespace (CWE 5.0 moved from cwe-7 to cwe-8),
+    and ElementTree matches a namespace exactly, so a hardcoded one finds no element at
+    all and the parse comes back empty instead of failing.
+    """
+    match = re.match(r"\{(http://%s\.mitre\.org/%s-\d+)\}" % (family, family), root.tag)
+    if not match:
+        raise ValueError(f"unexpected {family.upper()} catalog root {root.tag!r}")
+    return match.group(1)
+
+
+_GUNZIP_CHUNK_BYTES = 256 * 1024
+
+
+def _atomic_write_gunzip(dest_path: Path, gz_data: bytes) -> None:
+    """Inflate a gzip payload into dest_path chunk by chunk, atomically.
+
+    A current-year file inflates to ~1 GB and grows daily (CVE-2026), so
+    gzip.decompress would hold the whole of it in the scan container's RAM.
+    """
+    def write(tmp: Path) -> None:
+        with gzip.GzipFile(fileobj=io.BytesIO(gz_data)) as src, open(tmp, "wb") as out:
+            shutil.copyfileobj(src, out, _GUNZIP_CHUNK_BYTES)
+    _atomic_write(dest_path, write)
+
+
 def download_file(url: str, dest_path: Path) -> bool:
     """Download a file from URL to destination path."""
     try:
         print(f"[*][MITRE] Downloading: {dest_path.name}...", end=" ", flush=True)
         response = requests.get(url, timeout=60)
         response.raise_for_status()
-        dest_path.write_bytes(response.content)
+        _atomic_write_bytes(dest_path, response.content)
         print("OK")
         return True
     except Exception as e:
         print(f"[!][MITRE] FAILED ({e})")
         return False
+
+
+def _is_older_than(path: Path, ttl_hours) -> bool:
+    try:
+        mtime = datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return True
+    return (datetime.now() - mtime).total_seconds() / 3600 >= ttl_hours
 
 
 def download_resource_files(db_path: Path) -> bool:
@@ -171,7 +246,7 @@ def download_cwe_metadata(db_path: Path, settings: Optional[Dict] = None) -> boo
 
         # Parse XML
         root = ET.fromstring(xml_content)
-        ns = {'cwe': 'http://cwe.mitre.org/cwe-7'}
+        ns = {'cwe': _catalog_namespace(root, 'cwe')}
 
         def get_text(element, path):
             """Helper to get text from XML path."""
@@ -221,7 +296,10 @@ def download_cwe_metadata(db_path: Path, settings: Optional[Dict] = None) -> boo
                 entry["description"] = desc
 
             # Extended Description
-            ext_desc = get_text(weakness, './/cwe:Extended_Description')
+            # Since CWE 5.0 most extended descriptions are XHTML paragraphs, with no text
+            # of their own on the element, so read every nested text node.
+            ext_el = weakness.find('.//cwe:Extended_Description', ns)
+            ext_desc = " ".join("".join(ext_el.itertext()).split()) if ext_el is not None else None
             if ext_desc:
                 # Truncate if too long
                 if len(ext_desc) > 500:
@@ -306,10 +384,14 @@ def download_cwe_metadata(db_path: Path, settings: Optional[Dict] = None) -> boo
 
             cwe_metadata[cwe_id] = entry
 
-        # Save parsed data
+        if not cwe_metadata:
+            # The catalog is never empty: an empty parse means its format moved, and
+            # writing {} would replace good metadata for every scan until the next refresh.
+            print("[!][MITRE] FAILED (no CWE entries parsed; keeping the current file)")
+            return False
+
         dest_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(dest_file, 'w') as f:
-            json.dump(cwe_metadata, f)
+        _atomic_write_bytes(dest_file, json.dumps(cwe_metadata).encode())
 
         print(f"[+][MITRE] OK ({len(cwe_metadata)} CWEs)")
         return True
@@ -350,7 +432,7 @@ def download_capec_metadata(db_path: Path, settings: Optional[Dict] = None) -> b
 
         # Parse XML
         root = ET.fromstring(response.content)
-        ns = {'capec': 'http://capec.mitre.org/capec-3'}
+        ns = {'capec': _catalog_namespace(root, 'capec')}
 
         def get_text(element, path):
             """Helper to get text from XML path."""
@@ -444,10 +526,12 @@ def download_capec_metadata(db_path: Path, settings: Optional[Dict] = None) -> b
 
             capec_metadata[capec_id] = entry
 
-        # Save parsed data
+        if not capec_metadata:
+            print("[!][MITRE] FAILED (no CAPEC entries parsed; keeping the current file)")
+            return False
+
         dest_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(dest_file, 'w') as f:
-            json.dump(capec_metadata, f)
+        _atomic_write_bytes(dest_file, json.dumps(capec_metadata).encode())
 
         print(f"[+][MITRE] OK ({len(capec_metadata)} CAPECs)")
         return True
@@ -458,11 +542,71 @@ def download_capec_metadata(db_path: Path, settings: Optional[Dict] = None) -> b
 
 
 def download_cve_database_year(db_path: Path, year: int) -> bool:
-    """Download CVE database for a specific year."""
+    """Download CVE database for a specific year, stored as plain CVE-<year>.jsonl.
+
+    Upstream publishes each year gzipped (CVE-<year>.jsonl.gz) and no longer
+    serves the plain file, so the plain URL 404s for every year. The plain URL
+    stays as the fallback in case upstream serves it again.
+    """
     filename = f"CVE-{year}.jsonl"
-    url = f"{CVE2CAPEC_RAW_BASE}/database/{filename}"
     dest = db_path / "database" / filename
-    return download_file(url, dest)
+    gz_url = f"{CVE2CAPEC_RAW_BASE}/database/{filename}.gz"
+    try:
+        print(f"[*][MITRE] Downloading: {filename}.gz...", end=" ", flush=True)
+        response = requests.get(gz_url, timeout=60)
+        response.raise_for_status()
+        _atomic_write_gunzip(dest, response.content)
+        print("OK")
+        return True
+    except Exception as e:
+        print(f"[!][MITRE] gzip copy unavailable ({e}), trying the plain file")
+    return download_file(f"{CVE2CAPEC_RAW_BASE}/database/{filename}", dest)
+
+
+#: Years upstream did not serve, with when that was learned. A missing year
+#: is fetched even within the TTL, so without this one upstream lacks would be
+#: re-requested on every scan; it is retried once per TTL instead.
+_UNAVAILABLE_YEARS_FILE = ".unavailable_years.json"
+
+
+def _unavailable_years(db_path: Path) -> Dict[str, str]:
+    try:
+        data = json.loads((db_path / _UNAVAILABLE_YEARS_FILE).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _recently_unavailable(db_path: Path, year: int, ttl_hours) -> bool:
+    seen = _unavailable_years(db_path).get(str(year))
+    if not seen:
+        return False
+    try:
+        age_hours = (datetime.now() - datetime.fromisoformat(seen)).total_seconds() / 3600
+    except ValueError:
+        return False
+    return age_hours < ttl_hours
+
+
+def _note_year_availability(db_path: Path, year: int, available: bool) -> None:
+    """Remember a year upstream lacked, or forget it once it downloads. Never raises."""
+    try:
+        data = _unavailable_years(db_path)
+        if available:
+            if str(year) not in data:
+                return
+            data.pop(str(year))
+        else:
+            data[str(year)] = datetime.now().isoformat()
+        _atomic_write_bytes(db_path / _UNAVAILABLE_YEARS_FILE, json.dumps(data).encode())
+    except Exception:  # noqa: BLE001 - bookkeeping must never fail the update
+        pass
+
+
+def _fetch_year(db_path: Path, year: int) -> bool:
+    ok = download_cve_database_year(db_path, year)
+    _note_year_availability(db_path, year, ok)
+    return ok
 
 
 def get_needed_years(cve_ids: List[str]) -> set:
@@ -476,7 +620,7 @@ def get_needed_years(cve_ids: List[str]) -> set:
                 year = int(parts[1])
                 if 1999 <= year <= datetime.now().year:
                     years.add(year)
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, AttributeError, TypeError):
             continue
     return years
 
@@ -495,10 +639,25 @@ def update_database(cve_ids: List[str] = None, force: bool = False, settings: Op
     """
     settings = settings or DEFAULT_MITRE_SETTINGS
     db_path = ensure_database_directory(settings)
+    cache_ttl = settings.get('MITRE_CACHE_TTL_HOURS', DEFAULT_MITRE_SETTINGS['MITRE_CACHE_TTL_HOURS'])
+
+    def year_file(year: int) -> Path:
+        return db_path / "database" / f"CVE-{year}.jsonl"
 
     # Check if update is needed
     if not force and is_database_fresh(settings):
-        print("[*][MITRE] Database is up to date (within TTL)")
+        # The TTL marker covers resources and metadata only. A year this run's
+        # CVEs need but the DB has never fetched would otherwise stay missing
+        # for the whole TTL, silently giving those CVEs no CWE/CAPEC.
+        missing = sorted(y for y in get_needed_years(cve_ids or [])
+                         if not year_file(y).exists()
+                         and not _recently_unavailable(db_path, y, cache_ttl))
+        if missing:
+            print(f"[*][MITRE] Database within TTL; fetching missing CVE years: {missing}")
+            for year in missing:
+                _fetch_year(db_path, year)
+        else:
+            print("[*][MITRE] Database is up to date (within TTL)")
         return True
 
     print("\n" + "=" * 60)
@@ -518,22 +677,27 @@ def update_database(cve_ids: List[str] = None, force: bool = False, settings: Op
     # Download official MITRE CAPEC metadata (descriptions, severity, execution flow)
     download_capec_metadata(db_path, settings)
 
-    # Download CVE database files for needed years
+    # Download CVE database files for needed years. A year file a CVE of this
+    # run needs is refreshed once it is older than the TTL: upstream appends new
+    # CVEs to the current year's file daily, and a copy fetched once (or shipped
+    # in the checkout) otherwise never learns them. Without CVE ids nothing is
+    # about to be enriched, so the recent-years backfill only fills gaps rather
+    # than re-fetching ~100 MB per TTL.
     if cve_ids:
-        years = get_needed_years(cve_ids)
-        print(f"[*][MITRE] Downloading CVE database for years: {sorted(years)}")
-        for year in sorted(years):
-            db_file = db_path / "database" / f"CVE-{year}.jsonl"
-            if not db_file.exists() or force:
-                download_cve_database_year(db_path, year)
+        years = sorted(get_needed_years(cve_ids))
+        refresh_stale = True
+        print(f"[*][MITRE] Downloading CVE database for years: {years}")
     else:
         # Download recent years by default (last 10 years)
         current_year = datetime.now().year
+        years = list(range(current_year - 10, current_year + 1))
+        refresh_stale = False
         print(f"[*][MITRE] Downloading CVE database for recent years...")
-        for year in range(current_year - 10, current_year + 1):
-            db_file = db_path / "database" / f"CVE-{year}.jsonl"
-            if not db_file.exists() or force:
-                download_cve_database_year(db_path, year)
+    for year in years:
+        db_file = year_file(year)
+        if (force or not db_file.exists()
+                or (refresh_stale and _is_older_than(db_file, cache_ttl))):
+            _fetch_year(db_path, year)
 
     mark_database_updated(settings)
     print("[+][MITRE] Database update complete")
@@ -557,7 +721,7 @@ class MITREDatabase:
         self.cwe_db: Dict = {}               # cwe_id -> {parent CWEs, related CAPECs}
         self.cwe_metadata: Dict = {}         # cwe_id -> {name, abstraction, mapping}
         self.capec_metadata: Dict = {}       # capec_id -> {description, severity, etc.}
-        self.cve_cache: Dict = {}            # year -> {cve_id -> data}
+        self.cve_cache: Dict = {}            # year -> {cve_id -> byte offset of its line}
         self._loaded = False
 
     def load_resources(self) -> bool:
@@ -594,39 +758,41 @@ class MITREDatabase:
             print(f"[!][MITRE] Error loading resources: {e}")
             return False
 
-    def load_cve_year(self, year: int) -> Dict:
-        """Load CVE data for a specific year."""
+    def _cve_file(self, year: int) -> Path:
+        return self.db_path / "database" / f"CVE-{year}.jsonl"
+
+    def index_cve_year(self, year: int) -> Dict[str, int]:
+        """CVE ID -> byte offset of its line in the year file, built in one pass.
+
+        Upstream year files run to ~1 GB (CVE-2026), and parsing one into a dict
+        takes 5-8x its size in RAM, more than a scan container has. A run
+        enriches a handful of CVEs, so only the offsets are kept and
+        get_cve_data parses just the lines it is asked for.
+        """
         if year in self.cve_cache:
             return self.cve_cache[year]
 
-        cve_file = self.db_path / "database" / f"CVE-{year}.jsonl"
+        cve_file = self._cve_file(year)
         if not cve_file.exists():
             print(f"[!][MITRE] CVE database for {year} not found")
             return {}
 
-        year_data = {}
+        index: Dict[str, int] = {}
         try:
-            with open(cve_file, 'r') as f:
+            with open(cve_file, 'rb') as f:
+                offset = 0
                 for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            entry = json.loads(line)
-                            # Format is {"CVE-XXXX-YYYY": {"CWE": [...], "CAPEC": [...], "TECHNIQUES": [...]}}
-                            # The CVE ID is the key, not a field value
-                            for cve_id, cve_data in entry.items():
-                                if cve_id.upper().startswith("CVE-"):
-                                    year_data[cve_id.upper()] = cve_data
-                        except json.JSONDecodeError:
-                            continue
+                    for cve_id in _line_cve_ids(line):
+                        index[cve_id] = offset
+                    offset += len(line)
 
-            self.cve_cache[year] = year_data
-            print(f"[*][MITRE] Loaded {len(year_data)} CVEs from {year}")
+            self.cve_cache[year] = index
+            print(f"[*][MITRE] Loaded {len(index)} CVEs from {year}")
 
         except Exception as e:
             print(f"[!][MITRE] Error loading {year}: {e}")
 
-        return year_data
+        return index
 
     def get_cve_data(self, cve_id: str) -> Optional[Dict]:
         """Get data for a specific CVE ID."""
@@ -639,9 +805,38 @@ class MITREDatabase:
         except (ValueError, IndexError):
             return None
 
-        # Load year data if not cached
-        year_data = self.load_cve_year(year)
-        return year_data.get(cve_id)
+        offset = self.index_cve_year(year).get(cve_id)
+        if offset is None:
+            return None
+        try:
+            with open(self._cve_file(year), 'rb') as f:
+                f.seek(offset)
+                entry = json.loads(f.readline())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(entry, dict):
+            return None
+        # Matching the key again also refuses a line from a file replaced since indexing.
+        return next((data for key, data in entry.items() if key.upper() == cve_id), None)
+
+
+#: A year-file line's key, read without parsing the line. Upstream writes one CVE
+#: per line: {"CVE-2026-0544": {"CWE": [...], "CAPEC": [...], "TECHNIQUES": [...]}}.
+_LINE_CVE_KEY = re.compile(rb'\s*\{\s*"(CVE-\d+-\d+)"\s*:', re.IGNORECASE)
+
+
+def _line_cve_ids(line: bytes) -> List[str]:
+    """The CVE IDs a year-file line holds, upper-cased; [] for a blank or bad line."""
+    m = _LINE_CVE_KEY.match(line)
+    if m:
+        return [m.group(1).decode().upper()]
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return []
+    if not isinstance(entry, dict):
+        return []
+    return [key.upper() for key in entry if key.upper().startswith("CVE-")]
 
 
 # =============================================================================

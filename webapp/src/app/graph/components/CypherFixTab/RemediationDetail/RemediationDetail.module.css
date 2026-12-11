@@ -96,6 +96,15 @@
   font-family: var(--font-mono);
 }
 
+.agentBadge {
+  padding: 2px 8px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-orange-500, #f97316) 15%, transparent);
+  color: var(--color-orange-500, #f97316);
+  font-size: 11px;
+  font-weight: var(--font-semibold);
+}
+
 .detailTitle {
   font-size: var(--text-lg);
   font-weight: var(--font-semibold);
@@ -184,6 +193,21 @@
   font-weight: var(--font-medium);
 }
 
+code.assetName {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.codeMeta {
+  color: var(--text-tertiary);
+}
+
+.codeNote {
+  margin: var(--space-1) 0 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
 .assetUrl,
 .assetIp {
   color: var(--text-tertiary);
@@ -241,6 +265,89 @@
   word-break: break-word;
   max-height: 300px;
   overflow-y: auto;
+}
+
+/* ── Review history ─────────────────────────────────── */
+
+.historySummary {
+  margin: 0 0 var(--space-3) 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.historyFile {
+  margin-bottom: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg-primary);
+}
+
+.historyFile:last-child {
+  margin-bottom: 0;
+}
+
+.historyBlock + .historyBlock {
+  border-top: 1px solid var(--border-default);
+}
+
+.historyBlockBar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1-5) var(--space-3);
+  border-bottom: 1px solid var(--border-default);
+  font-size: 11px;
+  min-width: 0;
+}
+
+.historyStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-weight: var(--font-medium);
+  flex-shrink: 0;
+}
+
+.historyAccepted {
+  color: var(--success, #16a34a);
+}
+
+.historyRejected {
+  color: var(--severity-critical, #dc2626);
+}
+
+.historyPending {
+  color: var(--text-tertiary);
+}
+
+.historyLines {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
+.historyDescription {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.historyOmitted {
+  margin: 0;
+  padding: var(--space-1-5) var(--space-3);
+  border-top: 1px solid var(--border-default);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+/* A whole-file write can run to thousands of lines. */
+.historyDiff {
+  max-height: 320px;
+  overflow: auto;
+  padding: var(--space-1) 0;
 }
 
 /* ── Solution ─────────────────────────────────────────── */

@@ -3,7 +3,7 @@
 import { memo } from 'react'
 import Link from 'next/link'
 import { Code, GitPullRequest, ExternalLink, AlertTriangle, RefreshCw, Settings } from 'lucide-react'
-import type { Remediation } from '@/lib/cypherfix-types'
+import { codefixSupported, remediationTypeLabel, type Remediation } from '@/lib/cypherfix-types'
 import styles from './RemediationDetail.module.css'
 
 interface CodeFixButtonProps {
@@ -40,14 +40,17 @@ export const CodeFixButton = memo(function CodeFixButton({
     )
   }
 
-  // If currently in progress
+  // The run goes on with no tab open, so it can be opened again: a review may be waiting.
   if (remediation.status === 'in_progress') {
     return (
       <div className={styles.codeFixArea}>
-        <button className={styles.codeFixBtn} disabled>
+        <button className={styles.codeFixBtn} onClick={() => onStartCodeFix(remediation.id)}>
           <Code size={16} />
-          CodeFix in Progress...
+          Open the running CodeFix
         </button>
+        <p className={styles.codeFixHint}>
+          The fix keeps running after you close the tab. A change waiting for your review waits up to 30 minutes.
+        </p>
       </div>
     )
   }
@@ -77,13 +80,11 @@ export const CodeFixButton = memo(function CodeFixButton({
     )
   }
 
-  // Only secret_rotation and infrastructure require manual intervention
-  const agentSupportedTypes = ['code_fix', 'dependency_update', 'config_change']
-  if (!agentSupportedTypes.includes(remediation.remediationType)) {
+  if (!codefixSupported(remediation.remediationType)) {
     return (
       <div className={styles.codeFixArea}>
         <p className={styles.noCodeFix}>
-          This remediation type ({remediation.remediationType}) requires manual intervention.
+          This remediation type ({remediationTypeLabel(remediation.remediationType)}) requires manual intervention.
         </p>
       </div>
     )

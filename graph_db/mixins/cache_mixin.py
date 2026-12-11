@@ -24,8 +24,32 @@ KNOWN_FINDING_KEYS = frozenset({
 
 KNOWN_EVIDENCE_KEYS = frozenset({
     "baseline_hash", "poisoned_hash", "clean_validation_hash", "poc_link",
-    "curl_verify", "canary", "differential_change",
+    "curl_verify", "canary", "differential_change", "clean_cache_state",
+    "baseline_stable", "control_check", "xss_context",
 })
+
+# Only the Confirmed tier is a confirmation; the description must not say more than
+# the tier does.
+_TIER_VERDICT = {"Confirmed": "confirmed", "Strong": "likely", "Tentative": "possible"}
+
+
+def cache_vuln_id(user_id: str, project_id: str, technique: str, endpoint_url: str,
+                  vector: str) -> str:
+    """The Vulnerability id of one cache finding: tenant, technique, URL path and vector.
+
+    Vulnerability.id is globally unique, so the tenant is part of it. Every input
+    must be the same on every run that finds the same problem: the MERGE dedupes
+    re-scans on it, and a person's mute, verdict and fix item hang off it. A
+    per-run token (a cache buster, the deception plant's marker) belongs in the
+    evidence, never in `endpoint_url` or the vector. The query string is ignored.
+    """
+    parsed = urlparse(endpoint_url)
+    path = parsed.path or "/"
+    baseurl = f"{parsed.scheme}://{parsed.netloc}"
+    return (
+        f"cache_{user_id}_{project_id}_{technique}_{baseurl}_{path}_{vector}"
+        .replace(":", "_").replace("/", "_").replace(".", "_").replace(" ", "_")
+    )
 
 
 def _check_unknown_keys(obj: dict, known: frozenset, surface: str, identifier: str) -> None:
@@ -83,18 +107,14 @@ class CacheMixin:
                     baseurl = f"{parsed.scheme}://{parsed.netloc}"
                     vector = finding.get("cache_header") or finding.get("cache_param") or "vector"
 
-                    # Tenant-scoped deterministic id (Vulnerability.id is globally
-                    # unique, so encode tenant + endpoint + technique + vector to
-                    # avoid cross-project collisions and to MERGE-dedupe re-scans).
-                    vuln_id = (
-                        f"cache_{user_id}_{project_id}_{technique}_{baseurl}_{path}_{vector}"
-                        .replace(":", "_").replace("/", "_").replace(".", "_").replace(" ", "_")
-                    )
+                    vuln_id = cache_vuln_id(user_id, project_id, technique, endpoint_url, vector)
 
                     evidence = finding.get("evidence", {}) or {}
                     _check_unknown_keys(evidence, KNOWN_EVIDENCE_KEYS, "evidence", endpoint_url)
 
                     impact = finding.get("impact", "unknown")
+                    tier = finding.get("confidence_tier", "Tentative")
+                    mode = finding.get("detection_mode", "reflected")
                     vuln_props = {
                         "id": vuln_id,
                         "vulnerability_id": vuln_id,
@@ -102,9 +122,9 @@ class CacheMixin:
                         "source": "cache_poisoning",
                         "name": f"Web Cache Poisoning via {vector}",
                         "description": (
-                            f"{technique} cache poisoning confirmed on {endpoint_url} "
-                            f"using {vector} (impact: {impact}, "
-                            f"{finding.get('confidence_tier', 'Tentative')})."
+                            f"{technique} cache poisoning {_TIER_VERDICT.get(tier, 'possible')} "
+                            f"on {endpoint_url} using {vector} (impact: {impact}, {tier}, "
+                            f"detected by {mode})."
                         ),
                         "severity": finding.get("severity", "medium"),
                         "cvss_score": finding.get("cvss_score", 5.0),
@@ -168,6 +188,7 @@ class CacheMixin:
                           ON CREATE SET e.source = 'cache_poisoning',
                                         e.created_at = datetime()
                         SET e.updated_at = datetime()
+                        SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
                         MERGE (bu)-[:HAS_ENDPOINT]->(e)
                         MERGE (e)-[:HAS_VULNERABILITY]->(v)
                         MERGE (bu)-[:HAS_VULNERABILITY]->(v)

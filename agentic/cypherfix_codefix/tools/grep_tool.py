@@ -2,14 +2,24 @@
 
 import subprocess
 
+from .repo_paths import RepoPathError, resolve_in_repo
+
 
 async def github_grep(state, pattern: str, path: str = ".", glob: str = None,
                       type: str = None, output_mode: str = "files_with_matches",
                       context: int = 0, case_insensitive: bool = False,
                       multiline: bool = False, head_limit: int = 50) -> str:
     """Search file contents using ripgrep."""
-    repo_path = state.repo_path
-    cmd = ["rg", pattern]
+    try:
+        target = resolve_in_repo(state.repo_path, path)
+    except RepoPathError as exc:
+        return f"Error: {exc}"
+
+    repo_path = target.parent if target.is_file() else target
+    # The pattern is the model's text. Passed bare, a pattern such as `--pre=sh`
+    # was read as an option and ran a program on every file searched, so it only
+    # ever travels behind -e, and the path behind --.
+    cmd = ["rg", "-e", pattern]
 
     if output_mode == "files_with_matches":
         cmd.append("-l")
@@ -29,8 +39,7 @@ async def github_grep(state, pattern: str, path: str = ".", glob: str = None,
     if output_mode == "content":
         cmd.append("-n")
 
-    cmd.extend(["--max-count", "1000"])
-    cmd.append(str(repo_path / path))
+    cmd.extend(["--max-count", "1000", "--", str(target)])
 
     try:
         result = subprocess.run(

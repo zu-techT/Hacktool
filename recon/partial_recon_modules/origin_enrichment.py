@@ -11,20 +11,40 @@ Results merge into the graph via `update_graph_from_origin_discovery`.
 import os
 
 from recon.partial_recon_modules.helpers import (
+    typed_host_ok,
     _is_valid_hostname,
     _resolve_hostname,
     _should_include_root_domain,
+    host_in_roots,
+    ip_mode_recon,
+    partial_settings,
+    root_for_host,
+    scope_roots,
 )
-from recon.partial_recon_modules.graph_builders import _build_vuln_scan_data_from_graph
+from recon.partial_recon_modules.graph_builders import (
+    FORWARD_DNS,
+    _GraphScope,
+    _build_vuln_scan_data_from_graph,
+    attach_graph_ownership,
+)
+from recon.main_recon_modules.origin_discovery import _is_edge_cdn_label
 
 
-def _inject_graph_fronted_hosts(by_url: dict, domain: str, user_id: str, project_id: str) -> None:
+def _inject_graph_fronted_hosts(by_url: dict, roots: list, user_id: str, project_id: str,
+                                domain_groups: list = None) -> None:
     """Mark CDN-fronted Subdomains from the graph as fronted http_probe entries.
 
     Fronted = the host resolves to a CDN IP (i.is_cdn) or one of its Endpoints
     carries is_cdn / a favicon hash (where httpx records the CDN classification).
+    A literal batch group contributes only the hosts it listed, as in the
+    builders: a Subdomain another writer hung under it is not probed.
+
+    Forward DNS only: the IP read here is the host's edge, which a candidate is
+    dropped against, and a Shodan PTR edge names a former origin as often as not.
     """
     from graph_db import Neo4jClient
+
+    scope = _GraphScope(roots, domain_groups, include_root_domain=False)
 
     with Neo4jClient() as client:
         if not client.verify_connection():
@@ -32,24 +52,26 @@ def _inject_graph_fronted_hosts(by_url: dict, domain: str, user_id: str, project
         with client.driver.session() as session:
             result = session.run(
                 """
-                MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
+                MATCH (d:Domain {user_id: $uid, project_id: $pid})
                       -[:HAS_SUBDOMAIN]->(s:Subdomain)
-                WHERE EXISTS { (s)-[:RESOLVES_TO]->(ci:IP) WHERE ci.is_cdn = true }
-                   OR EXISTS { (s)-[:HAS_BASEURL]->(:BaseURL)-[:HAS_ENDPOINT]->(ep:Endpoint)
-                               WHERE ep.is_cdn = true OR ep.favicon_hash IS NOT NULL }
-                OPTIONAL MATCH (s)-[:HAS_BASEURL]->(:BaseURL)-[:HAS_ENDPOINT]->(e:Endpoint)
-                OPTIONAL MATCH (s)-[:RESOLVES_TO]->(i:IP)
-                RETURN s.name AS host,
+                WHERE toLower(d.name) IN $domains
+                  AND (EXISTS { (s)-[r:RESOLVES_TO]->(ci:IP) WHERE ci.is_cdn = true AND """ + FORWARD_DNS + """ }
+                   OR EXISTS { (s)-[:HAS_BASE_URL|HAS_BASEURL]->(:BaseURL)-[:HAS_ENDPOINT]->(ep:Endpoint)
+                               WHERE ep.is_cdn = true OR ep.favicon_hash IS NOT NULL })
+                OPTIONAL MATCH (s)-[:HAS_BASE_URL|HAS_BASEURL]->(:BaseURL)-[:HAS_ENDPOINT]->(e:Endpoint)
+                OPTIONAL MATCH (s)-[r:RESOLVES_TO]->(i:IP) WHERE """ + FORWARD_DNS + """
+                RETURN d.name AS root, s.name AS host,
                        head([x IN collect(DISTINCT e.favicon_hash) WHERE x IS NOT NULL]) AS favicon,
-                       head([x IN collect(DISTINCT e.cdn) WHERE x IS NOT NULL]) AS cdn,
+                       [x IN collect(DISTINCT e.cdn) WHERE x IS NOT NULL]
+                         + [x IN collect(DISTINCT i.cdn_name) WHERE x IS NOT NULL] AS cdns,
                        head(collect(DISTINCT i.address)) AS ip
                 """,
-                domain=domain, uid=user_id, pid=project_id,
+                domains=scope.orgs, uid=user_id, pid=project_id,
             )
             count = 0
             for record in result:
                 host = record["host"]
-                if not host:
+                if not host or not scope.keeps(host, record["root"]):
                     continue
                 url = f"https://{host}"
                 entry = by_url.setdefault(url, {"url": url, "host": host})
@@ -57,8 +79,11 @@ def _inject_graph_fronted_hosts(by_url: dict, domain: str, user_id: str, project
                 entry["is_cdn"] = True
                 if record["favicon"] is not None and entry.get("favicon_hash") in (None, ""):
                     entry["favicon_hash"] = record["favicon"]
-                if record["cdn"] and not entry.get("cdn"):
-                    entry["cdn"] = record["cdn"]
+                if record["cdns"] and not entry.get("cdn"):
+                    # Labels across scans and nodes come unordered: prefer an
+                    # edge CDN over a cloud-hosting label for the same host.
+                    edge = [c for c in record["cdns"] if _is_edge_cdn_label(c)]
+                    entry["cdn"] = (edge or record["cdns"])[0]
                 if record["ip"] and not entry.get("ip"):
                     entry["ip"] = record["ip"]
                 count += 1
@@ -66,22 +91,69 @@ def _inject_graph_fronted_hosts(by_url: dict, domain: str, user_id: str, project
                 print(f"[+][Partial Recon] Loaded {count} CDN-fronted host(s) from the graph")
 
 
+def _load_urlscan_inputs(recon_data: dict, hosts: list, roots: list, user_id: str,
+                         project_id: str, domain_groups: list = None) -> None:
+    """Item 7 in partial recon: the urlscan source's two inputs, from the graph.
+
+    Old addresses come from an earlier URLScan run's
+    `(Subdomain)-[:HISTORICALLY_RESOLVED_TO {source:'urlscan'}]->(IP)`, never
+    from a current RESOLVES_TO, loaded into the `urlscan.entries` shape. The
+    site's files come from JS Recon's `js_file` nodes, inside the run's scope,
+    into `resource_enum.js_urls`. Typed subdomains get the history read too."""
+    from graph_db import Neo4jClient
+    from urllib.parse import urlparse
+
+    hosts = sorted({str(h).lower() for h in hosts or [] if h})
+    scope = _GraphScope(roots, domain_groups, include_root_domain=True)
+    with Neo4jClient() as client:
+        if not client.verify_connection():
+            return
+        with client.driver.session() as session:
+            entries = recon_data.setdefault("urlscan", {}).setdefault("entries", [])
+            if hosts:
+                rows = session.run(
+                    """
+                    MATCH (s:Subdomain {user_id: $uid, project_id: $pid})
+                          -[r:HISTORICALLY_RESOLVED_TO {source: 'urlscan'}]->(i:IP)
+                    WHERE toLower(s.name) IN $hosts
+                    RETURN toLower(s.name) AS host, i.address AS ip, r.last_seen AS last_seen
+                    """, uid=user_id, pid=project_id, hosts=hosts)
+                for r in rows:
+                    if r["ip"]:
+                        entries.append({"domain": r["host"], "ip": r["ip"],
+                                        "scan_time": r["last_seen"] or "", "in_scope": True})
+            rows = session.run(
+                """
+                MATCH (f:JsReconFinding {user_id: $uid, project_id: $pid, finding_type: 'js_file'})
+                WHERE f.source_url STARTS WITH 'http' AND NOT f.source_url CONTAINS '#'
+                RETURN DISTINCT f.source_url AS url
+                """, uid=user_id, pid=project_id)
+            js_urls = recon_data.setdefault("resource_enum", {}).setdefault("js_urls", [])
+            for r in rows:
+                url = r["url"]
+                host = (urlparse(url).hostname or "").lower() if isinstance(url, str) else ""
+                if host and scope.keeps(host) and url not in js_urls:
+                    js_urls.append(url)
+    if entries or js_urls:
+        print(f"[+][Partial Recon] urlscan source: {len(entries)} old address(es), "
+              f"{len(js_urls)} JS file(s) from the graph")
+
+
 def run_origin_discovery(config: dict) -> None:
     from recon.main_recon_modules.origin_discovery import run_origin_discovery_enrichment
-    from recon.project_settings import get_settings
 
-    domain = config["domain"]
+    roots = scope_roots(config)
     user_id = os.environ.get("USER_ID", "")
     project_id = os.environ.get("PROJECT_ID", "")
 
     print(f"[*][Partial Recon] Loading project settings...")
-    settings = get_settings()
+    settings = partial_settings(config)
     # The user explicitly chose to run this tool.
     settings["ORIGIN_DISCOVERY_ENABLED"] = True
 
     print(f"\n{'=' * 50}")
     print(f"[*][Partial Recon] Origin Discovery")
-    print(f"[*][Partial Recon] Domain: {domain}")
+    print(f"[*][Partial Recon] Roots: {', '.join(roots)}")
     print(f"{'=' * 50}\n")
 
     # --- validate the one manual input type: Subdomain (IP is graph-only) ---
@@ -94,7 +166,7 @@ def run_origin_discovery(config: dict) -> None:
         if not _is_valid_hostname(entry):
             print(f"[!][Partial Recon] Skipping invalid hostname: {entry}")
             continue
-        if entry.endswith("." + domain) or entry == domain:
+        if typed_host_ok(entry, roots, config.get("domain_groups")):
             user_subdomains.append(entry)
         else:
             print(f"[!][Partial Recon] Skipping out-of-scope subdomain: {entry}")
@@ -107,23 +179,27 @@ def run_origin_discovery(config: dict) -> None:
     if include_graph:
         print(f"[*][Partial Recon] Querying graph for CDN-fronted hosts...")
         recon_data = _build_vuln_scan_data_from_graph(
-            domain, user_id, project_id,
+            roots, user_id, project_id,
             include_root_domain=_should_include_root_domain(settings),
+            domain_groups=config.get("domain_groups"),
         )
     else:
         print(f"[*][Partial Recon] Skipping graph targets (user opted out)")
         # Stamp the apex-scope flag identically to the full pipeline even on the
         # graph-off branch, so a manually-entered apex is scoped correctly.
-        recon_data = {
-            "domain": domain,
+        recon_data = ip_mode_recon({
+            "domain": roots[0] if roots else "",
+            "domains": roots,
             "subdomains": [],
             "dns": {"domain": {"ips": {"ipv4": [], "ipv6": []}, "has_records": False}, "subdomains": {}},
             "metadata": {"include_root_domain": _should_include_root_domain(settings)},
             "http_probe": {"by_url": {}},
             "port_scan": {"by_ip": {}},
-        }
+        }, settings)
 
     recon_data.setdefault("http_probe", {}).setdefault("by_url", {})
+    # A candidate the graph's IP attribution tagged shared_edge is never an origin.
+    attach_graph_ownership(recon_data, user_id, project_id)
 
     # The reused graph builder reconstructs http_probe.by_url from BaseURL nodes,
     # but is_cdn/favicon_hash live on the Endpoint node — so it never flags a host
@@ -132,7 +208,8 @@ def run_origin_discovery(config: dict) -> None:
     # the modal's fronted_count guard matches the tool's behavior. Never-raise.
     if include_graph:
         try:
-            _inject_graph_fronted_hosts(recon_data["http_probe"]["by_url"], domain, user_id, project_id)
+            _inject_graph_fronted_hosts(recon_data["http_probe"]["by_url"], roots, user_id, project_id,
+                                        domain_groups=config.get("domain_groups"))
         except Exception as e:
             print(f"[!][Partial Recon] Could not load fronted hosts from graph: {e}")
 
@@ -147,6 +224,7 @@ def run_origin_discovery(config: dict) -> None:
         entry = recon_data["http_probe"]["by_url"].setdefault(url, {"url": url, "host": sub})
         entry["host"] = sub
         entry["is_cdn"] = True
+        entry["user_fronted"] = True
         if edge_ip and not entry.get("ip"):
             entry["ip"] = edge_ip
         print(f"[+][Partial Recon] Marked user subdomain as fronted: {sub}"
@@ -156,6 +234,16 @@ def run_origin_discovery(config: dict) -> None:
         1 for v in recon_data["http_probe"]["by_url"].values()
         if isinstance(v, dict) and v.get("is_cdn")
     )
+
+    from recon.main_recon_modules.origin_discovery import _urlscan_source_on
+    if _urlscan_source_on(settings):
+        fronted_hosts = [v.get("host") for v in recon_data["http_probe"]["by_url"].values()
+                         if isinstance(v, dict) and v.get("is_cdn")]
+        try:
+            _load_urlscan_inputs(recon_data, fronted_hosts, roots, user_id, project_id,
+                                 domain_groups=config.get("domain_groups"))
+        except Exception as e:
+            print(f"[!][Partial Recon] Could not load urlscan history from the graph: {e}")
     if not fronted_count:
         print(f"[!][Partial Recon] No CDN-fronted hosts found in the graph and no subdomain entered — "
               f"run an HTTP-probe scan first, or enter a fronted subdomain. Nothing to unmask.")

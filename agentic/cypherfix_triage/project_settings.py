@@ -4,6 +4,9 @@ import httpx
 import logging
 import os
 
+from feature_models import feature_model
+from llm_builder import exact_model_provider
+
 logger = logging.getLogger(__name__)
 
 WEBAPP_API_URL = os.environ.get("WEBAPP_API_URL", "http://webapp:3000")
@@ -24,12 +27,18 @@ async def load_cypherfix_settings(project_id: str) -> dict:
                 "default_branch": project.get("cypherfixDefaultBranch", "main"),
                 "branch_prefix": project.get("cypherfixBranchPrefix", "cypherfix/"),
                 "require_approval": project.get("cypherfixRequireApproval", True),
-                "llm_model": project.get("cypherfixLlmModel", "") or project.get("agentOpenaiModel", ""),
+                # The owner's "Triage review" model, filled in below from their
+                # settings. Never the project's agent model: D1 of Models by feature.
+                "llm_model": "",
                 # Triage classification. Defaults mirror the Prisma @defaults so
                 # a project saved before these fields existed behaves the same.
-                "triageConfidenceThreshold": project.get("triageConfidenceThreshold", 0.7),
-                "triageAutoMute": project.get("triageAutoMute", False),
-                "triageTopNForLlm": project.get("triageTopNForLlm", 40),
+                # How many findings the AI review may look at. 0 means no
+                # review at all, and the board is still fully ranked.
+                "triageReviewBudget": project.get("triageReviewBudget", 150),
+                # The run's log switch and level; agent_context.log_policy_from_settings
+                # turns a malformed value into these same Prisma defaults.
+                "log_enabled": project.get("logTriageEnabled", True),
+                "log_level": project.get("logTriageLevel", "normal"),
             }
 
             # Fetch user LLM providers for key resolution
@@ -54,14 +63,20 @@ async def load_cypherfix_settings(project_id: str) -> dict:
                 except Exception as e2:
                     logger.warning(f"Failed to fetch user providers for cypherfix: {e2}")
 
-            # Resolve custom LLM config if model starts with custom/
+            # A model that could not be READ is not a missing model. Refusing
+            # it as `model_required` would ask the owner to pick a model they
+            # already have, so the orchestrator refuses it as unavailable.
+            settings["settings_unavailable"] = not (
+                "user_settings" in settings and "user_llm_providers" in settings)
+
+            settings["llm_model"] = feature_model(settings.get("user_settings"), "triage")
+
+            # A custom/<id> or instance/<id>/<model> resolves to that exact
+            # provider or to none (setup_llm then refuses it).
             model = settings["llm_model"]
-            if model.startswith("custom/") and settings.get("user_llm_providers"):
-                config_id = model[len("custom/"):]
-                for p in settings["user_llm_providers"]:
-                    if p.get("id") == config_id:
-                        settings["custom_llm_config"] = p
-                        break
+            matched = exact_model_provider(settings.get("user_llm_providers") or [], model)
+            if matched is not None:
+                settings["custom_llm_config"] = matched
 
             return settings
     except Exception as e:

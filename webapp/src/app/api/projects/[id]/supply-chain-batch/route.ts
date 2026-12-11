@@ -1,6 +1,6 @@
 /**
  * Scan Queue Phase 6 - create a supply-chain org batch. Project-scoped, so
- * guardProject runs FIRST. Enumerates the GitHub org's repos and, in ONE
+ * the project check (scan:supply_chain) runs FIRST. Enumerates the GitHub org's repos and, in ONE
  * transaction, writes the batch, its items, and one supply_chain_repo JobQueue row
  * per repo (priority -10, below manual and scheduled). The dispatcher runs them.
  *
@@ -14,13 +14,15 @@
  * Enterprise token is never sent to api.github.com and vice versa.
  */
 import { NextRequest, NextResponse } from 'next/server'
+import { requirePermission } from '@/lib/authz/guards'
 import { Prisma } from '@prisma/client'
 import prisma from '@/lib/prisma'
-import { guardProject } from '@/lib/access'
 import { getEffectiveUser } from '@/lib/session'
 import { settingsFingerprint, envelopeForKind } from '@/lib/jobQueue'
 import { listOwnerRepos, isValidGitRef, GithubEnumError } from '@/lib/github/orgRepos'
 import { parseOwnerTarget, allowedGithubHosts, hostHint, GITHUB_DOT_COM } from '@/lib/github/ownerTarget'
+import { internalError } from '@/lib/routeErrors'
+import { classifyChange, settingsRefusal } from '@/lib/authz/settingsRisk'
 
 export const runtime = 'nodejs'
 
@@ -31,8 +33,8 @@ interface RouteParams {
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { id: projectId } = await params
-    const denied = await guardProject(projectId)
-    if (denied) return denied
+    const auth = await requirePermission(request, 'scan:supply_chain', { projectId })
+    if (auth instanceof NextResponse) return auth
 
     const eff = await getEffectiveUser()
     if (!eff?.userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -67,6 +69,20 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     }
     const { host, owner: org } = target
 
+    // The org is the project's scope (supplyChainOrgName, share: scope): a batch over another org
+    // than the stored one widens it, which only the owner may (OQ-23). The stored org spelled
+    // another way (a URL, another case) is no change.
+    const stored = parseOwnerTarget(project.supplyChainOrgName ?? '', allowed)
+    if (!(stored && stored.host === host && stored.owner.toLowerCase() === org.toLowerCase())) {
+      const refusal = settingsRefusal(classifyChange(
+        { supplyChainOrgName: project.supplyChainOrgName ?? '' }, { supplyChainOrgName: rawTarget }, auth.access,
+      ), auth.permission)
+      if (refusal) {
+        console.warn(`[rbac] settings_refused project=${projectId} user=${eff.userId} keys=supplyChainOrgName`)
+        return NextResponse.json(refusal, { status: 403 })
+      }
+    }
+
     // Credential BY HOST. A GitHub Enterprise PAT must never travel to
     // api.github.com, nor a github.com PAT to an internal server. Optional in
     // both cases: public repos enumerate anonymously.
@@ -89,8 +105,12 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         maxRepos: Math.max(1, project.supplyChainOrgMaxRepos || 50),
       })
     } catch (e) {
-      const status = e instanceof GithubEnumError && e.status ? e.status : 502
-      return NextResponse.json({ error: e instanceof Error ? e.message : 'GitHub enumeration failed' }, { status })
+      // A GithubEnumError's text is ours (token scrubbed) and names GitHub's
+      // refusal; anything else is an unexpected throw whose text stays in the log.
+      if (e instanceof GithubEnumError) {
+        return NextResponse.json({ error: e.message, code: 'github_enum_failed' }, { status: e.status || 502 })
+      }
+      return internalError(e, 'GitHub enumeration failed', { status: 502 })
     }
 
     if (repos.length === 0) {
@@ -159,10 +179,6 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       ok: true, batchId: result.id, totalItems: repos.length, org, host,
     }, { status: 201 })
   } catch (error) {
-    console.error('[supplyChainBatch] create failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 },
-    )
+    return internalError(error, 'Failed to create the org batch', { log: '[supplyChainBatch] create failed' })
   }
 }

@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
+import { DECLARED_ONLY } from '@/lib/declaredOnly'
+import { internalError } from '@/lib/routeErrors'
 
 function toNum(val: unknown): number | null {
   if (val == null) return null
@@ -16,8 +18,8 @@ function toNum(val: unknown): number | null {
  */
 export async function GET(request: NextRequest) {
   const pid = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(pid || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId: pid })
+  if (auth instanceof NextResponse) return auth
   if (!pid) return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
 
   const session = getGraphSession()
@@ -26,7 +28,8 @@ export async function GET(request: NextRequest) {
     const llm = await session.run(
       `MATCH (ep:Endpoint {project_id: $pid})
        WHERE ep.ai_interface_type IS NOT NULL OR ep.is_ai_framework_detected = true
-       RETURN ep.baseurl AS baseUrl, ep.path AS path, ep.method AS method,
+       RETURN toString(id(ep)) AS nodeId,
+              ep.baseurl AS baseUrl, ep.path AS path, ep.method AS method,
               ep.ai_interface_type AS interfaceType,
               ep.ai_supports_streaming AS streaming,
               ep.ai_supports_tools AS tools,
@@ -37,14 +40,15 @@ export async function GET(request: NextRequest) {
               ep.ai_framework_name AS framework,
               ep.ai_frontend_product_guess AS frontend,
               ep.ai_tool_schema_ref AS schemaRef,
-              ep.source AS source, ep.updated_at AS updatedAt
+              ep.source AS source, ep.updated_at AS updatedAt,
+              ${DECLARED_ONLY('ep')} AS declaredOnly
        ORDER BY ep.ai_interface_type, ep.baseurl, ep.path LIMIT ${rowCap()}`,
       { pid })
 
     // --- MCP servers ---
     const mcp = await session.run(
       `MATCH (ep:Endpoint {project_id: $pid}) WHERE ep.ai_interface_type = 'mcp'
-       RETURN ep.baseurl AS baseUrl, ep.path AS path,
+       RETURN toString(id(ep)) AS nodeId, ep.baseurl AS baseUrl, ep.path AS path,
               ep.ai_mcp_server_name AS serverName,
               ep.ai_mcp_server_version AS serverVersion,
               ep.ai_mcp_protocol_version AS protocolVersion,
@@ -61,7 +65,10 @@ export async function GET(request: NextRequest) {
     const tech = await session.run(
       `MATCH (t:Technology {project_id: $pid}) WHERE t.category STARTS WITH 'ai-'
        OPTIONAL MATCH (x)-[r]->(t) WHERE type(r) IN ['USES_TECHNOLOGY','HAS_TECHNOLOGY']
-       RETURN t.name AS name, t.category AS category, t.version AS version,
+       // Adding id(t) to the implicit grouping key cannot split a row: the
+       // Technology MERGE key is (name, version) per project, already grouped on.
+       RETURN toString(id(t)) AS nodeId,
+              t.name AS name, t.category AS category, t.version AS version,
               [d IN collect(DISTINCT r.detected_by) WHERE d IS NOT NULL] AS detectedBy,
               count(DISTINCT x) AS attachedTo, t.updated_at AS updatedAt
        ORDER BY t.category, t.name LIMIT ${rowCap()}`,
@@ -72,7 +79,7 @@ export async function GET(request: NextRequest) {
       `MATCH (t:Technology {project_id: $pid, category: 'ai-vector-db'})
        OPTIONAL MATCH (p:Port)-[r:HAS_TECHNOLOGY]->(t)
        OPTIONAL MATCH (ip:IP)-[:HAS_PORT]->(p)
-       RETURN t.name AS name, ip.address AS host, p.number AS port,
+       RETURN toString(id(t)) AS nodeId, t.name AS name, ip.address AS host, p.number AS port,
               coalesce(r.detected_by, t.source) AS detectedBy, t.updated_at AS updatedAt
        ORDER BY t.name LIMIT ${rowCap()}`,
       { pid })
@@ -81,24 +88,31 @@ export async function GET(request: NextRequest) {
     const models = await session.run(
       `MATCH (ep:Endpoint {project_id: $pid}) WHERE ep.ai_model_ids IS NOT NULL
        UNWIND ep.ai_model_ids AS modelId
+       // A model is a list value, not a node, so the row points at the Endpoint
+       // that reports it. The GET and POST Endpoints of one path (method is in
+       // the Endpoint key) fold into one row here; min() makes the pick stable.
        WITH modelId, ep.ai_model_family_guess AS family,
             ep.baseurl AS baseUrl, ep.path AS sourceEndpoint,
-            max(ep.updated_at) AS updatedAt
-       RETURN modelId, family, baseUrl, sourceEndpoint, updatedAt
+            max(ep.updated_at) AS updatedAt,
+            toString(min(id(ep))) AS nodeId
+       RETURN nodeId, modelId, family, baseUrl, sourceEndpoint, updatedAt
        ORDER BY modelId LIMIT ${rowCap()}`,
       { pid })
 
     const sheets = {
       llmEndpoints: llm.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         baseUrl: r.get('baseUrl'), path: r.get('path'), method: r.get('method'),
         interfaceType: r.get('interfaceType'), streaming: r.get('streaming'),
         tools: r.get('tools'), vision: r.get('vision'), modelFamily: r.get('modelFamily'),
         latencyMs: toNum(r.get('latencyMs')), ragIngest: r.get('ragIngest'),
         framework: r.get('framework'), frontend: r.get('frontend'),
         schemaRef: r.get('schemaRef'), source: r.get('source'),
+        declaredOnly: r.get('declaredOnly') === true,
         updatedAt: r.get('updatedAt') ?? null,
       })),
       mcpServers: mcp.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         baseUrl: r.get('baseUrl'), path: r.get('path'), serverName: r.get('serverName'),
         serverVersion: r.get('serverVersion'), protocolVersion: r.get('protocolVersion'),
         toolCount: toNum(r.get('toolCount')), resourceCount: toNum(r.get('resourceCount')),
@@ -108,16 +122,19 @@ export async function GET(request: NextRequest) {
         updatedAt: r.get('updatedAt') ?? null,
       })),
       technologies: tech.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         name: r.get('name'), category: r.get('category'), version: r.get('version'),
         detectedBy: (r.get('detectedBy') as string[]) || [], attachedTo: toNum(r.get('attachedTo')),
         updatedAt: r.get('updatedAt') ?? null,
       })),
       vectorDbs: vdb.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         name: r.get('name'), host: r.get('host'), port: toNum(r.get('port')),
         detectedBy: r.get('detectedBy'),
         updatedAt: r.get('updatedAt') ?? null,
       })),
       models: models.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         modelId: r.get('modelId'), family: r.get('family'),
         baseUrl: r.get('baseUrl'), sourceEndpoint: r.get('sourceEndpoint'),
         updatedAt: r.get('updatedAt') ?? null,
@@ -135,9 +152,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Red-zone aiSurface error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' }, { status: 500 })
+    return internalError(error, 'Query failed', { log: 'Red-zone aiSurface error' })
   } finally {
     await session.close()
   }

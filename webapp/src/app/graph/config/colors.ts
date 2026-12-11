@@ -98,6 +98,9 @@ export const SEVERITY_COLORS_CVE: Record<string, string> = {
 // Link colors
 export const LINK_COLORS = {
   default: '#9ca3af',
+  // 2D draws links fully opaque, so on the dark background the default gray is too
+  // bright; 3D gets its subtler look from the library's 0.2 link opacity instead.
+  defaultDark2D: '#5b616e',
   highlighted: '#60a5fa',
   particle: '#60a5fa',
   chainParticle: '#f59e0b',   // Amber - animated flow on attack chain edges
@@ -107,6 +110,13 @@ export const LINK_COLORS = {
 // Selection colors
 export const SELECTION_COLORS = {
   ring: '#22c55e',
+} as const
+
+// A Vulnerability the RedAmon agent found (source "agent") keeps its severity
+// red and gains a ring in the ChainFinding orange, so the graph reads "a
+// vulnerability the agent found" without a new node colour.
+export const AGENT_FINDING_COLORS = {
+  agentFindingRing: NODE_COLORS.ChainFinding,
 } as const
 
 // Attack chain session colors

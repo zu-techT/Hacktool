@@ -1,27 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { projectTargetLabel } from '@/lib/projectSummary'
 import prisma from '@/lib/prisma'
 import { gatherReportData } from '@/lib/report/reportData'
+import { reportHoldsStepContent } from '@/lib/report/stepContent'
+import {
+  AGENT_STATUS_LABELS, agentFindingStatus, isAgentFinding, summarizeAgentVulnerabilities,
+} from '@/lib/report/agentFindings'
 import { generateReportHtml, type LLMNarratives } from '@/lib/report/reportTemplate'
-import { writeFileSync, mkdirSync, existsSync } from 'fs'
-import path from 'path'
-import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
+import { mkdir, writeFile } from 'fs/promises'
+import { requirePermission } from '@/lib/authz/guards'
+import { readFeatureModel, featureModelErrorResponse } from '@/lib/featureModels'
+import { callFeatureAgent } from '@/lib/featureAgentCall'
+import { providerFailureDetail } from '@/lib/llmFeatures'
+import { internalError } from '@/lib/routeErrors'
+import { ownerCredentialRefusal, recordFeatureSpend } from '@/lib/authz/ownerSpend'
+import { newReportFilePath, reportOutputDir } from '@/lib/report/reportFiles'
 
-const REPORT_OUTPUT_PATH = process.env.REPORT_OUTPUT_PATH || '/data/reports'
-const AGENT_API_URL = process.env.AGENT_API_URL || 'http://agent:8080'
+const NARRATIVES_TIMEOUT_MS = 300_000
 
 interface RouteParams {
   params: Promise<{ id: string }>
 }
 
 /** GET /api/projects/{id}/reports - List all reports for a project */
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
-    const access = await requireProjectAccess(eff, id)
-    if (access instanceof NextResponse) return access
+    const auth = await requirePermission(request, 'reports:read', { projectId: id })
+    if (auth instanceof NextResponse) return auth
 
     const reports = await prisma.report.findMany({
       where: { projectId: id },
@@ -39,65 +46,85 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     })
     return NextResponse.json(reports)
   } catch (error) {
-    console.error('List reports failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to list reports' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to list reports', { log: 'List reports failed' })
   }
 }
 
 /** POST /api/projects/{id}/reports - Generate a new report */
-export async function POST(_request: NextRequest, { params }: RouteParams) {
+export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
-    const access = await requireProjectAccess(eff, id)
-    if (access instanceof NextResponse) return access
+    const auth = await requirePermission(request, 'reports:generate', { projectId: id })
+    if (auth instanceof NextResponse) return auth
+    const ownerId = auth.access!.project.userId
+    // The narratives spend the project owner's "Report narratives" model and keys (step 5.6, C1; a
+    // custom/ model resolves only against its owner's providers). A report itself is W: a
+    // collaborator without Use AI agent (which counts only with the owner's consent) gets one
+    // without narratives, and so does one whose owner chose no model (the picker is the owner's).
+    const isOwner = auth.access!.level === 'owner'
+    let narrativesSkipped: string | null = null
+    let model = ''
+    if (!isOwner && ownerCredentialRefusal(auth)) {
+      narrativesSkipped = 'use_agent_required'
+    } else {
+      // Checked before the (slow) data gathering so the owner's model picker opens at once.
+      model = await readFeatureModel(ownerId, 'report_narratives')
+      if (!model && isOwner) return featureModelErrorResponse('model_required', 'report_narratives')
+      if (!model) narrativesSkipped = 'owner_model_required'
+    }
 
     // 1. Gather all data from Neo4j + PostgreSQL
     const reportData = await gatherReportData(id)
 
-    // 2. Request LLM narratives from the agent service (with fallback)
+    // 2. Request LLM narratives from the agent. Only an agent that cannot be
+    // reached at all falls back to a report without narratives; a model, key or
+    // version problem is the person's to fix, so it is shown instead of hidden.
     let narratives: LLMNarratives | null = null
-    try {
-      const condensed = condenseForAgent(reportData)
-      const resp = await fetch(`${AGENT_API_URL}/api/report/summarize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ data: condensed }),
-        signal: AbortSignal.timeout(300_000), // 5 min timeout
+    if (model) {
+      const unrecorded = await recordFeatureSpend(auth, 'report_narratives')
+      if (unrecorded) return unrecorded
+      const agent = await callFeatureAgent({
+        featureId: 'report_narratives',
+        path: '/api/report/summarize',
+        model,
+        body: { data: condenseForAgent(reportData), model, user_id: ownerId },
+        timeoutMs: NARRATIVES_TIMEOUT_MS,
       })
-      if (resp.ok) {
-        narratives = await resp.json() as LLMNarratives
+      if (agent.ok) {
+        const { model_used: _modelUsed, narratives_failed: failed, ...rest } = agent.body
+        // The agent answers empty narratives with a marker when the model call
+        // failed or its answer was unreadable: a report without them, and the reason.
+        if (typeof failed === 'string' && /^[a-z_]{1,40}$/.test(failed)) {
+          narrativesSkipped = [failed, providerFailureDetail(agent.body)].filter(Boolean).join(' · ')
+        } else {
+          narratives = rest as unknown as LLMNarratives
+        }
+      } else if (agent.code === 'agent_unreachable') {
+        console.warn('Agent unavailable for report narratives, generating without them')
+        narrativesSkipped = agent.code
       } else {
-        console.warn(`Report narratives failed (${resp.status}): ${await resp.text()}`)
+        return agent.response
       }
-    } catch (err) {
-      console.warn('Agent unavailable for report narratives, generating without:', err)
     }
 
     // 3. Generate HTML
     const html = generateReportHtml(reportData, narratives)
 
-    // 4. Write to disk
-    if (!existsSync(REPORT_OUTPUT_PATH)) {
-      mkdirSync(REPORT_OUTPUT_PATH, { recursive: true })
-    }
+    // 4. Write to disk, off the event loop (REP-2)
+    await mkdir(reportOutputDir(), { recursive: true })
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19)
     const safeName = reportData.project.name.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 40)
     const filename = `report_${safeName}_${timestamp}.html`
-    const filePath = path.join(REPORT_OUTPUT_PATH, filename)
+    const filePath = newReportFilePath(filename)
     const htmlBuffer = Buffer.from(html, 'utf-8')
-    writeFileSync(filePath, htmlBuffer)
+    await writeFile(filePath, htmlBuffer, { flag: 'wx' })
 
     // 5. Save metadata to DB
     const report = await prisma.report.create({
       data: {
         projectId: id,
-        title: `Pentest Report - ${reportData.project.targetDomain || reportData.project.name}`,
+        title: `Pentest Report - ${projectTargetLabel(reportData.project) || reportData.project.name}`,
         filename,
         filePath,
         fileSize: htmlBuffer.length,
@@ -118,17 +145,19 @@ export async function POST(_request: NextRequest, { params }: RouteParams) {
           cveLowCount: reportData.metrics.cveLowCount,
           totalRemediations: reportData.metrics.totalRemediations,
           exploitableCount: reportData.metrics.exploitableCount,
+          agentVulnerabilities: reportData.metrics.agentVulnerabilities ?? 0,
+          agentProven: reportData.metrics.agentProven ?? 0,
+          // Opening a report that holds fireteam step content needs Raw data & files (lib/report/stepContent.ts).
+          stepContent: reportHoldsStepContent(reportData),
         },
       },
     })
 
-    return NextResponse.json(report, { status: 201 })
+    // The report exists either way; the person is told it has no narratives and why.
+    return NextResponse.json(narrativesSkipped ? { ...report, narrativesSkipped } : report, { status: 201 })
   } catch (error) {
-    console.error('Generate report failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Report generation failed' },
-      { status: 500 }
-    )
+    // A Neo4j or Prisma message can quote target data; the code says which failed.
+    return internalError(error, 'Report generation failed', { log: 'Generate report failed' })
   }
 }
 
@@ -154,9 +183,10 @@ function condenseForAgent(data: ReturnType<typeof gatherReportData> extends Prom
   return {
     project: {
       name: data.project.name,
-      targetDomain: data.project.targetDomain,
-      roeEngagementType: (data.project as any).roeEngagementType,
-      roeClientName: (data.project as any).roeClientName,
+      // A batch has no targetDomain; its scope summary names it instead.
+      targetDomain: projectTargetLabel(data.project) || data.project.targetDomain,
+      roeEngagementType: data.project.roeEngagementType,
+      roeClientName: data.project.roeClientName,
     },
     metrics: data.metrics,
     graphOverview: {
@@ -171,7 +201,13 @@ function condenseForAgent(data: ReturnType<typeof gatherReportData> extends Prom
       services: data.attackSurface.services,
       ports: data.attackSurface.ports,
       securityHeaders: data.attackSurface.securityHeaders,
+      // Each position carries observed `total` and `declared` (known only
+      // from an API specification): the summary must not merge the two.
       parameterAnalysis: data.attackSurface.parameterAnalysis,
+      endpoints: {
+        observed: data.attackSurface.endpointCategories.reduce((s, c) => s + c.count, 0),
+        declaredInApiSpecifications: data.attackSurface.endpointCategories.reduce((s, c) => s + (c.declared ?? 0), 0),
+      },
     },
     vulnerabilities: {
       severityDistribution: data.vulnerabilities.severityDistribution,
@@ -183,8 +219,12 @@ function condenseForAgent(data: ReturnType<typeof gatherReportData> extends Prom
         target: f.target || f.host,
         category: f.category,
         cvssScore: f.cvssScore,
+        // Only the agent's own findings carry one; a scanner finding's absent status is no claim.
+        ...(isAgentFinding(f) ? { status: AGENT_STATUS_LABELS[agentFindingStatus(f)] } : {}),
       })),
     },
+    // The narratives name the agent's findings apart from the scanners': counts and names only.
+    agentVulnerabilities: data.agentVulnerabilities ?? summarizeAgentVulnerabilities(data.vulnerabilities.findings),
     cveIntelligence: {
       exploits: data.cveIntelligence.exploits.map(e => ({
         name: e.name,
@@ -219,6 +259,7 @@ function condenseForAgent(data: ReturnType<typeof gatherReportData> extends Prom
       status: r.status,
       cvssScore: r.cvssScore,
       affectedAssets: r.affectedAssets,
+      affectedAssetCount: r.affectedAssetCount,
     })),
     trufflehog: {
       totalFindings: data.trufflehog.totalFindings,
@@ -294,6 +335,26 @@ function condenseForAgent(data: ReturnType<typeof gatherReportData> extends Prom
         target: f.ip ? `${f.ip}${f.port ? ':' + f.port : ''}` : null,
         internalPatternMatch: f.internalPatternMatch,
       })),
+    },
+    tlsx: {
+      totalCertificates: data.tlsx.totalCertificates,
+      expired: data.tlsx.expired,
+      expiringSoon: data.tlsx.expiringSoon,
+      selfSigned: data.tlsx.selfSigned,
+      mismatched: data.tlsx.mismatched,
+      wildcard: data.tlsx.wildcard,
+      topIssuers: data.tlsx.topIssuers.slice(0, 10),
+      notableCerts: data.tlsx.findings
+        .filter(f => f.expired || f.selfSigned || f.mismatched)
+        .slice(0, 15)
+        .map(f => ({
+          subjectCn: f.subjectCn,
+          issuer: f.issuer,
+          expired: f.expired,
+          selfSigned: f.selfSigned,
+          mismatched: f.mismatched,
+          source: f.source,
+        })),
     },
     webCachePoison: {
       totalFindings: data.webCachePoison.totalFindings,

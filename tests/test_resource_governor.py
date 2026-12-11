@@ -334,6 +334,10 @@ class TestScanJobEnvelopes(GovernorTestBase):
         # analyzer is sized from it on all three of its spawn paths.
         self.assertEqual(shipped["tool_container_envelope_bytes"],
                          g._FALLBACK_PROFILE["tool_container_envelope_bytes"])
+        # A top-level scalar the two tables above do not cover: the per-user Kali
+        # sandbox's envelope, which the sandbox manager reserves per instance.
+        self.assertEqual(shipped["kali_sandbox_envelope_bytes"],
+                         g._FALLBACK_PROFILE["kali_sandbox_envelope_bytes"])
 
     def test_supply_chain_covers_its_analyzer_sibling(self):
         """The L1 scan dispatches the dirty analyzer, so its envelope must be
@@ -423,6 +427,45 @@ class TestScanJobEnvelopes(GovernorTestBase):
         # The whole fallback table, not just the envelopes: the copies must not
         # diverge on bytes_per_unit or the agent/session envelopes either.
         self.assertEqual(orch._FALLBACK_PROFILE, g._FALLBACK_PROFILE)
+
+
+class TestKaliSandboxEnvelope(GovernorTestBase):
+    """The memory a per-user Kali sandbox may peak at, which admission reserves per
+    instance. One top-level scalar kept in the same three copies as the scan
+    envelopes; the host profile is the single place to raise it."""
+
+    KEY = "kali_sandbox_envelope_bytes"
+
+    def setUp(self):
+        super().setUp()
+        self.orch = _load_governor('recon_orchestrator', '_orch_resource_governor')
+        self.addCleanup(self.orch.reset_profile_cache)
+        self.addCleanup(os.environ.pop, "RESOURCE_PROFILE_PATH", None)
+
+    def test_kali_sandbox_envelope_in_all_three_copies(self):
+        import json
+        path = os.path.join(ROOT, 'recon_orchestrator', 'resource_profile.default.json')
+        with open(path) as fh:
+            shipped = json.load(fh)
+        self.assertEqual(shipped[self.KEY], GB)
+        self.assertEqual(g._FALLBACK_PROFILE[self.KEY], GB)
+        self.assertEqual(self.orch._FALLBACK_PROFILE[self.KEY], GB)
+        os.environ["RESOURCE_PROFILE_PATH"] = "/nonexistent/resource_profile.json"
+        for mod in (g, self.orch):
+            mod.reset_profile_cache()
+            self.assertEqual(mod.envelope(self.KEY), GB, mod.__file__)
+
+    def test_host_profile_raises_the_envelope_and_a_zero_is_ignored(self):
+        import json
+        import tempfile
+        for measured, expected in ((1_610_612_736, 1_610_612_736), (0, GB)):
+            fh = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+            json.dump({self.KEY: measured}, fh)
+            fh.close()
+            self.addCleanup(os.unlink, fh.name)
+            os.environ["RESOURCE_PROFILE_PATH"] = fh.name
+            self.orch.reset_profile_cache()
+            self.assertEqual(self.orch.envelope(self.KEY), expected, measured)
 
 
 class TestContainerCap(GovernorTestBase):
@@ -611,6 +654,57 @@ class TestProfileRobustness(GovernorTestBase):
         self._profile({"scan_job_envelope_bytes": {"partial_recon": 42}})
         g.scan_job_envelope("partial_recon")
         self.assertEqual(_F["scan_job_envelope_bytes"], before)
+
+
+
+class TestJsReconTruffleHogEnvelopes(GovernorTestBase):
+    """JS Recon's TruffleHog sidecar has its own tool envelope (the image is
+    shared with the Secret Multiscanner, whose scans are sized separately), and
+    a JS Recon partial reserves for the step plus that sidecar."""
+
+    def test_the_sidecar_envelope_and_its_cap(self):
+        self.assertEqual(g.tool_container_envelope("trufflehog_js"), 768 * 1024 ** 2)
+        self.assertEqual(g.container_cap(g.tool_container_envelope("trufflehog_js")),
+                         int(768 * 1024 ** 2 * 1.5))
+
+    def test_a_js_recon_partial_reserves_more_than_a_plain_partial(self):
+        self.assertEqual(g.scan_job_envelope("partial_recon:JsRecon"), int(1.5 * GB))
+        self.assertGreater(g.scan_job_envelope("partial_recon:JsRecon"), g.scan_job_envelope("partial_recon"))
+
+
+class TestBrokerCeilingCoversToolCaps(GovernorTestBase):
+    """The broker only LOWERS a sibling tool's --memory (inject_limits), so its
+    compose default must cover every container_cap() a tool asks for. Below it,
+    a tool sized for its cap runs short: the ZAP Ajax Spider's heap is computed
+    for its cap, and a smaller container OOM-kills the JVM on every seed."""
+
+    def _compose_broker_default(self):
+        import re
+        with open(os.path.join(ROOT, 'docker-compose.yml')) as fh:
+            m = re.search(r"BROKER_TOOL_MEM_BYTES:\s*\$\{BROKER_TOOL_MEM_BYTES:-([0-9.]+)([kmgt]?)\}",
+                          fh.read(), re.IGNORECASE)
+        self.assertIsNotNone(m, "no BROKER_TOOL_MEM_BYTES default in docker-compose.yml")
+        mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}[m.group(2).lower()]
+        return int(float(m.group(1)) * mult)
+
+    def test_the_compose_default_covers_the_largest_tool_cap(self):
+        from unittest import mock
+        # Pin the per-container clamp so the answer does not depend on host RAM.
+        with mock.patch.dict(os.environ, {"PER_CONTAINER_MAX": str(64 * GB)}):
+            os.environ.pop("CONTAINER_CAP_HEADROOM", None)
+            caps = {tool: g.container_cap(env)
+                    for tool, env in _F["tool_container_envelope_bytes"].items()}
+        largest_tool, largest = max(caps.items(), key=lambda kv: kv[1])
+        self.assertGreaterEqual(
+            self._compose_broker_default(), largest,
+            f"BROKER_TOOL_MEM_BYTES default is below {largest_tool}'s container_cap ({largest} bytes)")
+
+    def test_zap_ajax_is_capped_at_3_gib(self):
+        from unittest import mock
+        self.assertEqual(g.tool_container_envelope("zap_ajax"), 2 * GB)
+        with mock.patch.dict(os.environ, {"PER_CONTAINER_MAX": str(64 * GB)}):
+            os.environ.pop("CONTAINER_CAP_HEADROOM", None)
+            self.assertEqual(g.container_cap(g.tool_container_envelope("zap_ajax")), 3 * GB)
 
 
 if __name__ == "__main__":

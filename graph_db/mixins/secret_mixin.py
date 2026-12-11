@@ -8,9 +8,21 @@ Provides methods to ingest secret detection results:
 - update_graph_from_trufflehog: ingest one TruffleHog source's scan results
 """
 
+from graph_db.mixins.base_mixin import run_timestamp
 import hashlib
 from datetime import datetime
 from typing import Optional
+
+
+def _redact_sample(text: str) -> str:
+    """GithubSecret.sample: first and last characters only, as the GitHub hunt
+    (scanners/github_secret_hunt `redact_sample`) and js_recon redact them.
+    The two images cannot share code; tests pin the two equal."""
+    if len(text) > 12:
+        return text[:6] + '...' + text[-4:]
+    if len(text) > 4:
+        return text[:3] + '...'
+    return '***'
 
 
 class SecretMixin:
@@ -62,10 +74,23 @@ class SecretMixin:
         }
 
         with self.driver.session() as session:
-            # 1. Delete leaf nodes first (GithubSecret)
+            # 1. Leaf FINDINGS are no longer deleted here (X7). Deleting them
+            # up front deleted the operator's mutes and verdicts with them, and
+            # orphaned any fix item linked to one. They are pruned after a
+            # SUCCESSFUL ingest instead, by `prune_unseen_findings`, which keeps
+            # anything a person touched and stamps it stale.
+            #
+            # Only nodes this scanner LOST TRACK OF are removed: a partial node
+            # from a crashed run with no path above it.
             result = session.run(
                 """
                 MATCH (gs:GithubSecret {user_id: $uid, project_id: $pid})
+                WHERE NOT EXISTS { (:GithubPath)-[:CONTAINS_SECRET]->(gs) }
+                SET gs._prune_lock = true
+                REMOVE gs._prune_lock
+                WITH gs
+                WHERE NOT gs:Muted
+                  AND coalesce(gs.triage_source, '') <> 'human'
                 DETACH DELETE gs
                 RETURN count(gs) as deleted
                 """,
@@ -75,10 +100,16 @@ class SecretMixin:
             if record:
                 stats["secrets_deleted"] = record["deleted"]
 
-            # 2. Delete leaf nodes (GithubSensitiveFile)
+            # 2. Same for the sensitive-file findings (X7).
             result = session.run(
                 """
                 MATCH (gsf:GithubSensitiveFile {user_id: $uid, project_id: $pid})
+                WHERE NOT EXISTS { (:GithubPath)-[:CONTAINS_SENSITIVE_FILE]->(gsf) }
+                SET gsf._prune_lock = true
+                REMOVE gsf._prune_lock
+                WITH gsf
+                WHERE NOT gsf:Muted
+                  AND coalesce(gsf.triage_source, '') <> 'human'
                 DETACH DELETE gsf
                 RETURN count(gsf) as deleted
                 """,
@@ -94,10 +125,24 @@ class SecretMixin:
                 uid=user_id, pid=project_id
             )
 
-            # 4. Delete GithubPath nodes
+            # 4. Delete GithubPath nodes, EXCEPT any still holding a finding a
+            #    person touched. Deleting those would orphan the preserved
+            #    finding, and the sweep in step 1 would take it on the next run,
+            #    undoing the whole point of X7.
             result = session.run(
                 """
                 MATCH (gp:GithubPath {user_id: $uid, project_id: $pid})
+                // Lock the findings under the path before reading their mute,
+                // or a mute committing meanwhile orphans its finding.
+                OPTIONAL MATCH (gp)-[:CONTAINS_SECRET|CONTAINS_SENSITIVE_FILE]->(held)
+                FOREACH (x IN CASE WHEN held IS NULL THEN [] ELSE [held] END |
+                  SET x._prune_lock = true
+                  REMOVE x._prune_lock)
+                WITH DISTINCT gp
+                WHERE NOT EXISTS {
+                  MATCH (gp)-[:CONTAINS_SECRET|CONTAINS_SENSITIVE_FILE]->(f)
+                  WHERE f:Muted OR coalesce(f.triage_source, '') = 'human'
+                }
                 DETACH DELETE gp
                 RETURN count(gp) as deleted
                 """,
@@ -201,11 +246,37 @@ class SecretMixin:
 
         scan_statistics = github_hunt_data.get("statistics", {})
 
+        # Only a hunt that finished without a coverage gap re-checked every
+        # repository. A stopped one ("interrupted", or "in_progress" when it was
+        # killed), a failed one, or one GitHub throttled must neither prune nor
+        # pre-clear: the clear deletes every GithubPath, which orphans the
+        # findings of repos the run never reached, and the next run's orphan
+        # sweep then deletes them. Every node MERGEs on a deterministic id, so
+        # upserting without the clear cannot duplicate anything.
+        run_status = str(github_hunt_data.get("status") or "").strip().lower()
+        try:
+            coverage_gaps = (int(github_hunt_data.get("coverage_gap_count") or 0)
+                             or len(github_hunt_data.get("coverage_gaps") or []))
+        except (TypeError, ValueError):
+            coverage_gaps = 1  # unreadable: assume the run missed something
+        run_complete = run_status == "completed" and not coverage_gaps
+
+        # Taken BEFORE the ingest: everything it writes gets a later
+        # `updated_at` and therefore survives the prune at the end (X7).
+        run_started_at = run_timestamp()
+
         with self.driver.session() as session:
 
-            # Clear previous GitHub hunt data for this project
-            clear_stats = self.clear_github_hunt_data(user_id, project_id)
-            print(f"[*][graph-db] Pre-cleared: {clear_stats}")
+            if run_complete:
+                # Clear the hunt's CONTAINERS (paths, repos, the hunt node). The
+                # findings are no longer deleted here; they are pruned after a
+                # successful ingest, below.
+                clear_stats = self.clear_github_hunt_data(user_id, project_id)
+                print(f"[*][graph-db] Pre-cleared: {clear_stats}")
+            else:
+                print(f"[*][graph-db] GitHub hunt is '{run_status or 'unknown'}' with "
+                      f"{coverage_gaps} coverage gap(s): keeping its previous findings, "
+                      f"no clear and no prune")
 
             # 1. Create GithubHunt node (scan metadata)
             hunt_id = f"github-hunt-{user_id}-{project_id}"
@@ -224,11 +295,16 @@ class SecretMixin:
                 "secrets_found": scan_statistics.get("secrets_found", 0),
                 "sensitive_files": scan_statistics.get("sensitive_files", 0),
             }
+            if not run_complete:
+                # Written on every incomplete run, so a later one does not
+                # inherit a stale count; a complete run recreates the node.
+                hunt_props["coverage_gap_count"] = coverage_gaps
 
             try:
                 session.run(
                     """
-                    MERGE (gh:GithubHunt {id: $id})
+                    MERGE (gh:GithubHunt {id: $id, user_id: $props.user_id,
+                                         project_id: $props.project_id})
                     SET gh += $props, gh.updated_at = datetime()
                     """,
                     id=hunt_id, props=hunt_props
@@ -244,7 +320,7 @@ class SecretMixin:
                 result = session.run(
                     """
                     MATCH (d:Domain {user_id: $uid, project_id: $pid})
-                    MATCH (gh:GithubHunt {id: $hunt_id})
+                    MATCH (gh:GithubHunt {id: $hunt_id, user_id: $uid, project_id: $pid})
                     MERGE (d)-[:HAS_GITHUB_HUNT]->(gh)
                     RETURN count(*) as linked
                     """,
@@ -305,7 +381,7 @@ class SecretMixin:
                     }
                     try:
                         session.run(
-                            "MERGE (gr:GithubRepository {id: $id}) SET gr += $props, gr.updated_at = datetime()",
+                            "MERGE (gr:GithubRepository {id: $id, user_id: $props.user_id, project_id: $props.project_id}) SET gr += $props, gr.updated_at = datetime()",
                             id=repo_id, props=repo_props
                         )
                         stats["repositories_created"] += 1
@@ -314,11 +390,14 @@ class SecretMixin:
                         # Link GithubHunt → GithubRepository
                         session.run(
                             """
-                            MATCH (gh:GithubHunt {id: $hunt_id})
-                            MATCH (gr:GithubRepository {id: $repo_id})
+                            MATCH (gh:GithubHunt {id: $hunt_id, user_id: $uid,
+                                                  project_id: $pid})
+                            MATCH (gr:GithubRepository {id: $repo_id, user_id: $uid,
+                                                        project_id: $pid})
                             MERGE (gh)-[:HAS_REPOSITORY]->(gr)
                             """,
-                            hunt_id=hunt_id, repo_id=repo_id
+                            hunt_id=hunt_id, repo_id=repo_id,
+                            uid=user_id, pid=project_id
                         )
                         stats["relationships_created"] += 1
                     except Exception as e:
@@ -337,7 +416,7 @@ class SecretMixin:
                     }
                     try:
                         session.run(
-                            "MERGE (gp:GithubPath {id: $id}) SET gp += $props, gp.updated_at = datetime()",
+                            "MERGE (gp:GithubPath {id: $id, user_id: $props.user_id, project_id: $props.project_id}) SET gp += $props, gp.updated_at = datetime()",
                             id=path_id, props=path_props
                         )
                         stats["paths_created"] += 1
@@ -346,11 +425,14 @@ class SecretMixin:
                         # Link GithubRepository → GithubPath
                         session.run(
                             """
-                            MATCH (gr:GithubRepository {id: $repo_id})
-                            MATCH (gp:GithubPath {id: $path_id})
+                            MATCH (gr:GithubRepository {id: $repo_id, user_id: $uid,
+                                                        project_id: $pid})
+                            MATCH (gp:GithubPath {id: $path_id, user_id: $uid,
+                                                  project_id: $pid})
                             MERGE (gr)-[:HAS_PATH]->(gp)
                             """,
-                            repo_id=repo_id, path_id=path_id
+                            repo_id=repo_id, path_id=path_id,
+                            uid=user_id, pid=project_id
                         )
                         stats["relationships_created"] += 1
                     except Exception as e:
@@ -360,6 +442,10 @@ class SecretMixin:
                 # 3c. Create leaf finding node (GithubSecret or GithubSensitiveFile)
                 finding_hash = self._github_digest(dedup_key)
                 details = finding.get("details", {})
+                # Triage gives a public repository full reach. Written only when
+                # the hunt knew it, so an older artifact never sets false on a
+                # node whose visibility is simply unknown.
+                visibility = finding.get("repository_public")
 
                 if finding_type == "SECRET":
                     node_id = f"github-secret-{user_id}-{project_id}-{finding_hash}"
@@ -367,6 +453,10 @@ class SecretMixin:
                         "id": node_id,
                         "user_id": user_id,
                         "project_id": project_id,
+                        # X7: the prune is scoped BY SOURCE, so a finding with
+                        # none can never be pruned, and a GitHub-hunt finding
+                        # would then never be cleaned up at all.
+                        "source": "github_hunt",
                         "secret_type": secret_type,
                         "repository": repository,
                         "path": clean_path,
@@ -375,11 +465,15 @@ class SecretMixin:
                     if details.get("matches"):
                         node_props["matches"] = details["matches"]
                     if details.get("sample"):
-                        node_props["sample"] = details["sample"]
+                        # Artifacts written before the hunt redacted its sample
+                        # hold the raw match; the redaction is idempotent.
+                        node_props["sample"] = _redact_sample(str(details["sample"]))
+                    if isinstance(visibility, bool):
+                        node_props["repository_public"] = visibility
 
                     try:
                         session.run(
-                            "MERGE (gs:GithubSecret {id: $id}) SET gs += $props, gs.updated_at = datetime()",
+                            "MERGE (gs:GithubSecret {id: $id, user_id: $props.user_id, project_id: $props.project_id}) SET gs += $props, gs.updated_at = datetime()",
                             id=node_id, props=node_props
                         )
                         stats["secrets_created"] += 1
@@ -387,11 +481,14 @@ class SecretMixin:
                         # Link GithubPath → GithubSecret
                         session.run(
                             """
-                            MATCH (gp:GithubPath {id: $path_id})
-                            MATCH (gs:GithubSecret {id: $node_id})
+                            MATCH (gp:GithubPath {id: $path_id, user_id: $uid,
+                                                  project_id: $pid})
+                            MATCH (gs:GithubSecret {id: $node_id, user_id: $uid,
+                                                    project_id: $pid})
                             MERGE (gp)-[:CONTAINS_SECRET]->(gs)
                             """,
-                            path_id=path_id, node_id=node_id
+                            path_id=path_id, node_id=node_id,
+                            uid=user_id, pid=project_id
                         )
                         stats["relationships_created"] += 1
                     except Exception as e:
@@ -403,15 +500,21 @@ class SecretMixin:
                         "id": node_id,
                         "user_id": user_id,
                         "project_id": project_id,
+                        # X7: the prune is scoped BY SOURCE, so a finding with
+                        # none can never be pruned, and a GitHub-hunt finding
+                        # would then never be cleaned up at all.
+                        "source": "github_hunt",
                         "secret_type": secret_type,
                         "repository": repository,
                         "path": clean_path,
                         "timestamp": finding.get("timestamp", ""),
                     }
+                    if isinstance(visibility, bool):
+                        node_props["repository_public"] = visibility
 
                     try:
                         session.run(
-                            "MERGE (gsf:GithubSensitiveFile {id: $id}) SET gsf += $props, gsf.updated_at = datetime()",
+                            "MERGE (gsf:GithubSensitiveFile {id: $id, user_id: $props.user_id, project_id: $props.project_id}) SET gsf += $props, gsf.updated_at = datetime()",
                             id=node_id, props=node_props
                         )
                         stats["sensitive_files_created"] += 1
@@ -419,11 +522,14 @@ class SecretMixin:
                         # Link GithubPath → GithubSensitiveFile
                         session.run(
                             """
-                            MATCH (gp:GithubPath {id: $path_id})
-                            MATCH (gsf:GithubSensitiveFile {id: $node_id})
+                            MATCH (gp:GithubPath {id: $path_id, user_id: $uid,
+                                                  project_id: $pid})
+                            MATCH (gsf:GithubSensitiveFile {id: $node_id, user_id: $uid,
+                                                            project_id: $pid})
                             MERGE (gp)-[:CONTAINS_SENSITIVE_FILE]->(gsf)
                             """,
-                            path_id=path_id, node_id=node_id
+                            path_id=path_id, node_id=node_id,
+                            uid=user_id, pid=project_id
                         )
                         stats["relationships_created"] += 1
                     except Exception as e:
@@ -442,6 +548,15 @@ class SecretMixin:
 
             if stats["errors"]:
                 print(f"[!][graph-db] {len(stats['errors'])} errors occurred")
+
+        # X7: remove the findings this scan stopped reporting, now that the
+        # ingest has actually produced some. A run that wrote NOTHING is not
+        # evidence the findings are gone - it is evidence the scan failed - so
+        # the prune is skipped rather than emptying the project.
+        if stats["secrets_created"] or stats["sensitive_files_created"]:
+            if run_complete:
+                stats["pruned"] = self.prune_unseen_findings(
+                    user_id, project_id, ["github_hunt"], run_started_at)
 
         return stats
 
@@ -485,7 +600,8 @@ class SecretMixin:
 
         MUST match scanners/trufflehog_scan/findings.py:digest — the two run in
         different images and cannot import each other, and
-        tests/test_trufflehog_stable_ids.py asserts they agree. Replaces the
+        test_digest_matches_the_scanner_side_implementation in
+        tests/test_trufflehog_graph_scoped_clear.py asserts they agree. Replaces the
         builtin hash(), which is randomised per process via PYTHONHASHSEED and so
         produced a different node id for the same repository on every run. The
         old blanket pre-clear hid that; with source-scoped clearing it would
@@ -499,7 +615,7 @@ class SecretMixin:
 
         Prefers the scanner's own field (it alone knows whether verification was
         switched off for the run); the derivation is only a fallback for findings
-        written before the field existed. 'unvalidated' (checked, dead) and
+        written before the field existed. 'rejected' (checked, dead) and
         'unverified' (never checked) must not collapse — the difference decides
         whether a pentest report can call a credential safe.
         """
@@ -510,7 +626,7 @@ class SecretMixin:
             return "validated"
         if finding.get("verification_error"):
             return "verify_error"
-        return "unvalidated"
+        return "rejected"
 
     def clear_trufflehog_data(self, user_id: str, project_id: str,
                               source: Optional[str] = None) -> dict:
@@ -537,11 +653,24 @@ class SecretMixin:
 
         with self.driver.session() as session:
             # Leaves first, so an interrupted clear cannot leave a finding
-            # dangling off a deleted asset.
+            # dangling off a deleted asset. Each delete takes the finding's
+            # write lock before reading n:Muted, so a mute committing
+            # mid-statement is kept rather than deleted with the node.
+            # X7: findings a person touched are NOT deleted. Deleting them
+            # deleted the mute they applied and the verdict they recorded with
+            # them, on every scan of this source. The rest are still cleared
+            # here rather than pruned afterwards, because this clear is already
+            # scoped to ONE source's previous run and the ingest that follows
+            # rebuilds it completely.
             result = session.run(
                 f"""
                 MATCH (n:MultiscannerFinding)
                 WHERE n.user_id = $uid AND n.project_id = $pid{where}
+                SET n._prune_lock = true
+                REMOVE n._prune_lock
+                WITH n
+                WHERE NOT n:Muted
+                  AND coalesce(n.triage_source, '') <> 'human'
                 DETACH DELETE n
                 RETURN count(n) as deleted
                 """,
@@ -556,6 +685,19 @@ class SecretMixin:
                     f"""
                     MATCH (n:{label})
                     WHERE n.user_id = $uid AND n.project_id = $pid{where}
+                    OPTIONAL MATCH (n)-[:HAS_FINDING]->(held:MultiscannerFinding)
+                    FOREACH (x IN CASE WHEN held IS NULL THEN [] ELSE [held] END |
+                      SET x._prune_lock = true
+                      REMOVE x._prune_lock)
+                    WITH DISTINCT n
+                    WHERE true
+                      // X7: an asset still holding a finding a person touched
+                      // survives, or that finding is orphaned and the board can
+                      // no longer say where it was found.
+                      AND NOT EXISTS {{
+                        MATCH (n)-[:HAS_FINDING]->(f:MultiscannerFinding)
+                        WHERE f:Muted OR coalesce(f.triage_source, '') = 'human'
+                      }}
                     DETACH DELETE n
                     RETURN count(n) as deleted
                     """,
@@ -628,11 +770,35 @@ class SecretMixin:
         asset_label = self.TRUFFLEHOG_ASSET_LABELS.get(
             asset_kind, "MultiscannerEndpoint")
 
+        # Only a finished run re-checked everything its source covers. A stopped
+        # container leaves its incremental save ("in_progress") and a failed run
+        # writes "error" with no findings, so clearing or pruning on either
+        # deletes findings nobody re-checked. Those runs are upserted only; every
+        # node MERGEs on a deterministic id, so skipping the clear cannot
+        # duplicate anything. A run the runner marked `incomplete` finished with
+        # findings but TruffleHog failed on part of its target (an image that
+        # would not pull), so it is upserted only too.
+        run_status = str(trufflehog_data.get("status") or "").strip().lower()
+        run_incomplete = bool(trufflehog_data.get("incomplete"))
+        run_completed = run_status == "completed" and not run_incomplete
+
+        # X7: taken BEFORE the clear and the ingest, so everything this run
+        # writes has a later `updated_at` and survives the prune at the end.
+        run_started_at = run_timestamp()
+
         with self.driver.session() as session:
-            # SCOPED clear, never the blanket one: this reaps only this source's
-            # previous run (and any partial nodes a crashed run left behind).
-            clear_stats = self.clear_trufflehog_data(user_id, project_id, source=source)
-            print(f"[*][graph-db] Pre-cleared {source}: {clear_stats}")
+            if run_completed:
+                # SCOPED clear, never the blanket one: this reaps only this
+                # source's previous run (and any partial nodes a crashed run
+                # left behind).
+                clear_stats = self.clear_trufflehog_data(user_id, project_id, source=source)
+                print(f"[*][graph-db] Pre-cleared {source}: {clear_stats}")
+            elif run_incomplete:
+                print(f"[*][graph-db] {source} run completed with part of its target "
+                      f"unscanned: keeping its previous findings, no clear and no prune")
+            else:
+                print(f"[*][graph-db] {source} run is '{run_status or 'unknown'}', not "
+                      f"completed: keeping its previous findings, no clear and no prune")
 
             scan_id = f"multiscanner-scan-{user_id}-{project_id}-{source}"
             scan_props = {
@@ -810,5 +976,15 @@ class SecretMixin:
 
             if stats["errors"]:
                 print(f"[!][graph-db] {len(stats['errors'])} errors occurred")
+
+        # X7: the clear above spares the findings a person touched, so this is
+        # the only thing that ever marks one of them resolved when the secret is
+        # gone. Scoped to THIS source id (`MultiscannerFinding.source`), so a
+        # Docker run cannot touch HuggingFace findings. Only after an ingest
+        # that wrote something: a run that wrote nothing is a failed scan.
+        if stats["findings_created"]:
+            if run_completed:
+                stats["pruned"] = self.prune_unseen_findings(
+                    user_id, project_id, [source], run_started_at)
 
         return stats

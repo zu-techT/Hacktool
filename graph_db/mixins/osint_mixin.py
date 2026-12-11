@@ -15,10 +15,119 @@ Provides methods to ingest OSINT enrichment data:
 - update_graph_from_criminalip
 """
 
+import logging
 import re
 import json
 from datetime import datetime, timezone
+from typing import Optional
+
+from graph_db.cert_key import build_cert_key
+from graph_db.cpe_resolver import _is_ip_address
+from graph_db.mixins.recon.scope import (
+    IN_SCOPE, OUT_OF_SCOPE, attach_for_host, attach_roots, classify_host, home_domain,
+    org_for_scan_root, scope_groups_by_root,
+)
+from graph_db.mixins.recon.vuln_mixin import stable_vuln_id
 from urllib.parse import urlparse as _urlparse
+from graph_db.endpoint_paths import normalize_endpoint_path, split_url
+
+
+def _cvss_severity(cvss) -> str | None:
+    """CVSS v3 qualitative rating. None when there is no score: a blanket
+    severity on an ungraded advisory buries the graded ones."""
+    try:
+        score = float(cvss)
+    except (TypeError, ValueError):
+        return None
+    if score >= 9.0:
+        return "critical"
+    if score >= 7.0:
+        return "high"
+    if score >= 4.0:
+        return "medium"
+    if score > 0:
+        return "low"
+    return None
+
+
+def _shodan_cve_props(cve_entry: dict) -> dict:
+    """Properties a Shodan/InternetDB passive CVE carries. Unknown fields are
+    left out rather than set to None, which would erase what an earlier,
+    better-informed run stored."""
+    cve_id = cve_entry.get("cve_id", "")
+    cvss = cve_entry.get("cvss")
+    try:
+        cvss = float(cvss) if cvss is not None else None
+    except (TypeError, ValueError):
+        cvss = None
+    port = cve_entry.get("port")
+    props = {
+        "name": cve_id,
+        "cves": [cve_id],
+        # Rows written before this grading carry no detection_method; the
+        # Priority Board reads that as a catalog match, which they all were.
+        "detection_method": cve_entry.get("detection_method") or "passive_catalog",
+        "verified": bool(cve_entry.get("verified")),
+        "target_ip": cve_entry.get("ip") or None,
+        "target_port": int(port) if isinstance(port, int) or (isinstance(port, str) and port.isdigit()) else None,
+        "product": cve_entry.get("product") or None,
+        "version": cve_entry.get("version") or None,
+        "cvss_score": cvss,
+        "severity": _cvss_severity(cvss),
+    }
+    return {k: v for k, v in props.items() if v is not None}
+
+
+#: The passive CVE sources whose id ends in the IP (`shodan-<cve>-<ip>`,
+#: `criminalip-<cve>-<ip>`). Kept in step with PASSIVE_CVE_SOURCES in
+#: recon/helpers/finding_sources.py, which this package cannot import.
+_IP_KEYED_PASSIVE_SOURCES = ("shodan_api", "internetdb", "shodan", "shodan_host_lookup",
+                             "criminalip")
+
+_PASSIVE_CVE_ID = re.compile(r"^(?:shodan|criminalip)-CVE-\d{4}-\d+-(.+)$", re.IGNORECASE)
+
+
+def _ip_from_passive_cve_id(vid) -> str | None:
+    """The IP a Shodan or CriminalIP CVE's id names, or None."""
+    match = _PASSIVE_CVE_ID.match(str(vid or ""))
+    if not match:
+        return None
+    candidate = match.group(1)
+    return candidate if _is_ip_address(candidate) else None
+
+
+_CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
+
+
+def netlas_vuln_id(cve_id: str, ip: str, port) -> str:
+    """A Netlas finding's id: one per CVE, IP and port."""
+    return f"netlas-{cve_id}-{ip}-{port}"
+
+
+_SEVERITIES = ("info", "low", "medium", "high", "critical")
+
+
+def _history_severity(severity, live=False) -> str:
+    """A finding seen only in urlscan's history is at most high: critical needs
+    this scan to confirm it live."""
+    sev = str(severity or "medium").strip().lower()
+    if sev not in _SEVERITIES:
+        sev = "medium"
+    return sev if live or sev != "critical" else "high"
+
+
+# K19: one except block logs through `logger`, which was never defined here, so
+# the handler raised NameError while handling an error and took the whole
+# ExternalDomain batch with it.
+logger = logging.getLogger(__name__)
+
+
+def _names_left_to_the_hostnames_hook(recon_data: dict) -> bool:
+    """IP mode: a hostname a source saw on a target address is written only by
+    update_graph_from_ip_hostnames, which knows every source's evidence and
+    the selection rule's reason. Written here as well, it became a Subdomain
+    or an ExternalDomain with one source's partial view (B-14, B-15)."""
+    return bool(((recon_data or {}).get("metadata") or {}).get("ip_mode"))
 
 
 class OsintMixin:
@@ -52,7 +161,11 @@ class OsintMixin:
             stats["errors"].append("No shodan data found in recon_data")
             return stats
 
+        # `domain` is the scan root this group looked up. A host under any of
+        # the project's scan roots is in scope and joins its root's org Domain
+        # (attach_for_host); anything else is an ExternalDomain found by `home`.
         domain = recon_data.get("domain", "")
+        home = home_domain(recon_data)
 
         with self.driver.session() as session:
 
@@ -92,7 +205,8 @@ class OsintMixin:
                             """
                             MERGE (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
                                            user_id: $user_id, project_id: $project_id})
-                            ON CREATE SET p.state = 'open', p.source = 'shodan', p.updated_at = datetime()
+                            ON CREATE SET p.state = 'open', p.source = 'shodan', p.passive_only = true,
+                                          p.updated_at = datetime()
                             ON MATCH SET p.updated_at = datetime()
                             MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                             SET i.updated_at = datetime()
@@ -103,6 +217,53 @@ class OsintMixin:
                         )
                         stats["ports_created"] += 1
                         stats["relationships_created"] += 1
+
+                        # Certificate from Shodan's per-service ssl block
+                        # (Phase 0.6). Free data: Shodan already handshook.
+                        ssl_cert = svc.get("ssl") or {}
+                        if ssl_cert.get("subject_cn") or ssl_cert.get("fingerprint_sha256"):
+                            try:
+                                cert_key = build_cert_key(
+                                    fingerprint_sha256=ssl_cert.get("fingerprint_sha256"),
+                                    subject_cn=ssl_cert.get("subject_cn"),
+                                    issuer=ssl_cert.get("issuer"),
+                                    not_before=ssl_cert.get("not_before"),
+                                    not_after=ssl_cert.get("not_after"),
+                                )
+                                cert_props = {k: v for k, v in {
+                                    "subject_cn": ssl_cert.get("subject_cn") or None,
+                                    "issuer": ssl_cert.get("issuer"),
+                                    "issuer_cn": ssl_cert.get("issuer_cn"),
+                                    "serial": ssl_cert.get("serial"),
+                                    "not_before": ssl_cert.get("not_before"),
+                                    "not_after": ssl_cert.get("not_after"),
+                                    "fingerprint_sha256": ssl_cert.get("fingerprint_sha256"),
+                                    "expired": ssl_cert.get("expired"),
+                                    "jarm": ssl_cert.get("jarm"),
+                                    "ja3s": ssl_cert.get("ja3s"),
+                                    "cipher": ssl_cert.get("cipher"),
+                                    "tls_versions_supported": ssl_cert.get("versions") or None,
+                                }.items() if v is not None}
+                                session.run(
+                                    """
+                                    MERGE (c:Certificate {cert_key: $cert_key, user_id: $user_id,
+                                                          project_id: $project_id})
+                                    ON CREATE SET c.source = 'shodan'
+                                    SET c += $props,
+                                        c.observed_by = CASE WHEN 'shodan' IN coalesce(c.observed_by, [])
+                                                             THEN c.observed_by
+                                                             ELSE coalesce(c.observed_by, []) + 'shodan' END,
+                                        c.updated_at = datetime()
+                                    WITH c
+                                    MATCH (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+                                    MERGE (i)-[:HAS_CERTIFICATE]->(c)
+                                    """,
+                                    cert_key=cert_key, user_id=user_id, project_id=project_id,
+                                    props=cert_props, ip=ip,
+                                )
+                                stats["relationships_created"] += 1
+                            except Exception as e:
+                                stats.setdefault("errors", []).append(f"Shodan cert {ip}: {e}")
 
                         # MERGE Service (if product is known)
                         product = svc.get("product", "").strip()
@@ -142,7 +303,8 @@ class OsintMixin:
                                 """
                                 MERGE (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
                                                user_id: $user_id, project_id: $project_id})
-                                ON CREATE SET p.state = 'open', p.source = 'shodan', p.updated_at = datetime()
+                                ON CREATE SET p.state = 'open', p.source = 'shodan', p.passive_only = true,
+                                          p.updated_at = datetime()
                                 ON MATCH SET p.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                 SET i.updated_at = datetime()
@@ -160,15 +322,20 @@ class OsintMixin:
                     stats["errors"].append(f"Failed to enrich IP {ip}: {e}")
 
             # ── 2. Reverse DNS → Subdomain or ExternalDomain nodes ──
-            for ip, hostnames in shodan_data.get("reverse_dns", {}).items():
+            # A PTR answer is not forward DNS: the edge it creates carries
+            # source 'shodan_rdns' (and a domain-DNS record's 'shodan_dns'), so
+            # readers that mean "resolves now" skip it. ON CREATE only: an edge
+            # DNS wrote first stays forward DNS.
+            reverse_dns = ({} if _names_left_to_the_hostnames_hook(recon_data)
+                           else shodan_data.get("reverse_dns", {}))
+            for ip, hostnames in reverse_dns.items():
                 for hostname in hostnames:
                     if not hostname:
                         continue
                     try:
-                        # Check if hostname is in scope (belongs to target domain)
-                        is_in_scope = domain and (hostname == domain or hostname.endswith("." + domain))
+                        kind, root = attach_for_host(hostname, recon_data)
 
-                        if is_in_scope:
+                        if root:
                             session.run(
                                 """
                                 MERGE (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
@@ -176,27 +343,29 @@ class OsintMixin:
                                               s.discovered_at = datetime(), s.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                 SET i.updated_at = datetime()
-                                MERGE (s)-[:RESOLVES_TO {record_type: 'A', timestamp: datetime()}]->(i)
+                                MERGE (s)-[r:RESOLVES_TO]->(i)
+                                ON CREATE SET r.timestamp = datetime(), r.source = 'shodan_rdns'
+                                SET r.last_seen_at = datetime(),
+                                    r.record_type = coalesce(r.record_type,
+                                        CASE WHEN $ip CONTAINS ':' THEN 'AAAA' ELSE 'A' END)
                                 """,
                                 name=hostname, ip=ip, user_id=user_id, project_id=project_id
                             )
                             stats["subdomains_created"] += 1
                             stats["relationships_created"] += 1
 
-                            # Link to domain
-                            if domain:
-                                session.run(
-                                    """
-                                    MATCH (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
-                                    MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
-                                    MERGE (s)-[:BELONGS_TO]->(d)
-                                    MERGE (d)-[:HAS_SUBDOMAIN]->(s)
-                                    """,
-                                    name=hostname, domain=domain,
-                                    user_id=user_id, project_id=project_id
-                                )
-                                stats["relationships_created"] += 1
-                        else:
+                            session.run(
+                                """
+                                MATCH (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
+                                MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
+                                MERGE (s)-[:BELONGS_TO]->(d)
+                                MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                                """,
+                                name=hostname, domain=root,
+                                user_id=user_id, project_id=project_id
+                            )
+                            stats["relationships_created"] += 1
+                        elif kind == OUT_OF_SCOPE:
                             # Out-of-scope hostname → ExternalDomain
                             session.run(
                                 """
@@ -209,7 +378,7 @@ class OsintMixin:
                                 MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
                                 MERGE (ed)-[:DISCOVERED_BY]->(d)
                                 """,
-                                ed_domain=hostname, ip=ip, domain=domain,
+                                ed_domain=hostname, ip=ip, domain=home,
                                 user_id=user_id, project_id=project_id
                             )
                             stats["relationships_created"] += 1
@@ -218,17 +387,19 @@ class OsintMixin:
                         stats["errors"].append(f"Failed to create subdomain {hostname}: {e}")
 
             # ── 3. Domain DNS → Subdomain + DNSRecord nodes ──
+            # Shodan answers for the name recon queried (the org); its labels
+            # are relative to THAT name, never to this group's scan root, or an
+            # org record would be written as mail.<scan root> (§4.9).
             domain_dns = shodan_data.get("domain_dns", {})
+            dns_base = domain_dns.get("domain") or domain
             for sub_name in domain_dns.get("subdomains", []):
                 if not sub_name:
                     continue
-                fqdn = f"{sub_name}.{domain}" if domain and not sub_name.endswith(domain) else sub_name
-
-                # Check if the FQDN is in scope
-                is_in_scope = domain and (fqdn == domain or fqdn.endswith("." + domain))
+                fqdn = f"{sub_name}.{dns_base}" if dns_base and not sub_name.endswith(dns_base) else sub_name
+                kind, root = attach_for_host(fqdn, recon_data)
 
                 try:
-                    if is_in_scope:
+                    if root:
                         session.run(
                             """
                             MERGE (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
@@ -239,19 +410,18 @@ class OsintMixin:
                         )
                         stats["subdomains_created"] += 1
 
-                        if domain:
-                            session.run(
-                                """
-                                MATCH (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
-                                MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
-                                MERGE (s)-[:BELONGS_TO]->(d)
-                                MERGE (d)-[:HAS_SUBDOMAIN]->(s)
-                                """,
-                                name=fqdn, domain=domain,
-                                user_id=user_id, project_id=project_id
-                            )
-                            stats["relationships_created"] += 1
-                    else:
+                        session.run(
+                            """
+                            MATCH (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
+                            MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
+                            MERGE (s)-[:BELONGS_TO]->(d)
+                            MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                            """,
+                            name=fqdn, domain=root,
+                            user_id=user_id, project_id=project_id
+                        )
+                        stats["relationships_created"] += 1
+                    elif kind == OUT_OF_SCOPE:
                         # Out-of-scope → ExternalDomain
                         session.run(
                             """
@@ -263,7 +433,7 @@ class OsintMixin:
                             MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
                             MERGE (ed)-[:DISCOVERED_BY]->(d)
                             """,
-                            ed_domain=fqdn, domain=domain,
+                            ed_domain=fqdn, domain=home,
                             user_id=user_id, project_id=project_id
                         )
 
@@ -276,7 +446,9 @@ class OsintMixin:
                 rec_sub = record.get("subdomain", "")
                 if not rec_type or not rec_value:
                     continue
-                fqdn = f"{rec_sub}.{domain}" if rec_sub and domain else domain
+                fqdn = f"{rec_sub}.{dns_base}" if rec_sub and dns_base else dns_base
+                if attach_for_host(fqdn, recon_data)[0] != IN_SCOPE:
+                    continue
                 try:
                     session.run(
                         """
@@ -296,7 +468,10 @@ class OsintMixin:
                             MATCH (s:Subdomain {name: $subdomain, user_id: $user_id, project_id: $project_id})
                             MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                             SET i.updated_at = datetime()
-                            MERGE (s)-[:RESOLVES_TO {record_type: $type, timestamp: datetime()}]->(i)
+                            MERGE (s)-[r:RESOLVES_TO]->(i)
+                            ON CREATE SET r.timestamp = datetime(), r.source = 'shodan_dns'
+                            SET r.last_seen_at = datetime(),
+                                r.record_type = coalesce(r.record_type, $type)
                             """,
                             subdomain=fqdn, ip=rec_value, type=rec_type,
                             user_id=user_id, project_id=project_id
@@ -315,15 +490,37 @@ class OsintMixin:
                     continue
                 vuln_id = f"shodan-{cve_id}-{ip}"
                 try:
+                    # Refreshed on every run that still reports it, so a row
+                    # written before the evidence fields existed gains them.
+                    # Only what this run knows is written, and the grade only
+                    # rises: a run that fell back to InternetDB (the host API
+                    # refused or paused) must not erase a banner's evidence.
+                    # The IP is the finding's only parent; a Service parent
+                    # would make the board read its product name as the host.
+                    props = _shodan_cve_props(cve_entry)
+                    method = props.pop("detection_method")
+                    verified = props.pop("verified")
+                    # A full run's port scan decides port_confirmed, an unknown
+                    # (None) included; an entry with no verdict at all (partial
+                    # recon could not say) leaves the stored one alone.
                     session.run(
                         """
-                        MERGE (v:Vulnerability {id: $vuln_id})
-                        ON CREATE SET v.source = $source, v.name = $cve_id,
-                                      v.cves = [$cve_id], v.user_id = $user_id,
-                                      v.project_id = $project_id, v.updated_at = datetime()
+                        MERGE (v:Vulnerability {id: $vuln_id, user_id: $user_id,
+                                                project_id: $project_id})
+                        ON CREATE SET v.source = $source
+                        SET v += $props, v.updated_at = datetime(),
+                            v.verified = coalesce(v.verified, false) OR $verified
+                        FOREACH (_ IN CASE WHEN $set_port_confirmed THEN [1] ELSE [] END |
+                          SET v.port_confirmed = $port_confirmed)
+                        WITH v, {passive_catalog: 0, passive_version_match: 1, passive_verified: 2} AS rank
+                        SET v.detection_method = CASE
+                            WHEN coalesce(rank[v.detection_method], -1) > rank[$method]
+                            THEN v.detection_method ELSE $method END
                         """,
-                        vuln_id=vuln_id, cve_id=cve_id, source=cve_source,
-                        user_id=user_id, project_id=project_id
+                        vuln_id=vuln_id, source=cve_source, props=props, method=method,
+                        verified=verified, user_id=user_id, project_id=project_id,
+                        set_port_confirmed="port_confirmed" in cve_entry,
+                        port_confirmed=cve_entry.get("port_confirmed"),
                     )
                     stats["vulnerabilities_created"] += 1
 
@@ -341,18 +538,20 @@ class OsintMixin:
 
                     session.run(
                         """
-                        MATCH (v:Vulnerability {id: $vuln_id})
+                        MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id,
+                                                project_id: $project_id})
                         MATCH (c:CVE {id: $cve_id})
                         MERGE (v)-[:INCLUDES_CVE]->(c)
                         """,
-                        vuln_id=vuln_id, cve_id=cve_id
+                        vuln_id=vuln_id, cve_id=cve_id,
+                        user_id=user_id, project_id=project_id
                     )
                     stats["relationships_created"] += 1
 
                     session.run(
                         """
                         MATCH (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
-                        MATCH (v:Vulnerability {id: $vuln_id})
+                        MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                         MERGE (i)-[:HAS_VULNERABILITY]->(v)
                         """,
                         ip=ip, vuln_id=vuln_id,
@@ -379,6 +578,43 @@ class OsintMixin:
 
         return stats
 
+    def backfill_passive_cve_hosts(self, user_id: str, project_id: str) -> int:
+        """Give older Shodan and CriminalIP CVEs the `target_ip` their id names.
+
+        The recon prune keeps an IP the run could not look up by matching a
+        finding's host fields, and `target_ip` is the only one these carry.
+        Shodan stores it since its evidence grading, CriminalIP since its CVEs
+        are pruned at all; a row written before would otherwise be deleted
+        when its IP was the one not re-checked. Run before the prune. Never
+        writes `updated_at`; idempotent.
+        """
+        with self.driver.session() as session:
+            rows = []
+            for record in session.run(
+                """
+                MATCH (v:Vulnerability {user_id: $uid, project_id: $pid})
+                WHERE v.target_ip IS NULL AND v.source IN $sources
+                RETURN v.id AS id
+                """,
+                uid=user_id, pid=project_id, sources=list(_IP_KEYED_PASSIVE_SOURCES),
+            ):
+                ip = _ip_from_passive_cve_id(record["id"])
+                if ip:
+                    rows.append({"id": record["id"], "ip": ip})
+            if not rows:
+                return 0
+            session.run(
+                """
+                UNWIND $rows AS r
+                MATCH (v:Vulnerability {id: r.id, user_id: $uid, project_id: $pid})
+                WHERE v.target_ip IS NULL
+                SET v.target_ip = r.ip
+                """,
+                rows=rows, uid=user_id, pid=project_id,
+            )
+        print(f"[*][graph-db] Backfilled target_ip on {len(rows)} older passive CVE(s)")
+        return len(rows)
+
 
     def update_graph_from_urlscan_discovery(self, recon_data: dict, user_id: str, project_id: str) -> dict:
         """
@@ -398,46 +634,65 @@ class OsintMixin:
         }
 
         urlscan_data = recon_data.get("urlscan", {})
-        if not urlscan_data or urlscan_data.get("results_count", 0) == 0:
+        # The redirect search can find start hosts when the main search found nothing.
+        if not urlscan_data or (urlscan_data.get("results_count", 0) == 0
+                                and not urlscan_data.get("redirect_start_hosts")):
             return stats
 
         domain = recon_data.get("domain", "")
+        # `domain` is the scan root this pass looked up; a host under any of the
+        # run's scan roots is in scope and joins its root's org Domain. A scan
+        # root itself is a Subdomain only when its group made it a target
+        # (attach_for_host); a legacy file, with no scope groups, never makes
+        # an apex a Subdomain, as before.
+        home = home_domain(recon_data)
+        roots = attach_roots(recon_data)
+        apexes = set() if scope_groups_by_root(recon_data) else {r.lower() for r in roots}
 
         with self.driver.session() as session:
 
             # ── 1. Subdomain + IP discovery ──
+            # A visit's page.ip is history, not current DNS: written only as
+            # HISTORICALLY_RESOLVED_TO {source: 'urlscan'} (S5), only for a host
+            # the scan may target and a routable address the RoE does not
+            # exclude (urlscan_enrich tags each entry; an entry without the tag,
+            # from an older recon file, gets no IP at all), and only through an
+            # existing Subdomain, so no orphan IP is left (B11).
             seen_subs = set()
-            seen_ips = set()
-            seen_sub_ip_links = set()
+            history: dict = {}
             for entry in urlscan_data.get("entries", []):
                 subdomain = entry.get("domain", "")
-                ip = entry.get("ip", "")
-                asn = entry.get("asn", "")
-                asn_name = entry.get("asn_name", "")
-                country = entry.get("country", "")
+                in_scope = entry.get("in_scope", True)
 
                 # Create/update subdomain or external domain node
-                if subdomain and subdomain != domain and subdomain not in seen_subs:
+                if subdomain and subdomain.lower() not in apexes and subdomain not in seen_subs:
                     seen_subs.add(subdomain)
-                    is_in_scope = domain and (subdomain == domain or subdomain.endswith("." + domain))
+                    kind, root = attach_for_host(subdomain, recon_data)
                     try:
-                        if is_in_scope:
-                            session.run(
+                        if root and in_scope:
+                            # MATCH, never MERGE: the run's domain write (or
+                            # ensure_root_domains, in a batch) made the root's
+                            # Domain, and creating one here could leave a Domain
+                            # the scope no longer names. Unverified until DNS
+                            # resolves it: urlscan only saw it in the past.
+                            rec = session.run(
                                 """
-                                MERGE (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
+                                MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
                                 SET d.updated_at = datetime()
                                 MERGE (s:Subdomain {name: $subdomain, user_id: $uid, project_id: $pid})
-                                ON CREATE SET s.discovered_by = 'urlscan', s.status = 'resolved',
-                                              s.updated_at = datetime()
+                                ON CREATE SET s.source = 'urlscan', s.discovered_by = 'urlscan',
+                                              s.status = 'unverified', s.updated_at = datetime()
                                 MERGE (d)-[:HAS_SUBDOMAIN]->(s)
                                 MERGE (s)-[:BELONGS_TO]->(d)
+                                RETURN count(s) AS n
                                 """,
-                                domain=domain, subdomain=subdomain,
+                                domain=root, subdomain=subdomain,
                                 uid=user_id, pid=project_id
-                            )
-                            stats["subdomains_created"] += 1
-                            stats["relationships_created"] += 1
-                        else:
+                            ).single()
+                            if rec and rec["n"]:
+                                stats["subdomains_created"] += 1
+                                stats["relationships_created"] += 1
+                        elif kind == OUT_OF_SCOPE:
                             session.run(
                                 """
                                 MERGE (ed:ExternalDomain {domain: $ed_domain, user_id: $uid, project_id: $pid})
@@ -448,53 +703,75 @@ class OsintMixin:
                                 MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
                                 MERGE (ed)-[:DISCOVERED_BY]->(d)
                                 """,
-                                ed_domain=subdomain, domain=domain,
+                                ed_domain=subdomain, domain=home,
                                 uid=user_id, pid=project_id
                             )
                     except Exception as e:
                         stats["errors"].append(f"Subdomain {subdomain}: {e}")
 
-                # Enrich IP with ASN/country (deduplicate — many entries share the same IP)
-                if ip and ip not in seen_ips:
-                    seen_ips.add(ip)
-                    try:
-                        props = {k: v for k, v in {
-                            "country": country or None,
-                            "asn": asn or None,
-                            "asn_name": asn_name or None,
+                ip = entry.get("ip", "")
+                if subdomain and ip and entry.get("ip_in_scope") and subdomain.lower() not in apexes:
+                    key = (subdomain, ip)
+                    seen = entry.get("scan_time") or ""
+                    slot = history.setdefault(key, {
+                        "first": seen, "last": seen,
+                        "props": {k: v for k, v in {
+                            "country": entry.get("country") or None,
+                            "asn": entry.get("asn") or None,
+                            "asn_name": entry.get("asn_name") or None,
                             "urlscan_enriched": True,
-                        }.items() if v is not None}
+                        }.items() if v is not None},
+                    })
+                    if seen:
+                        slot["first"] = min(slot["first"] or seen, seen)
+                        slot["last"] = max(slot["last"] or seen, seen)
 
-                        session.run(
-                            """
-                            MERGE (i:IP {address: $ip, user_id: $uid, project_id: $pid})
-                            SET i += $props, i.updated_at = datetime()
-                            """,
-                            ip=ip, uid=user_id, pid=project_id, props=props
-                        )
+            for (subdomain, ip), slot in history.items():
+                try:
+                    rec = session.run(
+                        """
+                        MATCH (s:Subdomain {name: $subdomain, user_id: $uid, project_id: $pid})
+                        MERGE (i:IP {address: $ip, user_id: $uid, project_id: $pid})
+                        SET i += $props, i.updated_at = datetime()
+                        MERGE (s)-[r:HISTORICALLY_RESOLVED_TO {source: 'urlscan'}]->(i)
+                        ON CREATE SET r.first_seen = $first, r.last_seen = $last
+                        ON MATCH SET r.first_seen = CASE WHEN $first <> '' AND (r.first_seen IS NULL OR r.first_seen = '' OR $first < r.first_seen) THEN $first ELSE r.first_seen END,
+                                     r.last_seen = CASE WHEN $last > coalesce(r.last_seen, '') THEN $last ELSE r.last_seen END
+                        RETURN count(r) AS n
+                        """,
+                        subdomain=subdomain, ip=ip, props=slot["props"],
+                        first=slot["first"], last=slot["last"],
+                        uid=user_id, pid=project_id
+                    ).single()
+                    if rec and rec["n"]:
                         stats["ips_enriched"] += 1
-                    except Exception as e:
-                        stats["errors"].append(f"IP {ip}: {e}")
+                        stats["relationships_created"] += 1
+                except Exception as e:
+                    stats["errors"].append(f"IP history {subdomain}->{ip}: {e}")
 
-                # Link subdomain -> IP (deduplicate the pair, skip root domain)
-                if subdomain and ip and subdomain != domain:
-                    link_key = (subdomain, ip)
-                    if link_key not in seen_sub_ip_links:
-                        seen_sub_ip_links.add(link_key)
-                        try:
-                            session.run(
-                                """
-                                MATCH (s:Subdomain {name: $subdomain, user_id: $uid, project_id: $pid})
-                                MERGE (i:IP {address: $ip, user_id: $uid, project_id: $pid})
-                                SET i.updated_at = datetime()
-                                MERGE (s)-[:RESOLVES_TO]->(i)
-                                """,
-                                subdomain=subdomain, ip=ip,
-                                uid=user_id, pid=project_id
-                            )
-                            stats["relationships_created"] += 1
-                        except Exception as e:
-                            stats["errors"].append(f"Link {subdomain}->{ip}: {e}")
+            # Hosts a visit STARTED on and urlscan saw nowhere else (the
+            # redirect search): no IP, since the visit's page.ip is the other
+            # site's address.
+            for host in urlscan_data.get("redirect_start_hosts") or []:
+                if not host or host in seen_subs or host.lower() in apexes:
+                    continue
+                seen_subs.add(host)
+                kind, root = attach_for_host(host, recon_data)
+                if kind != IN_SCOPE or not root:
+                    continue
+                try:
+                    session.run(
+                        """
+                        MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
+                        MERGE (s:Subdomain {name: $subdomain, user_id: $uid, project_id: $pid})
+                        ON CREATE SET s.source = 'urlscan', s.discovered_by = 'urlscan',
+                                      s.status = 'unverified', s.updated_at = datetime()
+                        MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                        MERGE (s)-[:BELONGS_TO]->(d)
+                        """, domain=root, subdomain=host, uid=user_id, pid=project_id)
+                    stats["subdomains_created"] += 1
+                except Exception as e:
+                    stats["errors"].append(f"Redirect start host {host}: {e}")
 
             # ── 2. Domain age enrichment ──
             domain_age = urlscan_data.get("domain_age_days")
@@ -512,7 +789,7 @@ class OsintMixin:
                         MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
                         SET d += $props, d.updated_at = datetime()
                         """,
-                        domain=domain, uid=user_id, pid=project_id, props=props
+                        domain=home, uid=user_id, pid=project_id, props=props
                     )
                     stats["domain_enriched"] = True
                 except Exception as e:
@@ -543,7 +820,9 @@ class OsintMixin:
         }
 
         urlscan_data = recon_data.get("urlscan", {})
-        if not urlscan_data or urlscan_data.get("results_count", 0) == 0:
+        if not urlscan_data or (urlscan_data.get("results_count", 0) == 0
+                                and not urlscan_data.get("redirect_entries")
+                                and not urlscan_data.get("quarantined_urls")):
             return stats
 
         with self.driver.session() as session:
@@ -553,7 +832,9 @@ class OsintMixin:
             baseurl_data: dict[str, dict] = {}
             for entry in urlscan_data.get("entries", []):
                 url = entry.get("url", "")
-                if not url:
+                # A quarantined visit's screenshot and scan ID open the
+                # unmasked scan on urlscan: never the BaseURL's evidence.
+                if not url or entry.get("quarantined"):
                     continue
                 try:
                     parsed = _urlparse(url)
@@ -566,6 +847,10 @@ class OsintMixin:
                         "screenshot_url": entry.get("screenshot_url", ""),
                         "server": entry.get("server", ""),
                         "title": entry.get("title", ""),
+                        "tls_issuer": entry.get("tls_issuer", ""),
+                        "tls_valid_days": entry.get("tls_valid_days"),
+                        "tls_valid_from": entry.get("tls_valid_from", ""),
+                        "tls_age_days": entry.get("tls_age_days"),
                     }
 
             for base_url, data in baseurl_data.items():
@@ -575,6 +860,13 @@ class OsintMixin:
                         "urlscan_server": data["server"] or None,
                         "urlscan_title": data["title"] or None,
                         "urlscan_enriched": True,
+                        # Phase 0.6: urlscan already parses these and they were
+                        # dropped on the floor. Certificate posture for free, on
+                        # a page we never had to fetch ourselves.
+                        "urlscan_tls_issuer": data.get("tls_issuer") or None,
+                        "urlscan_tls_valid_days": data.get("tls_valid_days"),
+                        "urlscan_tls_valid_from": data.get("tls_valid_from") or None,
+                        "urlscan_tls_age_days": data.get("tls_age_days"),
                     }.items() if v is not None}
 
                     if props:
@@ -596,8 +888,9 @@ class OsintMixin:
             # ── 2. Create Endpoint + Parameter nodes for URLs with paths ──
             for url_entry in urlscan_data.get("urls_with_paths", []):
                 base_url = url_entry.get("base_url", "")
-                path = url_entry.get("path", "")
+                path = normalize_endpoint_path(url_entry.get("path", "")) if url_entry.get("path") else ""
                 full_url = url_entry.get("full_url", "")
+                unmasked_url = url_entry.get("unmasked_url") or None
                 params = url_entry.get("params", {})
 
                 if not base_url or not path:
@@ -613,21 +906,31 @@ class OsintMixin:
                                            user_id: $uid, project_id: $pid})
                         ON CREATE SET e.source = 'urlscan', e.full_url = $full_url,
                                       e.has_parameters = $has_params, e.updated_at = datetime()
+                        SET e.full_url = CASE WHEN e.source = 'urlscan' THEN $full_url ELSE e.full_url END
+                        SET e.unmasked_url = CASE WHEN e.source = 'urlscan' THEN $unmasked_url ELSE e.unmasked_url END
+                        SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
+                        SET e += $file_props
                         MERGE (bu)-[:HAS_ENDPOINT]->(e)
                         RETURN e.path AS path
                         """,
-                        base_url=base_url, path=path, full_url=full_url,
-                        has_params=has_params, uid=user_id, pid=project_id
+                        base_url=base_url, path=path, full_url=full_url, unmasked_url=unmasked_url,
+                        has_params=has_params, uid=user_id, pid=project_id,
+                        # Item 3: a document's type, its content type, and a
+                        # sensitive file's kind (partial Route Exposure reads it).
+                        file_props={k: url_entry[k] for k in
+                                    ("document_type", "urlscan_mime_type", "urlscan_file_kind")
+                                    if url_entry.get(k)},
                     )
                     record = result.single()
                     if record:
                         stats["endpoints_created"] += 1
                         stats["relationships_created"] += 1
 
-                        # Create Parameter nodes from query string
-                        for param_name, param_value in params.items():
+                        # Parameter nodes from the query string: names only. An
+                        # archived value is someone's old request, so none is
+                        # stored (S4); a value an older run stored is removed.
+                        for param_name in params:
                             try:
-                                sample_val = param_value if isinstance(param_value, str) else str(param_value)
                                 session.run(
                                     """
                                     MATCH (e:Endpoint {path: $path, method: 'GET', baseurl: $base_url,
@@ -635,12 +938,12 @@ class OsintMixin:
                                     MERGE (p:Parameter {name: $param_name, position: 'query',
                                                         endpoint_path: $path, baseurl: $base_url,
                                                         user_id: $uid, project_id: $pid})
-                                    ON CREATE SET p.source = 'urlscan', p.sample_value = $sample_val,
-                                                  p.is_injectable = false, p.updated_at = datetime()
+                                    ON CREATE SET p.source = 'urlscan', p.is_injectable = false,
+                                                  p.updated_at = datetime()
+                                    REMOVE p.sample_value
                                     MERGE (e)-[:HAS_PARAMETER]->(p)
                                     """,
                                     path=path, base_url=base_url, param_name=param_name,
-                                    sample_val=sample_val[:500],
                                     uid=user_id, pid=project_id
                                 )
                                 stats["parameters_created"] += 1
@@ -653,8 +956,109 @@ class OsintMixin:
                 except Exception as e:
                     stats["errors"].append(f"Endpoint {path}: {e}")
 
+            # ── 2b. Item 1: the target's own URL a visit started on before it
+            # was redirected away. Names only; the other site's origin is the
+            # redirect target, kept as a label and never scanned.
+            stats["redirect_endpoints"] = 0
+            for row in urlscan_data.get("redirect_entries") or []:
+                base_url = row.get("base_url", "")
+                path = normalize_endpoint_path(row.get("path") or "/")
+                if not base_url:
+                    continue
+                try:
+                    rec = session.run(
+                        """
+                        MATCH (bu:BaseURL {url: $base_url, user_id: $uid, project_id: $pid})
+                        MERGE (e:Endpoint {path: $path, method: 'GET', baseurl: $base_url,
+                                           user_id: $uid, project_id: $pid})
+                        ON CREATE SET e.source = 'urlscan', e.updated_at = datetime()
+                        SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
+                        SET e.urlscan_redirect_target = $target,
+                            e.has_parameters = coalesce(e.has_parameters, false) OR size($names) > 0
+                        MERGE (bu)-[:HAS_ENDPOINT]->(e)
+                        WITH e
+                        UNWIND (CASE WHEN size($names) = 0 THEN [null] ELSE $names END) AS name
+                        WITH e, name WHERE name IS NOT NULL
+                        MERGE (p:Parameter {name: name, position: 'query', endpoint_path: $path,
+                                            baseurl: $base_url, user_id: $uid, project_id: $pid})
+                        ON CREATE SET p.source = 'urlscan', p.is_injectable = false,
+                                      p.updated_at = datetime()
+                        MERGE (e)-[:HAS_PARAMETER]->(p)
+                        RETURN count(DISTINCT e) AS n
+                        """,
+                        base_url=base_url, path=path, target=row.get("end_origin") or "",
+                        names=[n for n in row.get("param_names") or [] if isinstance(n, str) and n],
+                        uid=user_id, pid=project_id,
+                    ).single()
+                    if rec is not None:
+                        stats["redirect_endpoints"] += 1
+                except Exception as e:
+                    stats["errors"].append(f"Redirect endpoint {path}: {e}")
+
+            # ── 3. Quarantined URLs: a leaked one-time link, a secret, a state-
+            # changing link with a value, a web-shell trace. The Endpoint is
+            # kept (the path, masked, and the parameter NAMES) so the agent and
+            # the operator see it, flagged so every reader that turns graph
+            # Endpoints into requests skips it. A plain SET flags one another
+            # tool wrote too; its full_url and parameter values are removed.
+            # The links themselves go to unmasked_url / unmasked_urls, which no
+            # request builder reads: they are for the operator to open.
+            stats["endpoints_quarantined"] = 0
+            quarantined_rows = [r for r in urlscan_data.get("quarantined_urls", []) or []
+                                if isinstance(r, dict)]
+            unmasked_by_endpoint: dict = {}
+            for row in sorted(quarantined_rows, key=lambda r: str(r.get("scan_time") or ""),
+                              reverse=True):
+                key = (row.get("base_url", ""),
+                       normalize_endpoint_path(row.get("path", "")) if row.get("path") else "")
+                links = unmasked_by_endpoint.setdefault(key, [])
+                link = row.get("unmasked_url")
+                if isinstance(link, str) and link and link not in links and len(links) < 25:
+                    links.append(link)
+            for row in quarantined_rows:
+                base_url = row.get("base_url", "")
+                path = normalize_endpoint_path(row.get("path", "")) if row.get("path") else ""
+                if not base_url or not path:
+                    continue
+                unmasked_urls = unmasked_by_endpoint.get((base_url, path)) or []
+                try:
+                    rec = session.run(
+                        """
+                        MATCH (bu:BaseURL {url: $base_url, user_id: $uid, project_id: $pid})
+                        MERGE (e:Endpoint {path: $path, method: 'GET', baseurl: $base_url,
+                                           user_id: $uid, project_id: $pid})
+                        ON CREATE SET e.source = 'urlscan', e.updated_at = datetime()
+                        SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
+                        SET e.quarantined = true, e.quarantine_reasons = $reasons,
+                            e.has_parameters = coalesce(e.has_parameters, false) OR size($names) > 0
+                        SET e.unmasked_url = CASE WHEN size($unmasked_urls) > 0 THEN $unmasked_urls[0] ELSE e.unmasked_url END,
+                            e.unmasked_urls = CASE WHEN size($unmasked_urls) > 0 THEN $unmasked_urls ELSE e.unmasked_urls END
+                        REMOVE e.full_url
+                        MERGE (bu)-[:HAS_ENDPOINT]->(e)
+                        WITH e
+                        UNWIND (CASE WHEN size($names) = 0 THEN [null] ELSE $names END) AS name
+                        WITH e, name WHERE name IS NOT NULL
+                        MERGE (p:Parameter {name: name, position: 'query', endpoint_path: $path,
+                                            baseurl: $base_url, user_id: $uid, project_id: $pid})
+                        ON CREATE SET p.source = 'urlscan', p.is_injectable = false,
+                                      p.updated_at = datetime()
+                        REMOVE p.sample_value, p.sample_values
+                        MERGE (e)-[:HAS_PARAMETER]->(p)
+                        RETURN count(DISTINCT e) AS n
+                        """,
+                        base_url=base_url, path=path, reasons=list(row.get("reasons") or []),
+                        unmasked_urls=unmasked_urls,
+                        names=[n for n in row.get("param_names") or [] if isinstance(n, str) and n],
+                        uid=user_id, pid=project_id,
+                    ).single()
+                    if rec is not None:
+                        stats["endpoints_quarantined"] += 1
+                except Exception as e:
+                    stats["errors"].append(f"Quarantined endpoint {path}: {e}")
+
             print(f"[+][graph-db] URLScan enrichment: {stats['baseurls_enriched']} BaseURLs enriched, "
-                  f"{stats['endpoints_created']} endpoints, {stats['parameters_created']} parameters")
+                  f"{stats['endpoints_created']} endpoints, {stats['parameters_created']} parameters, "
+                  f"{stats['endpoints_quarantined']} quarantined")
             if stats["baseurls_not_found"]:
                 print(f"[*][graph-db] {stats['baseurls_not_found']} BaseURLs not in graph (stale URLScan data, expected)")
             if stats["endpoints_skipped"]:
@@ -665,6 +1069,175 @@ class OsintMixin:
         return stats
 
 
+    def update_graph_from_urlscan_takeover(self, recon_data: dict, user_id: str,
+                                           project_id: str) -> dict:
+        """The takeover verdict's findings (item 5), decided after httpx: the
+        same writer, reading only that list."""
+        return self.update_graph_from_urlscan_findings(recon_data, user_id, project_id,
+                                                       keys=("takeover_findings",))
+
+    def update_graph_from_archive_leaks(self, recon_data: dict, user_id: str, project_id: str) -> dict:
+        """The leaked one-time links and secrets the web archives' URLs carried
+        (GAU, ParamSpider: `resource_enum.archive_leaks`): the URLs the
+        quarantine keeps out of every request list. Same shape and writer as
+        urlscan's, as Vulnerability / Secret {source: 'url_archive'}."""
+        leaks = (recon_data.get("resource_enum") or {}).get("archive_leaks") or {}
+        return self.update_graph_from_urlscan_findings(
+            recon_data, user_id, project_id, keys=("findings",), data=leaks,
+            source="url_archive", secret_source="url_archive", id_prefix="archive",
+            label="Archive leaks")
+
+    def update_graph_from_urlscan_findings(self, recon_data: dict, user_id: str, project_id: str,
+                                           keys: tuple = ("findings", "problem_pages"),
+                                           data: Optional[dict] = None,
+                                           source: str = "urlscan_leak",
+                                           secret_source: str = "urlscan",
+                                           id_prefix: str = "urlscan",
+                                           label: str = "URLScan findings") -> dict:
+        """The findings urlscan's history gives about the target: leaked links,
+        exposed files, open redirects, problem and takeover pages (Vulnerability
+        {source: 'urlscan_leak'}) and secrets written in URLs (Secret {source:
+        'urlscan'}).
+
+        Its own writer, queued with the discovery writer (GROUP 1), not the
+        enrichment one, which runs only inside the httpx step. `keys` names the
+        urlscan lists to read: the takeover verdict, decided after httpx, is a
+        second call that writes only its own list. It never prunes.
+
+        Every finding is a public record ("seen in a public urlscan scan on
+        DATE"), never confirmed by RedAmon and never an agent lead: no
+        needs_agent_confirmation. History alone is at most high.
+        """
+        stats = {"findings_written": 0, "secrets_written": 0, "skipped_out_of_scope": 0, "errors": []}
+        urlscan_data = data if data is not None else (recon_data.get("urlscan") or {})
+        rows = [f for key in keys for f in (urlscan_data.get(key) or []) if isinstance(f, dict)]
+        secrets = [s for s in (urlscan_data.get("url_secrets") or []) if isinstance(s, dict)] \
+            if "findings" in keys else []
+        if not rows and not secrets:
+            return stats
+
+        def _parent(session, host: str, rel: str, label: str, node_id: str) -> bool:
+            kind, org = attach_for_host(host, recon_data)
+            if kind != IN_SCOPE or not org:
+                return False
+            if host.strip().lower() == org.strip().lower():
+                session.run(
+                    f"""
+                    MATCH (d:Domain {{name: $org, user_id: $uid, project_id: $pid}})
+                    MATCH (n:{label} {{id: $id, user_id: $uid, project_id: $pid}})
+                    MERGE (d)-[:{rel}]->(n)
+                    """, org=org, id=node_id, uid=user_id, pid=project_id)
+                return True
+            # A host seen only in a visit's start URL has no Subdomain yet.
+            session.run(
+                f"""
+                MATCH (d:Domain {{name: $org, user_id: $uid, project_id: $pid}})
+                MERGE (s:Subdomain {{name: $host, user_id: $uid, project_id: $pid}})
+                ON CREATE SET s.source = $src, s.discovered_by = $src,
+                              s.status = 'unverified', s.updated_at = datetime()
+                MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                MERGE (s)-[:BELONGS_TO]->(d)
+                WITH s
+                MATCH (n:{label} {{id: $id, user_id: $uid, project_id: $pid}})
+                MERGE (s)-[:{rel}]->(n)
+                """, org=org, host=host.strip().lower(), id=node_id, uid=user_id, pid=project_id,
+                src=secret_source)
+            return True
+
+        with self.driver.session() as session:
+            for f in rows:
+                host = (f.get("host") or "").strip().lower()
+                ftype = f.get("type") or ""
+                if not host or not ftype:
+                    continue
+                kind = f.get("kind") or ""
+                path = f.get("path") or "/"
+                vid = f"{id_prefix}-" + stable_vuln_id(f"{ftype}:{kind}" if kind else ftype, path, host,
+                                                       user_id, project_id)
+                props = {k: v for k, v in (f.get("props") or {}).items()
+                         if v is not None and not isinstance(v, (dict, list)) or isinstance(v, list)
+                         and all(not isinstance(x, (dict, list)) for x in v)}
+                if f.get("kind_field") and kind:
+                    props[f["kind_field"]] = kind
+                props.update({
+                    "type": ftype,
+                    "name": f.get("name") or ftype,
+                    "description": f.get("description") or "",
+                    "severity": _history_severity(f.get("severity"), f.get("live")),
+                    "matched_at": f.get("url") or f"https://{host}{path}",
+                    "url": f.get("url") or f"https://{host}{path}",
+                    "hostname": host,
+                    "first_seen": f.get("first_seen") or "",
+                    "last_seen": f.get("last_seen") or "",
+                })
+                if f.get("urlscan_scan_id"):
+                    props["urlscan_scan_id"] = f["urlscan_scan_id"]
+                try:
+                    session.run(
+                        """
+                        MERGE (v:Vulnerability {id: $id, user_id: $uid, project_id: $pid})
+                        ON CREATE SET v.source = $source, v.created_at = datetime()
+                        SET v += $props, v.updated_at = datetime()
+                        """, id=vid, props=props, uid=user_id, pid=project_id, source=source)
+                    if _parent(session, host, "HAS_VULNERABILITY", "Vulnerability", vid):
+                        stats["findings_written"] += 1
+                    else:
+                        stats["skipped_out_of_scope"] += 1
+                        session.run(
+                            "MATCH (v:Vulnerability {id: $id, user_id: $uid, project_id: $pid}) "
+                            "WHERE NOT (v)--() DELETE v", id=vid, uid=user_id, pid=project_id)
+                except Exception as e:
+                    stats["errors"].append(f"urlscan finding {ftype}: {e}")
+
+            for sec in secrets:
+                host = (sec.get("host") or "").strip().lower()
+                stype = sec.get("secret_type") or ""
+                if not host or not stype:
+                    continue
+                # One Secret per distinct value (its HMAC); with no HMAC key, one
+                # per host, type and parameter.
+                ident = sec.get("value_hmac") or sec.get("param_name") or ""
+                sid = f"secret-{id_prefix}-" + stable_vuln_id(stype, ident, host, user_id, project_id)
+                props = {k: v for k, v in {
+                    "secret_type": stype,
+                    "param_name": sec.get("param_name"),
+                    "value_length": sec.get("value_length"),
+                    "value_hmac": sec.get("value_hmac"),
+                    "jwt_alg": sec.get("jwt_alg"),
+                    "jwt_expired": sec.get("jwt_expired"),
+                    "masked_url": sec.get("masked_url"),
+                    "secret_value": sec.get("secret_value") or None,
+                    "unmasked_url": sec.get("unmasked_url") or None,
+                    "archive_sources": sec.get("archive_sources") or None,
+                    "base_url": sec.get("base_url"),
+                    "severity": _history_severity(sec.get("severity"), False),
+                    "first_seen": sec.get("first_seen") or "",
+                    "last_seen": sec.get("last_seen") or "",
+                    "sighting_count": sec.get("count"),
+                }.items() if v is not None}
+                try:
+                    session.run(
+                        """
+                        MERGE (s:Secret {id: $id, user_id: $uid, project_id: $pid})
+                        ON CREATE SET s.source = $source, s.created_at = datetime()
+                        SET s += $props, s.updated_at = datetime()
+                        """, id=sid, props=props, uid=user_id, pid=project_id, source=secret_source)
+                    if _parent(session, host, "HAS_SECRET", "Secret", sid):
+                        stats["secrets_written"] += 1
+                    else:
+                        stats["skipped_out_of_scope"] += 1
+                        session.run(
+                            "MATCH (s:Secret {id: $id, user_id: $uid, project_id: $pid}) "
+                            "WHERE NOT (s)--() DELETE s", id=sid, uid=user_id, pid=project_id)
+                except Exception as e:
+                    stats["errors"].append(f"urlscan secret {stype}: {e}")
+
+        print(f"[+][graph-db] {label}: {stats['findings_written']} findings, "
+              f"{stats['secrets_written']} secrets")
+        if stats["errors"]:
+            print(f"[!][graph-db] {len(stats['errors'])} errors occurred")
+        return stats
+
     def update_graph_from_external_domains(self, recon_data, user_id, project_id):
         """Update graph with aggregated external (out-of-scope) domains.
 
@@ -673,9 +1246,22 @@ class OsintMixin:
         they are never scanned or attacked.
         """
         external_domains = recon_data.get("external_domains_aggregated", [])
-        domain = recon_data.get("domain", "")
+        # The org Domain of this group's scan root: its ExternalDomains hang off it.
+        domain = home_domain(recon_data)
         if not external_domains:
             return
+        # Each module judged "external" against its own target list, so a host
+        # under a scan root lands here too: a crawler's or an archive's link, a
+        # redirect, a sibling scan root's host in a Domain batch. It is not
+        # foreign, so it gets no ExternalDomain. A link is no admission either
+        # (D2): the RoE, an EXACT group's list or the wildcard control may have
+        # refused the name, and partial scans read every Subdomain back as a
+        # target. So it only joins a Subdomain the run's own steps wrote, as an
+        # Uncover URL or a certificate SAN does. IP mode's in-scope names are
+        # the ones its hostname rule selected, written under their org. A scan
+        # root itself is left to the domain writer, which makes it a node only
+        # when it is a target.
+        ip_mode = bool((recon_data.get("metadata") or {}).get("ip_mode"))
 
         print(f"\n[GRAPH] External Domains: {len(external_domains)} foreign domains")
 
@@ -685,24 +1271,58 @@ class OsintMixin:
                 ed_domain = ed.get("domain", "")
                 if not ed_domain:
                     continue
+                kind, root = classify_host(ed_domain, recon_data)
+                if kind != OUT_OF_SCOPE:
+                    owned = kind == IN_SCOPE and ed_domain.strip().lower() != root.strip().lower()
+                    if owned and not ip_mode:
+                        try:
+                            session.run("""
+                                MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
+                                MATCH (s:Subdomain {name: $name, user_id: $uid, project_id: $pid})
+                                MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                                MERGE (s)-[:BELONGS_TO]->(d)
+                            """, domain=org_for_scan_root(root, recon_data), name=ed_domain.strip().lower(),
+                                uid=user_id, pid=project_id)
+                        except Exception as e:
+                            logger.warning(f"Subdomain link error for {ed_domain}: {e}")
+                    elif owned:
+                        try:
+                            session.run("""
+                                MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
+                                MERGE (s:Subdomain {name: $name, user_id: $uid, project_id: $pid})
+                                ON CREATE SET s.source = $source, s.discovered_at = datetime(),
+                                              s.updated_at = datetime()
+                                MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                                MERGE (s)-[:BELONGS_TO]->(d)
+                            """, domain=org_for_scan_root(root, recon_data), name=ed_domain.strip().lower(),
+                                uid=user_id, pid=project_id,
+                                source=(ed.get("sources") or ["external_reference"])[0])
+                        except Exception as e:
+                            logger.warning(f"Cross-root Subdomain graph error for {ed_domain}: {e}")
+                    continue
                 try:
+                    # Additive: a partial run writes only its own source's
+                    # sightings, so it must not overwrite what a full run
+                    # (or another source) recorded on the same node.
                     result = session.run("""
                         MERGE (ed:ExternalDomain {domain: $ed_domain, user_id: $uid, project_id: $pid})
                         ON CREATE SET ed.first_seen_at = datetime()
-                        SET ed.sources = $sources,
-                            ed.redirect_from_urls = $redirect_from,
-                            ed.redirect_to_urls = $redirect_to,
-                            ed.status_codes_seen = $status_codes,
-                            ed.titles_seen = $titles,
-                            ed.servers_seen = $servers,
-                            ed.ips_seen = $ips,
-                            ed.countries_seen = $countries,
-                            ed.times_seen = $times_seen,
+                        SET ed.sources = coalesce(ed.sources, []) + [x IN $sources WHERE NOT x IN coalesce(ed.sources, [])],
+                            ed.redirect_from_urls = coalesce(ed.redirect_from_urls, []) + [x IN $redirect_from WHERE NOT x IN coalesce(ed.redirect_from_urls, [])],
+                            ed.unmasked_redirect_from_urls = ([x IN $unmasked_from WHERE NOT x IN coalesce(ed.unmasked_redirect_from_urls, [])] + coalesce(ed.unmasked_redirect_from_urls, []))[0..25],
+                            ed.redirect_to_urls = coalesce(ed.redirect_to_urls, []) + [x IN $redirect_to WHERE NOT x IN coalesce(ed.redirect_to_urls, [])],
+                            ed.status_codes_seen = coalesce(ed.status_codes_seen, []) + [x IN $status_codes WHERE NOT x IN coalesce(ed.status_codes_seen, [])],
+                            ed.titles_seen = coalesce(ed.titles_seen, []) + [x IN $titles WHERE NOT x IN coalesce(ed.titles_seen, [])],
+                            ed.servers_seen = coalesce(ed.servers_seen, []) + [x IN $servers WHERE NOT x IN coalesce(ed.servers_seen, [])],
+                            ed.ips_seen = coalesce(ed.ips_seen, []) + [x IN $ips WHERE NOT x IN coalesce(ed.ips_seen, [])],
+                            ed.countries_seen = coalesce(ed.countries_seen, []) + [x IN $countries WHERE NOT x IN coalesce(ed.countries_seen, [])],
+                            ed.times_seen = coalesce(ed.times_seen, 0) + $times_seen,
                             ed.updated_at = datetime()
                         RETURN ed.first_seen_at = ed.updated_at AS is_new
                     """, ed_domain=ed_domain, uid=user_id, pid=project_id,
                         sources=ed.get("sources", []),
                         redirect_from=ed.get("redirect_from_urls", []),
+                        unmasked_from=ed.get("unmasked_redirect_from_urls", []),
                         redirect_to=ed.get("redirect_to_urls", []),
                         status_codes=ed.get("status_codes_seen", []),
                         titles=ed.get("titles_seen", []),
@@ -733,7 +1353,6 @@ class OsintMixin:
             "certificates_merged": 0, "subdomains_merged": 0,
             "relationships_created": 0, "errors": [],
         }
-        domain = recon_data.get("domain", "") or ""
         try:
             hosts = (recon_data.get("censys") or {}).get("hosts") or []
             if not hosts:
@@ -812,8 +1431,8 @@ class OsintMixin:
                                     """
                                     MERGE (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
                                                    user_id: $user_id, project_id: $project_id})
-                                    ON CREATE SET p.state = 'open', p.updated_at = datetime()
-                                    SET p.source = 'censys', p.updated_at = datetime()
+                                    ON CREATE SET p.state = 'open', p.source = 'censys'
+                                    SET p.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                     SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_PORT]->(p)
@@ -826,7 +1445,7 @@ class OsintMixin:
 
                                 sname = (svc.get("service_name") or "").strip()
                                 if sname:
-                                    svc_props: dict = {"source": "censys"}
+                                    svc_props: dict = {}
                                     ext = (svc.get("extended_service_name") or "").strip()
                                     if ext:
                                         svc_props["extended_service_name"] = ext
@@ -854,7 +1473,7 @@ class OsintMixin:
                                         """
                                         MERGE (svc:Service {name: $name, port_number: $port, ip_address: $ip,
                                                             user_id: $user_id, project_id: $project_id})
-                                        ON CREATE SET svc.updated_at = datetime()
+                                        ON CREATE SET svc.source = 'censys'
                                         SET svc += $props, svc.updated_at = datetime()
                                         WITH svc
                                         MATCH (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
@@ -871,29 +1490,44 @@ class OsintMixin:
                                 tls_data = svc.get("tls")
                                 if isinstance(tls_data, dict):
                                     subject_cn = tls_data.get("subject_cn") or ""
-                                    if subject_cn:
+                                    issuer = tls_data.get("issuer")
+                                    not_before = tls_data.get("not_before")
+                                    not_after = tls_data.get("not_after")
+                                    fingerprint = tls_data.get("fingerprint")
+                                    if subject_cn or fingerprint:
+                                        issuer_str = (", ".join(issuer) if isinstance(issuer, list)
+                                                      else issuer)
+                                        cert_key = build_cert_key(
+                                            fingerprint_sha256=fingerprint, subject_cn=subject_cn,
+                                            issuer=issuer_str, not_before=not_before, not_after=not_after,
+                                        )
                                         cert_props = {k: v for k, v in {
-                                            "issuer":      tls_data.get("issuer"),
+                                            "subject_cn":  subject_cn or None,
+                                            "issuer":      issuer,
                                             "san":         tls_data.get("san"),
-                                            "not_before":  tls_data.get("not_before"),
-                                            "not_after":   tls_data.get("not_after"),
-                                            "fingerprint": tls_data.get("fingerprint"),
+                                            "not_before":  not_before,
+                                            "not_after":   not_after,
+                                            "fingerprint_sha256": fingerprint,
                                             "tls_version": tls_data.get("tls_version"),
                                             "cipher":      tls_data.get("cipher"),
-                                            "source":      "censys",
                                         }.items() if v is not None and v != "" and v != []}
                                         try:
                                             session.run(
                                                 """
-                                                MERGE (c:Certificate {subject_cn: $subject_cn,
+                                                MERGE (c:Certificate {cert_key: $cert_key,
                                                                        user_id: $user_id,
                                                                        project_id: $project_id})
-                                                SET c += $props, c.updated_at = datetime()
+                                                ON CREATE SET c.source = 'censys'
+                                                SET c += $props,
+                                                    c.observed_by = CASE WHEN 'censys' IN coalesce(c.observed_by, [])
+                                                                         THEN c.observed_by
+                                                                         ELSE coalesce(c.observed_by, []) + 'censys' END,
+                                                    c.updated_at = datetime()
                                                 WITH c
                                                 MATCH (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                                 MERGE (i)-[:HAS_CERTIFICATE]->(c)
                                                 """,
-                                                subject_cn=subject_cn, user_id=user_id,
+                                                cert_key=cert_key, user_id=user_id,
                                                 project_id=project_id, props=cert_props, ip=ip,
                                             )
                                             stats["certificates_merged"] += 1
@@ -901,22 +1535,30 @@ class OsintMixin:
                                         except Exception as e:
                                             stats["errors"].append(f"Censys cert {subject_cn}: {e}")
 
-                            # Reverse DNS → Subdomain nodes
-                            for hostname in host.get("reverse_dns_names") or []:
-                                if not hostname or not domain:
-                                    continue
-                                if not (hostname == domain or hostname.endswith("." + domain)):
+                            # Reverse DNS → Subdomain nodes. Status and source are
+                            # first-writer fields: DNS's `resolved` must survive a
+                            # passive sighting, or http_probe (which demotes only
+                            # `resolved` hosts) never marks a silent one `no_http`.
+                            rdns_names = ([] if _names_left_to_the_hostnames_hook(recon_data)
+                                          else host.get("reverse_dns_names") or [])
+                            for hostname in rdns_names:
+                                root = attach_for_host(hostname, recon_data)[1] if hostname else None
+                                if not root:
                                     continue
                                 try:
                                     session.run(
                                         """
                                         MERGE (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
-                                        ON CREATE SET s.discovered_at = datetime(), s.updated_at = datetime()
-                                        SET s.source = 'censys_rdns', s.status = 'unverified',
-                                            s.updated_at = datetime()
+                                        ON CREATE SET s.discovered_at = datetime(), s.source = 'censys_rdns',
+                                                      s.status = 'unverified'
+                                        SET s.updated_at = datetime()
                                         MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                         SET i.updated_at = datetime()
-                                        MERGE (s)-[:RESOLVES_TO {record_type: 'A', timestamp: datetime()}]->(i)
+                                        MERGE (s)-[r:RESOLVES_TO]->(i)
+                                        ON CREATE SET r.timestamp = datetime(), r.source = 'censys_dns'
+                                        SET r.last_seen_at = datetime(),
+                                            r.record_type = coalesce(r.record_type,
+                                                CASE WHEN $ip CONTAINS ':' THEN 'AAAA' ELSE 'A' END)
                                         """,
                                         name=hostname, ip=ip, user_id=user_id, project_id=project_id,
                                     )
@@ -927,7 +1569,7 @@ class OsintMixin:
                                         MERGE (s)-[:BELONGS_TO]->(d)
                                         MERGE (d)-[:HAS_SUBDOMAIN]->(s)
                                         """,
-                                        name=hostname, domain=domain,
+                                        name=hostname, domain=root,
                                         user_id=user_id, project_id=project_id,
                                     )
                                     stats["subdomains_merged"] += 1
@@ -950,7 +1592,6 @@ class OsintMixin:
         }
         try:
             rows = (recon_data.get("fofa") or {}).get("results") or []
-            domain = recon_data.get("domain", "") or ""
             if not rows:
                 stats["errors"].append("No fofa results in recon_data")
             else:
@@ -1004,8 +1645,8 @@ class OsintMixin:
                                 """
                                 MERGE (p:Port {number: $port, protocol: 'tcp', ip_address: $ip,
                                                user_id: $user_id, project_id: $project_id})
-                                ON CREATE SET p.state = 'open', p.updated_at = datetime()
-                                SET p.source = 'fofa', p.updated_at = datetime()
+                                ON CREATE SET p.state = 'open', p.source = 'fofa'
+                                SET p.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                 SET i.updated_at = datetime()
                                 MERGE (i)-[:HAS_PORT]->(p)
@@ -1025,8 +1666,8 @@ class OsintMixin:
                                     """
                                     MERGE (svc:Service {name: $name, port_number: $port, ip_address: $ip,
                                                         user_id: $user_id, project_id: $project_id})
-                                    ON CREATE SET svc.updated_at = datetime()
-                                    SET svc.source = 'fofa', svc.updated_at = datetime(),
+                                    ON CREATE SET svc.source = 'fofa'
+                                    SET svc.updated_at = datetime(),
                                         svc.http_title   = CASE WHEN $http_title <> '' THEN $http_title ELSE svc.http_title END,
                                         svc.product      = CASE WHEN $product <> '' THEN $product ELSE svc.product END,
                                         svc.version      = CASE WHEN $version <> '' THEN $version ELSE svc.version END,
@@ -1053,21 +1694,28 @@ class OsintMixin:
                             # --- Certificate node ---
                             cert_cn = (row.get("certs_subject_cn") or "").strip()
                             if cert_cn:
+                                issuer_cn = row.get("certs_issuer_cn") or ""
+                                # FOFA carries no fingerprint: surrogate key over CN+issuer.
+                                cert_key = build_cert_key(subject_cn=cert_cn, issuer=issuer_cn)
                                 session.run(
                                     """
-                                    MERGE (c:Certificate {subject_cn: $cn, user_id: $user_id, project_id: $project_id})
-                                    ON CREATE SET c.source = 'fofa', c.updated_at = datetime()
-                                    SET c.issuer       = CASE WHEN $issuer_cn <> '' THEN $issuer_cn ELSE c.issuer END,
+                                    MERGE (c:Certificate {cert_key: $cert_key, user_id: $user_id, project_id: $project_id})
+                                    ON CREATE SET c.source = 'fofa'
+                                    SET c.subject_cn   = $cn,
+                                        c.issuer       = CASE WHEN $issuer_cn <> '' THEN $issuer_cn ELSE c.issuer END,
                                         c.subject_org  = CASE WHEN $subject_org <> '' THEN $subject_org ELSE c.subject_org END,
                                         c.tls_version  = CASE WHEN $tls_ver <> '' THEN $tls_ver ELSE c.tls_version END,
                                         c.is_valid     = CASE WHEN $cert_valid <> '' THEN ($cert_valid = 'true') ELSE c.is_valid END,
+                                        c.observed_by  = CASE WHEN 'fofa' IN coalesce(c.observed_by, [])
+                                                              THEN c.observed_by
+                                                              ELSE coalesce(c.observed_by, []) + 'fofa' END,
                                         c.updated_at   = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                     SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_CERTIFICATE]->(c)
                                     """,
-                                    cn=cert_cn,
-                                    issuer_cn=row.get("certs_issuer_cn") or "",
+                                    cert_key=cert_key, cn=cert_cn,
+                                    issuer_cn=issuer_cn,
                                     subject_org=row.get("certs_subject_org") or "",
                                     tls_ver=row.get("tls_version") or "",
                                     cert_valid=str(row.get("certs_valid") or "").lower(),
@@ -1080,17 +1728,22 @@ class OsintMixin:
                             # FOFA host may carry port suffix (e.g. "sub.example.com:8080") — strip it
                             host_raw = (row.get("host") or "").strip()
                             host = host_raw.split(":")[0] if ":" in host_raw else host_raw
-                            if host and domain and host != ip and (
-                                host == domain or host.endswith("." + domain)
-                            ):
+                            root = (attach_for_host(host, recon_data)[1]
+                                    if host and host != ip and not _names_left_to_the_hostnames_hook(recon_data)
+                                    else None)
+                            if root:
                                 session.run(
                                     """
                                     MERGE (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
-                                    ON CREATE SET s.status = 'unverified', s.discovered_at = datetime(), s.updated_at = datetime()
-                                    SET s.source = 'fofa', s.updated_at = datetime()
+                                    ON CREATE SET s.status = 'unverified', s.source = 'fofa', s.discovered_at = datetime()
+                                    SET s.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                     SET i.updated_at = datetime()
-                                    MERGE (s)-[:RESOLVES_TO {record_type: 'A', timestamp: datetime()}]->(i)
+                                    MERGE (s)-[r:RESOLVES_TO]->(i)
+                                    ON CREATE SET r.timestamp = datetime(), r.source = 'fofa_dns'
+                                    SET r.last_seen_at = datetime(),
+                                        r.record_type = coalesce(r.record_type,
+                                            CASE WHEN $ip CONTAINS ':' THEN 'AAAA' ELSE 'A' END)
                                     """,
                                     name=host, ip=ip, user_id=user_id, project_id=project_id,
                                 )
@@ -1103,7 +1756,7 @@ class OsintMixin:
                                     MERGE (s)-[:BELONGS_TO]->(d)
                                     MERGE (d)-[:HAS_SUBDOMAIN]->(s)
                                     """,
-                                    name=host, domain=domain, user_id=user_id, project_id=project_id,
+                                    name=host, domain=root, user_id=user_id, project_id=project_id,
                                 )
                                 stats["relationships_created"] += 1
                         except Exception as e:
@@ -1127,7 +1780,10 @@ class OsintMixin:
         try:
             otx = recon_data.get("otx") or {}
             reports = otx.get("ip_reports") or []
-            domain = recon_data.get("domain", "") or ""
+            # `domain` is the org Domain of the scan root this group looked up
+            # (external names and the org-level report hang off it); a name
+            # under any of the project's scan roots joins its root's org.
+            domain = home_domain(recon_data) or ""
             dr = otx.get("domain_report")
             if not reports and not (dr and isinstance(dr, dict) and dr.get("domain")):
                 stats["errors"].append("No otx ip_reports or domain_report in recon_data")
@@ -1177,8 +1833,10 @@ class OsintMixin:
 
                         # ── passive DNS hostnames ────────────────────────
                         pdns_records = rep.get("passive_dns") or []
+                        if _names_left_to_the_hostnames_hook(recon_data):
+                            pdns_records = []
                         # Fallback to legacy hostname list if new format absent
-                        if not pdns_records:
+                        elif not pdns_records:
                             pdns_records = [
                                 {"hostname": h, "first": "", "last": "", "record_type": ""}
                                 for h in (rep.get("passive_dns_hostnames") or [])
@@ -1194,40 +1852,56 @@ class OsintMixin:
                             first_seen = rec.get("first") or ""
                             last_seen = rec.get("last") or ""
 
-                            if domain and (hostname == domain or hostname.endswith("." + domain)):
+                            kind, root = attach_for_host(hostname, recon_data)
+                            if root:
                                 # In-scope → Subdomain node
                                 try:
+                                    # The edge usually exists already from DNS
+                                    # resolution, so the passive-DNS dates widen
+                                    # its window rather than being set on create.
+                                    # The node's status and source stay the first
+                                    # writer's, as in the Censys rDNS write.
                                     session.run(
                                         """
                                         MERGE (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
-                                        ON CREATE SET s.discovered_at = datetime(), s.updated_at = datetime()
-                                        SET s.source = 'otx_passive_dns', s.status = 'unverified', s.updated_at = datetime()
+                                        ON CREATE SET s.discovered_at = datetime(), s.source = 'otx_passive_dns',
+                                                      s.status = 'unverified'
+                                        SET s.updated_at = datetime()
                                         WITH s
                                         MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                         SET i.updated_at = datetime()
-                                        MERGE (s)-[r:RESOLVES_TO {record_type: $record_type}]->(i)
-                                        ON CREATE SET r.first_seen = $first_seen, r.last_seen = $last_seen, r.timestamp = datetime()
-                                        SET r.last_seen = CASE WHEN $last_seen <> '' THEN $last_seen ELSE r.last_seen END
+                                        MERGE (s)-[r:RESOLVES_TO]->(i)
+                                        ON CREATE SET r.timestamp = datetime(), r.source = 'otx_passive_dns'
+                                        SET r.record_type = coalesce(r.record_type, $record_type),
+                                            r.first_seen = CASE
+                                                WHEN $first_seen = '' THEN r.first_seen
+                                                WHEN coalesce(r.first_seen, '') = '' OR $first_seen < r.first_seen
+                                                    THEN $first_seen
+                                                ELSE r.first_seen END,
+                                            r.last_seen = CASE
+                                                WHEN $last_seen = '' THEN r.last_seen
+                                                WHEN coalesce(r.last_seen, '') = '' OR $last_seen > r.last_seen
+                                                    THEN $last_seen
+                                                ELSE r.last_seen END
                                         """,
                                         name=hostname, ip=ip, user_id=user_id, project_id=project_id,
                                         record_type=record_type, first_seen=first_seen, last_seen=last_seen,
                                     )
                                     stats["subdomains_merged"] += 1
                                     stats["relationships_created"] += 1
-                                    if domain:
-                                        session.run(
-                                            """
-                                            MATCH (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
-                                            MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
-                                            MERGE (s)-[:BELONGS_TO]->(d)
-                                            MERGE (d)-[:HAS_SUBDOMAIN]->(s)
-                                            """,
-                                            name=hostname, domain=domain, user_id=user_id, project_id=project_id,
-                                        )
-                                        stats["relationships_created"] += 1
+                                    session.run(
+                                        """
+                                        MATCH (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
+                                        MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
+                                        MERGE (s)-[:BELONGS_TO]->(d)
+                                        MERGE (d)-[:HAS_SUBDOMAIN]->(s)
+                                        """,
+                                        name=hostname, domain=root, user_id=user_id, project_id=project_id,
+                                    )
+                                    stats["relationships_created"] += 1
                                 except Exception as e2:
                                     stats["errors"].append(f"OTX pdns in-scope {hostname}: {e2}")
-                            elif hostname and "@" not in hostname:
+                            elif kind == OUT_OF_SCOPE and "@" not in hostname:
                                 # Out-of-scope → ExternalDomain node
                                 try:
                                     session.run(
@@ -1332,7 +2006,9 @@ class OsintMixin:
                 # ── Domain report ────────────────────────────────────────
                 if dr and isinstance(dr, dict) and dr.get("domain"):
                     try:
-                        dom_name = dr["domain"]
+                        # An org-level report: it lands on the org Domain of
+                        # this group's scan root (the report names the org).
+                        dom_name = domain or dr["domain"]
                         dom_pulse_details = dr.get("pulse_details") or {}
                         whois = dr.get("whois") or {}
 
@@ -1481,7 +2157,8 @@ class OsintMixin:
     def update_graph_from_netlas(self, recon_data: dict, user_id: str, project_id: str) -> dict:
         stats = {
             "ips_enriched": 0, "ports_merged": 0, "services_merged": 0,
-            "vulnerabilities_merged": 0, "relationships_created": 0, "errors": [],
+            "vulnerabilities_merged": 0, "relationships_created": 0,
+            "historical_skipped": 0, "errors": [],
         }
         try:
             rows = (recon_data.get("netlas") or {}).get("results") or []
@@ -1494,6 +2171,10 @@ class OsintMixin:
                             continue
                         ip = row.get("ip")
                         if not ip:
+                            continue
+                        attribution = row.get("attribution")
+                        if attribution == "historical":
+                            stats["historical_skipped"] += 1
                             continue
                         try:
                             # --- IP node enrichment ---
@@ -1534,14 +2215,17 @@ class OsintMixin:
                                 pnum = 0
                             if not pnum:
                                 continue
-                            proto = (row.get("protocol") or "tcp")
-                            protocol = (proto.lower() if isinstance(proto, str) else "tcp") or "tcp"
+                            # The Port key is the transport. The row's `protocol` is the
+                            # application (http, ssh) and names the Service below; a row
+                            # parsed before `transport` existed is tcp.
+                            transport = str(row.get("transport") or "").lower()
+                            protocol = transport if transport in ("tcp", "udp") else "tcp"
                             session.run(
                                 """
                                 MERGE (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
                                                user_id: $user_id, project_id: $project_id})
-                                ON CREATE SET p.state = 'open', p.updated_at = datetime()
-                                SET p.source = 'netlas', p.updated_at = datetime()
+                                ON CREATE SET p.state = 'open', p.source = 'netlas'
+                                SET p.updated_at = datetime()
                                 MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                 SET i.updated_at = datetime()
                                 MERGE (i)-[:HAS_PORT]->(p)
@@ -1554,7 +2238,7 @@ class OsintMixin:
                             # --- Service node (enriched) ---
                             prot_name = (row.get("protocol") or "").strip()
                             if prot_name:
-                                svc_props: dict = {"source": "netlas"}
+                                svc_props: dict = {}
                                 title = row.get("title") or ""
                                 if title:
                                     svc_props["http_title"] = title
@@ -1571,7 +2255,7 @@ class OsintMixin:
                                     """
                                     MERGE (svc:Service {name: $name, port_number: $port, ip_address: $ip,
                                                         user_id: $user_id, project_id: $project_id})
-                                    ON CREATE SET svc.updated_at = datetime()
+                                    ON CREATE SET svc.source = 'netlas'
                                     SET svc += $props, svc.updated_at = datetime()
                                     WITH svc
                                     MATCH (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
@@ -1584,49 +2268,24 @@ class OsintMixin:
                                 stats["services_merged"] += 1
                                 stats["relationships_created"] += 1
 
-                                # --- CVE Vulnerability nodes ---
-                                for cve in (row.get("cve_list") or []):
-                                    if not isinstance(cve, dict):
-                                        continue
-                                    cve_id = cve.get("id") or ""
-                                    if not cve_id:
-                                        continue
-                                    try:
-                                        vuln_props: dict = {
-                                            "source": "netlas",
-                                            "name": cve_id,
-                                        }
-                                        severity = cve.get("severity") or ""
-                                        if severity:
-                                            vuln_props["severity"] = severity
-                                        base_score = cve.get("base_score")
-                                        if base_score is not None:
-                                            try:
-                                                vuln_props["cvss_score"] = float(base_score)
-                                            except (TypeError, ValueError):
-                                                pass
-                                        vuln_props["has_exploit"] = bool(cve.get("has_exploit", False))
-                                        session.run(
-                                            """
-                                            MERGE (v:Vulnerability {id: $cve_id,
-                                                                     user_id: $user_id,
-                                                                     project_id: $project_id})
-                                            ON CREATE SET v.created_at = datetime()
-                                            SET v += $props, v.updated_at = datetime()
-                                            WITH v
-                                            MATCH (svc:Service {name: $svc_name, port_number: $port,
-                                                                ip_address: $ip,
-                                                                user_id: $user_id,
-                                                                project_id: $project_id})
-                                            MERGE (svc)-[:HAS_VULNERABILITY]->(v)
-                                            """,
-                                            cve_id=cve_id, user_id=user_id, project_id=project_id,
-                                            props=vuln_props, svc_name=prot_name, port=pnum, ip=ip,
-                                        )
-                                        stats["vulnerabilities_merged"] += 1
-                                        stats["relationships_created"] += 1
-                                    except Exception as e:
-                                        stats["errors"].append(f"Netlas CVE {cve_id} on {ip}:{pnum}: {e}")
+                            # --- CVE Vulnerability nodes ---
+                            # A shared edge's CVEs describe the provider and its
+                            # other tenants, not the target.
+                            if attribution == "shared_edge":
+                                continue
+                            for cve in (row.get("cve_list") or []):
+                                if not isinstance(cve, dict):
+                                    continue
+                                cve_id = str(cve.get("id") or "").strip().upper()
+                                if not _CVE_ID.match(cve_id):
+                                    continue
+                                try:
+                                    self._write_netlas_cve(session, cve, cve_id, ip, pnum,
+                                                           user_id, project_id)
+                                    stats["vulnerabilities_merged"] += 1
+                                    stats["relationships_created"] += 2
+                                except Exception as e:
+                                    stats["errors"].append(f"Netlas CVE {cve_id} on {ip}:{pnum}: {e}")
 
                         except Exception as e:
                             stats["errors"].append(f"Netlas row {ip}: {e}")
@@ -1634,6 +2293,59 @@ class OsintMixin:
             stats["errors"].append(f"update_graph_from_netlas: {e}")
         print(f"[graph-db] update_graph_from_netlas complete: {stats}")
         return stats
+
+    @staticmethod
+    def _write_netlas_cve(session, cve: dict, cve_id: str, ip: str, port: int,
+                          user_id: str, project_id: str) -> None:
+        """One Netlas CVE on one IP and port, the IP its only parent.
+
+        Shodan's shape: the board reads a finding's host from its parent, and a
+        Service parent read the protocol ("ssh") as the host. `cve_ids` and the
+        CVE reference edge carry the KEV and EPSS intel to it. The id was the
+        bare CVE once, one node per CVE per project however many IPs carried
+        it; tooling/scripts/netlas_finding_rekey.py moves those.
+        """
+        props: dict = {
+            "name": cve_id, "cves": [cve_id], "cve_ids": [cve_id],
+            "target_ip": ip, "target_port": port,
+            "has_exploit": bool(cve.get("has_exploit", False)),
+        }
+        severity = str(cve.get("severity") or "").lower()
+        if severity:
+            props["severity"] = severity
+        try:
+            if cve.get("base_score") is not None:
+                props["cvss_score"] = float(cve["base_score"])
+        except (TypeError, ValueError):
+            pass
+        session.run(
+            """
+            MERGE (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
+            ON CREATE SET v.source = 'netlas', v.created_at = datetime()
+            SET v += $props, v.updated_at = datetime()
+            WITH v
+            OPTIONAL MATCH (:Service)-[stale:HAS_VULNERABILITY]->(v)
+            DELETE stale
+            WITH DISTINCT v
+            MATCH (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
+            MERGE (i)-[:HAS_VULNERABILITY]->(v)
+            """,
+            vuln_id=netlas_vuln_id(cve_id, ip, port), props=props, ip=ip,
+            user_id=user_id, project_id=project_id,
+        )
+        session.run(
+            """
+            // Global reference node: no tenant stamp.
+            MERGE (c:CVE {id: $cve_id})
+            ON CREATE SET c.source = 'netlas'
+            SET c.updated_at = datetime()
+            WITH c
+            MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
+            MERGE (v)-[:INCLUDES_CVE]->(c)
+            """,
+            cve_id=cve_id, vuln_id=netlas_vuln_id(cve_id, ip, port),
+            user_id=user_id, project_id=project_id,
+        )
 
     def update_graph_from_virustotal(self, recon_data: dict, user_id: str, project_id: str) -> dict:
         stats = {"domains_updated": 0, "ips_enriched": 0, "errors": []}
@@ -1671,7 +2383,9 @@ class OsintMixin:
                                     d.vt_popularity_umbrella = $popularity_umbrella,
                                     d.updated_at = datetime()
                                 """,
-                                name=dr["domain"], user_id=user_id, project_id=project_id,
+                                # An org-level report: the org Domain of this group.
+                                name=home_domain(recon_data) or dr["domain"],
+                                user_id=user_id, project_id=project_id,
                                 reputation=dr.get("reputation"),
                                 malicious=_ast.get("malicious"),
                                 suspicious=_ast.get("suspicious"),
@@ -1752,7 +2466,6 @@ class OsintMixin:
                  "subdomains_merged": 0, "relationships_created": 0, "errors": []}
         try:
             rows = (recon_data.get("zoomeye") or {}).get("results") or []
-            domain = recon_data.get("domain", "")
             if not rows:
                 stats["errors"].append("No zoomeye results in recon_data")
             else:
@@ -1774,6 +2487,11 @@ class OsintMixin:
                                 ("isp",         "isp"),
                                 ("asn",         "asn"),
                                 ("update_time", "zoomeye_last_seen"),
+                                # Phase 0.6: ZoomEye hands us these TLS stack
+                                # fingerprints for free; they were parsed and
+                                # then discarded.
+                                ("ssl_jarm",    "jarm"),
+                                ("ssl_ja3s",    "ja3s"),
                             ):
                                 val = row.get(field)
                                 if val:
@@ -1808,8 +2526,8 @@ class OsintMixin:
                                     """
                                     MERGE (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
                                                    user_id: $user_id, project_id: $project_id})
-                                    ON CREATE SET p.state = 'open', p.updated_at = datetime()
-                                    SET p.source = 'zoomeye', p.updated_at = datetime()
+                                    ON CREATE SET p.state = 'open', p.source = 'zoomeye'
+                                    SET p.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                     SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_PORT]->(p)
@@ -1823,7 +2541,7 @@ class OsintMixin:
                                 # Service node — use app name; fall back to service field
                                 svc_name = (row.get("app") or row.get("service") or "").strip()
                                 if svc_name:
-                                    svc_props: dict = {"source": "zoomeye"}
+                                    svc_props: dict = {}
                                     banner = (row.get("banner") or "")[:500]
                                     if banner:
                                         svc_props["banner"] = banner
@@ -1841,7 +2559,7 @@ class OsintMixin:
                                         MERGE (svc:Service {name: $name, port_number: $port,
                                                             ip_address: $ip,
                                                             user_id: $user_id, project_id: $project_id})
-                                        ON CREATE SET svc.updated_at = datetime()
+                                        ON CREATE SET svc.source = 'zoomeye'
                                         SET svc += $props, svc.updated_at = datetime()
                                         WITH svc
                                         MATCH (p:Port {number: $port, protocol: $protocol,
@@ -1856,17 +2574,15 @@ class OsintMixin:
                                     stats["relationships_created"] += 1
 
                             # Hostname / rDNS → Subdomain node (in-scope only)
-                            for hostname_val in {row.get("hostname"), row.get("rdns")}:
+                            row_names = (set() if _names_left_to_the_hostnames_hook(recon_data)
+                                         else {row.get("hostname"), row.get("rdns")})
+                            for hostname_val in row_names:
                                 if not hostname_val:
                                     continue
                                 hostname_val = hostname_val.strip().lower()
                                 if not hostname_val:
                                     continue
-                                is_in_scope = domain and (
-                                    hostname_val == domain
-                                    or hostname_val.endswith("." + domain)
-                                )
-                                if is_in_scope:
+                                if attach_for_host(hostname_val, recon_data)[1]:
                                     session.run(
                                         """
                                         MERGE (s:Subdomain {name: $name, user_id: $user_id,
@@ -1878,8 +2594,11 @@ class OsintMixin:
                                         MERGE (i:IP {address: $ip, user_id: $user_id,
                                                      project_id: $project_id})
                                         SET i.updated_at = datetime()
-                                        MERGE (s)-[:RESOLVES_TO {record_type: 'A',
-                                                                  timestamp: datetime()}]->(i)
+                                        MERGE (s)-[r:RESOLVES_TO]->(i)
+                                        ON CREATE SET r.timestamp = datetime(), r.source = 'zoomeye_dns'
+                                        SET r.last_seen_at = datetime(),
+                                            r.record_type = coalesce(r.record_type,
+                                                CASE WHEN $ip CONTAINS ':' THEN 'AAAA' ELSE 'A' END)
                                         """,
                                         name=hostname_val, ip=ip,
                                         user_id=user_id, project_id=project_id,
@@ -1911,7 +2630,9 @@ class OsintMixin:
                 with self.driver.session() as session:
                     # ── 1. Domain report → Domain node enrichment ──
                     if domain_report and isinstance(domain_report, dict):
-                        domain_name = domain_report.get("domain")
+                        # An org-level report: the org Domain of this group.
+                        domain_name = (home_domain(recon_data) or domain_report.get("domain")
+                                       if domain_report.get("domain") else None)
                         risk = domain_report.get("risk") or {}
                         if domain_name and isinstance(risk, dict):
                             try:
@@ -2026,8 +2747,8 @@ class OsintMixin:
                                     """
                                     MERGE (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
                                                    user_id: $user_id, project_id: $project_id})
-                                    ON CREATE SET p.state = 'open', p.updated_at = datetime()
-                                    SET p.source = 'criminalip', p.updated_at = datetime()
+                                    ON CREATE SET p.state = 'open', p.source = 'criminalip'
+                                    SET p.updated_at = datetime()
                                     MERGE (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
                                     SET i.updated_at = datetime()
                                     MERGE (i)-[:HAS_PORT]->(p)
@@ -2041,14 +2762,18 @@ class OsintMixin:
                                 app_name = pentry.get("app_name")
                                 if app_name:
                                     svc_name = app_name.lower()
+                                    # CriminalIP lists many ports with no version or
+                                    # banner, and SETting a null deletes the property:
+                                    # what nmap measured or Censys / ZoomEye stored on
+                                    # this Service must survive a bare listing.
                                     session.run(
                                         """
                                         MERGE (svc:Service {name: $svc_name, port_number: $port,
                                                             ip_address: $ip, user_id: $user_id,
                                                             project_id: $project_id})
-                                        SET svc.source = 'criminalip',
-                                            svc.version = $version,
-                                            svc.banner  = $banner,
+                                        ON CREATE SET svc.source = 'criminalip'
+                                        SET svc.version = coalesce($version, svc.version),
+                                            svc.banner  = coalesce($banner, svc.banner),
                                             svc.updated_at = datetime()
                                         WITH svc
                                         MATCH (p:Port {number: $port, protocol: $protocol, ip_address: $ip,
@@ -2056,7 +2781,7 @@ class OsintMixin:
                                         MERGE (p)-[:RUNS_SERVICE]->(svc)
                                         """,
                                         svc_name=svc_name, port=pnum, protocol=proto, ip=ip,
-                                        version=pentry.get("app_version"),
+                                        version=str(pentry.get("app_version") or "").strip() or None,
                                         banner=(pentry.get("banner") or "")[:500] or None,
                                         user_id=user_id, project_id=project_id,
                                     )
@@ -2075,23 +2800,40 @@ class OsintMixin:
                                     cvss = vuln.get("cvssv3_score") or vuln.get("cvssv2_score")
                                     session.run(
                                         """
-                                        MERGE (v:Vulnerability {id: $vuln_id})
-                                        ON CREATE SET v.source = 'criminalip', v.name = $cve_id,
-                                                      v.cves = [$cve_id], v.cvss = $cvss,
-                                                      v.user_id = $user_id, v.project_id = $project_id,
-                                                      v.updated_at = datetime()
+                                        MERGE (v:Vulnerability {id: $vuln_id,
+                                                                user_id: $user_id,
+                                                                project_id: $project_id})
+                                        ON CREATE SET v.source = 'criminalip'
+                                        // Every run: the prune deletes what a run did
+                                        // not touch, and keeps an IP it could not look
+                                        // up by target_ip. The board reads the score
+                                        // as cvss_score; rows that hold it as `cvss`
+                                        // converge here.
+                                        SET v.name = $cve_id, v.cves = [$cve_id],
+                                            v.cvss_score = $cvss,
+                                            v.updated_at = datetime(), v.target_ip = $ip
+                                        REMOVE v.cvss
                                         """,
-                                        vuln_id=vuln_id, cve_id=cve_id, cvss=cvss,
+                                        vuln_id=vuln_id, cve_id=cve_id, cvss=cvss, ip=ip,
                                         user_id=user_id, project_id=project_id,
                                     )
                                     stats["vulnerabilities_created"] += 1
 
                                     session.run(
                                         """
-                                        // Global reference node: no tenant stamp.
+                                        // Global reference node: no tenant stamp,
+                                        // and therefore SHARED by every project.
+                                        // K22: an unconditional SET here let one
+                                        // project's CriminalIP reading overwrite the
+                                        // authoritative NVD score and description that
+                                        // another project's GVM scan had written. Fill
+                                        // in only what is missing.
                                         MERGE (c:CVE {id: $cve_id})
                                         ON CREATE SET c.source = 'criminalip'
-                                        SET c.cvss = $cvss, c.description = $description,
+                                        SET c.cvss = coalesce(c.cvss, $cvss),
+                                            c.description = CASE
+                                              WHEN coalesce(c.description, '') = ''
+                                              THEN $description ELSE c.description END,
                                             c.updated_at = datetime()
                                         """,
                                         cve_id=cve_id, cvss=cvss,
@@ -2101,16 +2843,19 @@ class OsintMixin:
 
                                     session.run(
                                         """
-                                        MATCH (v:Vulnerability {id: $vuln_id})
+                                        MATCH (v:Vulnerability {id: $vuln_id,
+                                                                user_id: $user_id,
+                                                                project_id: $project_id})
                                         MATCH (c:CVE {id: $cve_id})
                                         MERGE (v)-[:INCLUDES_CVE]->(c)
                                         """,
                                         vuln_id=vuln_id, cve_id=cve_id,
+                                        user_id=user_id, project_id=project_id,
                                     )
                                     session.run(
                                         """
                                         MATCH (i:IP {address: $ip, user_id: $user_id, project_id: $project_id})
-                                        MATCH (v:Vulnerability {id: $vuln_id})
+                                        MATCH (v:Vulnerability {id: $vuln_id, user_id: $user_id, project_id: $project_id})
                                         MERGE (i)-[:HAS_VULNERABILITY]->(v)
                                         """,
                                         ip=ip, vuln_id=vuln_id,
@@ -2138,7 +2883,10 @@ class OsintMixin:
             "urls_created": 0,
             "relationships_created": 0, "errors": [],
         }
-        domain = recon_data.get("domain", "") or ""
+        roots = attach_roots(recon_data)
+        # An IP, or a URL under no scan root, belongs to the org Domain of the
+        # scan root this pass queried.
+        domain = home_domain(recon_data) or (org_for_scan_root(roots[0], recon_data) if roots else "")
         try:
             uncover = recon_data.get("uncover") or {}
             hosts = uncover.get("hosts") or []
@@ -2157,6 +2905,14 @@ class OsintMixin:
                 for hostname in hosts:
                     if not hostname:
                         continue
+                    # A host under no scan root (or a scan root that is no
+                    # target) gets no node: uncover searches by org and
+                    # certificate, so its hosts are not scope by themselves.
+                    host_org = attach_for_host(hostname, recon_data)[1]
+                    if not host_org:
+                        stats.setdefault("hosts_out_of_scope", 0)
+                        stats["hosts_out_of_scope"] += 1
+                        continue
                     try:
                         session.run(
                             """
@@ -2171,7 +2927,8 @@ class OsintMixin:
                             sources=sources, total_raw=total_raw, total_deduped=total_deduped,
                         )
                         stats["subdomains_created"] += 1
-                        if domain:
+                        host_root = host_org
+                        if host_root:
                             session.run(
                                 """
                                 MATCH (s:Subdomain {name: $name, user_id: $user_id, project_id: $project_id})
@@ -2179,7 +2936,7 @@ class OsintMixin:
                                 MERGE (s)-[:BELONGS_TO]->(d)
                                 MERGE (d)-[:HAS_SUBDOMAIN]->(s)
                                 """,
-                                name=hostname, domain=domain,
+                                name=hostname, domain=host_root,
                                 user_id=user_id, project_id=project_id,
                             )
                             stats["relationships_created"] += 2
@@ -2241,28 +2998,74 @@ class OsintMixin:
                     except Exception as e:
                         stats["errors"].append(f"Uncover IP {ip}: {e}")
 
+                # K23. These used to MERGE on `url` and hang off the Domain,
+                # which is the key nothing else in the graph uses. An uncover
+                # URL therefore became a SECOND Endpoint for a path http_probe
+                # had already written, outside the BaseURL tree, so it was
+                # invisible to every reachability read (which walks
+                # BaseURL -> HAS_ENDPOINT) and to the liveness facts the
+                # Priority Board scores R from.
                 for url in urls:
                     if not url:
                         continue
                     try:
+                        base_url, path = split_url(url)
+                        if not base_url or base_url == "://":
+                            stats["errors"].append(f"Uncover URL {url}: no host")
+                            continue
                         session.run(
                             """
-                            MERGE (e:Endpoint {url: $url, user_id: $user_id, project_id: $project_id})
-                            ON CREATE SET e.discovered_at = datetime(), e.updated_at = datetime(),
-                                          e.source = 'uncover', e.method = 'GET'
+                            MERGE (u:BaseURL {url: $base_url, user_id: $user_id, project_id: $project_id})
+                            ON CREATE SET u.source = 'uncover', u.updated_at = datetime()
+                            MERGE (e:Endpoint {path: $path, method: 'GET', baseurl: $base_url,
+                                               user_id: $user_id, project_id: $project_id})
+                            ON CREATE SET e.discovered_at = datetime(), e.source = 'uncover'
+                            SET e.url = $url, e.updated_at = datetime()
+                            SET e.openapi_declared_only = CASE WHEN coalesce(e.openapi_declared_only, e.openapi_declared, false) THEN false ELSE e.openapi_declared_only END
+                            MERGE (u)-[:HAS_ENDPOINT]->(e)
                             """,
-                            url=url, user_id=user_id, project_id=project_id,
+                            url=url, base_url=base_url, path=path,
+                            user_id=user_id, project_id=project_id,
                         )
                         stats["urls_created"] += 1
-                        # Link Endpoint to Domain
-                        if domain:
+                        stats["relationships_created"] += 1
+                        # The BaseURL, not the Endpoint, is what a host owns.
+                        # Subdomain first: uncover expands a target into hosts,
+                        # and hanging every URL off the apex Domain loses which
+                        # host it was actually found on. An IP literal is NOT a
+                        # Subdomain: IP mode mints a dashed placeholder name for
+                        # it ("1.2.3.4" -> "1-2-3-4", http_mixin), so a dotted
+                        # Subdomain would be a duplicate host nothing else
+                        # links to. Those fall through to the Domain.
+                        # A URL never creates the Subdomain (D2): a URL keeps
+                        # its host when merge_uncover_into_pipeline refuses the
+                        # name (RoE, group scope, non-routable), and partial
+                        # scans read every Subdomain back as a target. The
+                        # names the merge admitted were written above.
+                        host = _urlparse(url).hostname or ""
+                        owned = False
+                        if host and not _is_ip_address(host):
+                            rec = session.run(
+                                """
+                                MATCH (u:BaseURL {url: $base_url, user_id: $user_id, project_id: $project_id})
+                                MATCH (s:Subdomain {name: $host, user_id: $user_id, project_id: $project_id})
+                                MERGE (s)-[:HAS_BASE_URL]->(u)
+                                RETURN count(s) AS n
+                                """,
+                                base_url=base_url, host=host,
+                                user_id=user_id, project_id=project_id,
+                            ).single()
+                            owned = bool(rec and rec["n"])
+                        if owned:
+                            stats["relationships_created"] += 1
+                        elif domain:
                             session.run(
                                 """
-                                MATCH (e:Endpoint {url: $url, user_id: $user_id, project_id: $project_id})
+                                MATCH (u:BaseURL {url: $base_url, user_id: $user_id, project_id: $project_id})
                                 MATCH (d:Domain {name: $domain, user_id: $user_id, project_id: $project_id})
-                                MERGE (d)-[:HAS_ENDPOINT]->(e)
+                                MERGE (d)-[:HAS_BASE_URL]->(u)
                                 """,
-                                url=url, domain=domain,
+                                base_url=base_url, domain=domain,
                                 user_id=user_id, project_id=project_id,
                             )
                             stats["relationships_created"] += 1
@@ -2390,7 +3193,8 @@ class OsintMixin:
                         "last_seen": now_iso,
                     }
                     for k in ("confidence_score", "port", "match_method", "html_similarity",
-                              "cert_match", "header_match", "status_code", "evidence"):
+                              "cert_match", "header_match", "status_code", "evidence",
+                              "file_match", "own_file", "urlscan_seen_at"):
                         if finding.get(k) is not None:
                             vuln_props[k] = finding[k]
                     if cdn:
@@ -2399,7 +3203,8 @@ class OsintMixin:
 
                     session.run(
                         """
-                        MERGE (v:Vulnerability {id: $id})
+                        MERGE (v:Vulnerability {id: $id, user_id: $props.user_id,
+                                                project_id: $props.project_id})
                         ON CREATE SET v.source = 'origin_discovery',
                                       v.first_seen = $now, v.created_at = $now
                         SET v += $props, v.updated_at = datetime()
@@ -2412,7 +3217,7 @@ class OsintMixin:
                     session.run(
                         """
                         MATCH (i:IP {address: $address, user_id: $user_id, project_id: $project_id})
-                        MATCH (v:Vulnerability {id: $id})
+                        MATCH (v:Vulnerability {id: $id, user_id: $user_id, project_id: $project_id})
                         MERGE (i)-[:HAS_VULNERABILITY]->(v)
                         """,
                         address=ip, id=vuln_id, user_id=user_id, project_id=project_id,

@@ -120,6 +120,9 @@ export const INFORMATIONAL_GROUPS: SESubGroup[] = [
           { label: 'Search for exploit PoCs', prompt: 'Query the graph for all CVEs found, then use web_search to search GitHub and ExploitDB for proof-of-concept exploit code. Summarize available PoCs with links and assess reliability.' },
           { label: 'Searchsploit local lookup', prompt: 'Query the graph for all technologies and versions, then use kali_shell to run searchsploit against each technology/version combination. Report all matching exploits from ExploitDB.' },
           { label: 'CVE exploit chain analysis', prompt: 'Query the graph for all vulnerabilities on each host. Use web_search to research whether any combination of findings could be chained into a multi-step attack (e.g., info disclosure + auth bypass + RCE).' },
+          { label: 'Show the leaked one-time links seen on urlscan', prompt: "Query the graph for Vulnerability nodes with source 'urlscan_leak' and type 'leaked_one_time_link'. For each, show the host, link_kind, the masked url, link_count and last_seen. These are public urlscan records, never opened by RedAmon: do not request them; explain the risk and how to check a link's lifetime with a test account." },
+          { label: 'Which hosts serve problem pages?', prompt: "Query the graph for problem pages, from urlscan's history (Vulnerability source 'urlscan_leak' with a type ending in '_seen') and live (source 'security_check' with type open_console, debug_page, unfinished_installer, dev_server, directory_listing, defaced_page, takeover_error_page or test_certificate). Group by host, show the type, problem, matched title or header, severity and whether it is history or live." },
+          { label: 'Which origins were found through urlscan?', prompt: "Query the graph for (Subdomain)-[r:HAS_ORIGIN]->(IP) where r.origin_source starts with 'urlscan'. For each, show the fronted host, the origin IP, the confidence and the waf_bypass Vulnerability's file_match and urlscan_seen_at." },
         ],
       },
     ],
@@ -216,6 +219,7 @@ export const EXPLOITATION_GROUPS: SESubGroup[] = [
           { label: 'Exploit SQL injection on web forms', prompt: 'Query the graph for web endpoints with input parameters. Use kali_shell with sqlmap to test for SQL injection vulnerabilities, then extract database schema, tables, and sensitive data.' },
           { label: 'Upload a web shell via file upload', prompt: 'Query the graph for file upload endpoints. Craft and upload a PHP/JSP/ASPX web shell using execute_curl with various bypass techniques (extension tricks, content-type manipulation). Confirm remote command execution.' },
           { label: 'Test for command injection', prompt: 'Query the graph for endpoints with parameters that could interact with OS commands. Use execute_curl to test command injection payloads (;id, |whoami, $(id), `id`). Escalate any confirmed injection to a reverse shell.' },
+          { label: 'Check the debug consoles recon found, without exploiting them', prompt: 'Query the graph for the Route Exposure findings on debug consoles and endpoints: Vulnerability nodes with source route_exposure and exposure_kind debug_console or debug_endpoint. For each, check with GET or HEAD only whether the console is reachable without credentials and which framework serves it. Never POST to an actuator path, never guess a console PIN, and record each proof with its exact finding id.' },
           { label: 'Exploit SSRF vulnerabilities', prompt: 'Query the graph for endpoints that accept URL parameters. Use execute_curl to test SSRF payloads targeting internal services (http://127.0.0.1, http://169.254.169.254 for cloud metadata, internal admin panels).' },
           { label: 'Test for directory traversal and LFI', prompt: 'Query the graph for endpoints with file path parameters. Use execute_curl to test directory traversal payloads to read /etc/passwd, /etc/shadow, application config files, and attempt LFI to RCE via log poisoning.' },
           { label: 'Exploit XSS for session hijacking', prompt: 'Query the graph for endpoints with reflected or stored XSS potential. Craft XSS payloads using execute_curl to test for JavaScript execution and demonstrate session cookie theft.' },
@@ -280,6 +284,21 @@ export const EXPLOITATION_GROUPS: SESubGroup[] = [
     ],
   },
   {
+    id: 'deserialization',
+    title: 'Insecure Deserialization',
+    items: [
+      {
+        suggestions: [
+          { label: 'Confirm recon serialized-object candidates', prompt: 'Query the graph for pending serialized-object candidates: MATCH (e)-[:HAS_VULNERABILITY]->(v:Vulnerability {source: "serialized_scan"}) WHERE v.needs_agent_confirmation = true AND NOT (:ChainFinding)-[:CONFIRMS]->(v) RETURN v.id, v.deser_format, v.deser_transport, v.deser_location, v.matched_at ORDER BY v.id LIMIT 50. For each, pull the original request with the traffic tools and prepare a non-destructive oracle for the channels this project enables.' },
+          { label: 'Prove a Java sink with a URLDNS oracle', prompt: 'For a native_java candidate, start interactsh-client in kali_shell, mint a ysoserial URLDNS blob pointed at the registered domain (no gadget library needed), deliver it to the sink via the original transport (cookie or body), and watch for the DNS hit. A hit confirms the sink deserializes attacker bytes with zero impact.' },
+          { label: 'Prove a Python pickle sink with a DNS oracle', prompt: 'For a python_pickle candidate, build a pickle whose __reduce__ triggers only a DNS lookup to your interactsh domain, deliver it to the sink, and confirm the callback. Do not run a command gadget; the DNS oracle is the confirmation.' },
+          { label: 'Fingerprint the serializer before forging', prompt: 'Decode the candidate blob with execute_code to confirm the format from its magic prefix (Java rO0AB / AC ED, .NET AAEAAAD/////, pickle gASV/gAJ, Ruby 04 08, PHP O:/a:) and extract embedded class names, so the gadget choice matches the real runtime. Black-box only.' },
+          { label: 'Report a confirmed candidate so it promotes', prompt: 'After the out-of-band oracle lands, report the finding with finding_type="vulnerability_confirmed" AND related_finding_ids set to the exact candidate id you captured, then re-query the candidate to confirm an incoming CONFIRMS edge now exists. Without the proof-typed finding_type and the exact id the candidate never promotes.' },
+        ],
+      },
+    ],
+  },
+  {
     id: 'path_traversal',
     title: 'Path Traversal / LFI / RFI',
     items: [
@@ -292,6 +311,7 @@ export const EXPLOITATION_GROUPS: SESubGroup[] = [
           { label: 'Log poisoning chain to RCE', prompt: 'Identify a writable web-server log via path traversal (var/log/apache2/access.log or var/log/nginx/access.log). Send a request with a User-Agent of <?php system($_GET[\\\"c\\\"]); ?> via execute_curl, then include the log through the LFI sink with &c=id appended. Capture the command output.' },
           { label: 'Fuzz hidden file parameters with ffuf', prompt: 'Use execute_arjun on the candidate endpoint to surface hidden file/path/template parameters, then run execute_ffuf with the raft-medium-directories wordlist as FUZZ values to enumerate which paths the sink will read. Filter on response size and code.' },
           { label: 'Run Nuclei LFI templates', prompt: 'Run execute_nuclei -u http://TARGET -tags lfi,fileinclusion,traversal -severity critical,high,medium against the target to surface known LFI / path-traversal CVEs and template patterns. Cross-reference findings with the graph.' },
+          { label: 'Prove the exposed .git and .env files recon found', prompt: 'Query the graph for the Route Exposure findings on files: Vulnerability nodes with source route_exposure and exposure_kind in vcs_exposure, env_file, config_file, backup_file or secret_in_response that no ChainFinding confirms yet. For each, write the response to a file with execute_curl and read it with one execute_code script that prints only key names, counts and 8-character hash prefixes, never a value. Record each proof with its exact finding id.' },
         ],
       },
     ],
@@ -308,6 +328,23 @@ export const EXPLOITATION_GROUPS: SESubGroup[] = [
           { label: 'Forced browsing to hidden admin functions', prompt: 'Enumerate privileged/admin endpoints with execute_ffuf against SecLists Discovery/Web-Content wordlists, diffing status/length against a known-denied baseline; mine client JS with execute_jsluice and render with execute_playwright to surface endpoints the UI hides. Then call each privileged function as a low/no-privilege principal and diff to confirm missing function-level authorization.' },
           { label: 'Tamper client-side role / hidden fields', prompt: 'Run execute_arjun to discover hidden parameters (role, isAdmin, uid, debug), then use execute_curl to flip role/flag/level values in query strings, cookies, hidden form fields, and JSON bodies and diff the response toward privileged access. Test mass assignment by adding fields the API did not send you (role, owner, isVerified) to update/create bodies.' },
           { label: 'Attack a JWT / session token', prompt: 'Decode the session/JWT with execute_code and inspect role/identity claims. Test alg:none (unsigned, signature stripped, plus mixed-case obfuscation), attempt an offline weak-secret crack with jwt_tool or hashcat mode 16500 via kali_shell, test RS->HS key confusion and kid handling, then forge a privileged claim and diff the authorized response. For plain role cookies, tamper the value directly.' },
+          { label: 'Confirm the route exposure leads recon found', prompt: 'Query the graph for pending Route Exposure leads: Vulnerability nodes with source route_exposure, needs_agent_confirmation true and exposure_kind anonymous_access or sensitive_data. For each, request the route without credentials (GET, HEAD or OPTIONS only), compare it with the logged-in answer where a profile exists, and decide whether it serves data that should need a login. Confirm the real ones with their exact finding id; list the public-by-design ones as rejected with the reason.' },
+          { label: 'Check whose data the exposed export returns', prompt: 'Query the graph for Route Exposure leads: Vulnerability nodes with source route_exposure and exposure_kind sensitive_data whose route_class is data_export or whose pii_types is not empty. Request each one anonymously and, where a profile exists, logged in, writing both bodies to files with execute_curl. Read them with one execute_code script that prints only the record counts, the key names and whether the records belong to the logged-in user, never a value. Records of other users served to anyone confirm the lead; record it with its exact finding id.' },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'http_request_smuggling',
+    title: 'HTTP Request Smuggling / Desync',
+    items: [
+      {
+        suggestions: [
+          { label: 'Confirm a front/back-end chain exists', prompt: 'Query the graph for HTTP endpoints and their response headers. Identify whether a reverse proxy / load balancer / CDN / cache sits in front of a distinct back-end (Via, X-Cache, CF-Ray, X-Served-By, differing Server / X-* headers, or a front tier that answers some paths itself). Only pursue smuggling on a confirmed multi-tier path; report the evidence for the chain.' },
+          { label: 'Detect a CL.TE / TE.CL desync with raw sockets', prompt: 'On the confirmed fronted endpoint, use execute_code with a raw socket (byte-exact framing over ONE keep-alive connection, unique filename per run) to send CL.TE and TE.CL probes: a chunked body ended early with a Content-Length that hides trailing bytes, and its inverse. Use timing only as a screening signal. Do NOT declare it safe on a clean timing probe.' },
+          { label: 'Fuzz obfuscated Transfer-Encoding (TE.TE)', prompt: 'Use execute_code raw sockets to systematically vary the Transfer-Encoding header one byte at a time (xchunked, leading space/tab, duplicated TE header, odd casing, trailing whitespace, embedded CR/LF) and diff status / timing / connection-close against a captured baseline. A single-byte mutation that one tier honours and the other ignores is the desync candidate.' },
+          { label: 'Prove the desync across a SEPARATE connection', prompt: 'For a candidate desync, rule out the HTTP pipelining false positive: with execute_code, issue the poisoning request on one socket, then a NORMAL request on a DIFFERENT fresh connection, and confirm the smuggled prefix visibly changed that separate-connection response. An effect that only appears within one reused connection is pipelining, not a desync -- do not report it.' },
+          { label: 'Weaponize via routing metadata (Host / authority)', prompt: 'Once a desync is confirmed on a separate connection, smuggle a request whose method/path targets a front-blocked or internal-only resource, and systematically vary the smuggled request Host / authority to reach internal virtual hosts the front tier normally rewrites. Follow with a normal request on the same connection to read the smuggled response and cite the exact framing variant that proved impact.' },
         ],
       },
     ],

@@ -8,6 +8,7 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { FileImportButton } from '../FileImportButton'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -21,7 +22,7 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
   const [isOpen, setIsOpen] = useState(true)
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Radar size={16} />
@@ -35,13 +36,7 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run ZAP Ajax Spider"
             >
               <Play size={10} /> Run partial recon
@@ -125,6 +120,21 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
 
               <div className={styles.fieldRow}>
                 <div className={styles.fieldGroup}>
+                  <label className={styles.fieldLabel}>Max Seeds</label>
+                  <input
+                    type="number"
+                    className="textInput"
+                    value={data.zapAjaxSpiderMaxSeeds}
+                    onChange={(e) => updateField('zapAjaxSpiderMaxSeeds', parseInt(e.target.value) || 250)}
+                    min={1}
+                    max={100000}
+                  />
+                  <span className={styles.fieldHint}>Most seed URLs crawled per run; each is a full browser crawl, so this bounds the phase&apos;s duration. Over the cap, every host keeps its base URL first</span>
+                </div>
+              </div>
+
+              <div className={styles.fieldRow}>
+                <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>Max Crawl Depth</label>
                   <input
                     type="number"
@@ -167,7 +177,7 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
                     type="number"
                     className="textInput"
                     value={data.zapAjaxSpiderMaxUrls}
-                    onChange={(e) => updateField('zapAjaxSpiderMaxUrls', parseInt(e.target.value) || 5000)}
+                    onChange={(e) => updateField('zapAjaxSpiderMaxUrls', parseInt(e.target.value) || numericDefault('zapAjaxSpiderMaxUrls'))}
                     min={1}
                   />
                   <span className={styles.fieldHint}>Maximum in-scope URLs to ingest into the graph</span>
@@ -298,16 +308,6 @@ export function ZapAjaxSpiderSection({ data, updateField, onRun }: ZapAjaxSpider
                   </div>
                   <span className={styles.fieldHint}>Regexes for logout routes, static assets, and noisy browser paths</span>
                 </div>
-              </div>
-
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Docker Image</label>
-                <input
-                  type="text"
-                  className="textInput"
-                  value={data.zapAjaxSpiderDockerImage}
-                  disabled
-                />
               </div>
             </>
           )}

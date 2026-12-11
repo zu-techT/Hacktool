@@ -798,9 +798,8 @@ def test_binary_check_not_found():
 # Settings layer consistency tests
 # ===========================================================================
 
-@pytest.mark.xfail(strict=True, reason="Part H triage (bucket-3): behavior/mapping/shape drifted from this assertion post-refactor; correctness unconfirmed - see green-up report")
 def test_settings_defaults_match_prisma_defaults():
-    """All DEFAULT_SETTINGS keys for Arjun should have matching Prisma fields."""
+    """Every Arjun DEFAULT_SETTINGS value equals the Prisma @default of its column."""
     from recon.project_settings import DEFAULT_SETTINGS
 
     arjun_keys = {k for k in DEFAULT_SETTINGS if k.startswith('ARJUN_')}
@@ -811,19 +810,15 @@ def test_settings_defaults_match_prisma_defaults():
     }
     assert arjun_keys == expected, f"Missing or extra keys: {arjun_keys ^ expected}"
 
-    # Verify default values match what we expect
-    assert DEFAULT_SETTINGS['ARJUN_ENABLED'] is False
-    assert DEFAULT_SETTINGS['ARJUN_THREADS'] == 2
-    assert DEFAULT_SETTINGS['ARJUN_TIMEOUT'] == 15
-    assert DEFAULT_SETTINGS['ARJUN_SCAN_TIMEOUT'] == 600
-    assert DEFAULT_SETTINGS['ARJUN_METHODS'] == ['GET']
-    assert DEFAULT_SETTINGS['ARJUN_MAX_ENDPOINTS'] == 50
-    assert DEFAULT_SETTINGS['ARJUN_CHUNK_SIZE'] == 500
-    assert DEFAULT_SETTINGS['ARJUN_RATE_LIMIT'] == 0
-    assert DEFAULT_SETTINGS['ARJUN_STABLE'] is False
-    assert DEFAULT_SETTINGS['ARJUN_PASSIVE'] is False
-    assert DEFAULT_SETTINGS['ARJUN_DISABLE_REDIRECTS'] is False
-    assert DEFAULT_SETTINGS['ARJUN_CUSTOM_HEADERS'] == []
+    # The registry's default is the Prisma @default (registry.prisma.test.ts).
+    registry = Path(__file__).resolve().parents[2] / 'recon_settings' / 'registry.json'
+    fields = json.loads(registry.read_text(encoding='utf-8'))['fields']
+    prisma = {spec['runtime_key']: spec.get('default') for spec in fields.values()
+              if spec.get('runtime_key') in arjun_keys}
+    assert set(prisma) == arjun_keys, f"keys with no column: {arjun_keys - set(prisma)}"
+    for key in sorted(arjun_keys):
+        assert DEFAULT_SETTINGS[key] == prisma[key], \
+            f"{key}: Python {DEFAULT_SETTINGS[key]!r} != Prisma {prisma[key]!r}"
 
     print("PASS: test_settings_defaults_match_prisma_defaults")
 
@@ -876,6 +871,49 @@ def test_roe_caps_arjun_rate_limit():
 # ===========================================================================
 # Run all tests
 # ===========================================================================
+
+def test_auth_header_stays_separate_from_ctx_tag_in_arjun_headers():
+    """Row 2: arjun packs ALL headers into ONE --headers argument joined by
+    newlines, and the internal X-Redamon-Ctx tag is appended to that same list.
+    An auth value carrying a newline could split or spoof the tag, so the
+    profile's lines must lead and remain their own line."""
+    from recon.helpers.resource_enum.arjun_helpers import run_arjun_discovery
+
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured['cmd'] = cmd
+        proc = mock.MagicMock()
+        proc.communicate.return_value = ("", "")
+        proc.returncode = 0
+        return proc
+
+    with mock.patch("subprocess.Popen", side_effect=fake_popen), \
+         mock.patch("helpers.proxy_routing.get_capture_routing",
+                    return_value=("http://proxy:8888", "signed-ctx-token")):
+        run_arjun_discovery(
+            target_urls=["https://example.com/api"],
+            methods=["GET"],
+            threads=1,
+            timeout=5,
+            scan_timeout=5,
+            chunk_size=10,
+            rate_limit=0,
+            stable=False,
+            passive=False,
+            disable_redirects=False,
+            custom_headers=["Cookie: sid=abc123"],
+            allowed_hosts={"example.com"},
+        )
+
+    cmd = captured['cmd']
+    assert '--headers' in cmd, cmd
+    joined = cmd[cmd.index('--headers') + 1]
+    lines = joined.split('\n')
+    assert lines[0] == 'Cookie: sid=abc123', lines
+    assert 'X-Redamon-Ctx: signed-ctx-token' in lines, lines
+    assert 'X-Redamon-Ctx' not in lines[0]
+
 
 if __name__ == '__main__':
     # Merge tests

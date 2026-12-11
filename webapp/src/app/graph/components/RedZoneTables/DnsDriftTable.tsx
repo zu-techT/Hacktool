@@ -11,6 +11,8 @@ import {
   UpdatedAtTh,
   useUpdatedAtSort,
 } from './updatedAt'
+import { NODE_ID_COLUMN, NodeIdCell, NodeIdTh } from './nodeId'
+import { MuteNodeButton } from '../MuteNode'
 import {
   Truncated,
   ListCell,
@@ -27,6 +29,17 @@ interface HistoricResolution {
   firstSeen: string | null
   lastSeen: string | null
   recordType: string | null
+  // 'otx' for the Domain's passive DNS; 'urlscan' for an address a public
+  // urlscan visit of a subdomain recorded (`host`).
+  source?: string | null
+  host?: string | null
+}
+
+function describeResolution(h: HistoricResolution): string {
+  const seen = [h.firstSeen, h.lastSeen].filter(Boolean).join(' to ')
+  const where = h.host ? `${h.host} -> ` : ''
+  const via = h.source ? ` (${h.source === 'urlscan' ? 'urlscan history' : h.source})` : ''
+  return `${where}${h.address}${via}${seen ? `, seen ${seen}` : ''}`
 }
 
 interface ExternalDomainSighting {
@@ -39,6 +52,7 @@ interface ExternalDomainSighting {
 }
 
 interface DnsDriftRow {
+  nodeId: string | null
   domain: string
   historicIpCount: number
   historicResolutions: HistoricResolution[]
@@ -61,6 +75,7 @@ const PAGE_SIZE = 50
 /** Module-level: the filter profiles are keyed off these, and a fresh array
  *  literal per render would re-profile every row. */
 const COLUMNS: RedZoneFilterColumn[] = [
+  NODE_ID_COLUMN,
   { key: 'domain', header: 'Domain' },
   { key: 'historicIpCount', header: 'Historic IP Count' },
   { key: 'historicIps', header: 'Historic IPs' },
@@ -97,9 +112,11 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() => {
     if (rows.length === 0) return undefined
     const flat = sortedRows.map(r => ({
+      nodeId: r.nodeId,
       domain: r.domain,
       historicIpCount: r.historicIpCount,
       historicIps: r.historicResolutions.map(h => h.address).filter(Boolean).join(', '),
+      historicSources: Array.from(new Set(r.historicResolutions.map(h => h.source).filter(Boolean) as string[])).join(', '),
       historicAsns: Array.from(new Set(r.historicResolutions.map(h => h.asn).filter(Boolean) as string[])).join(', '),
       historicCountries: Array.from(new Set(r.historicResolutions.map(h => h.country).filter(Boolean) as string[])).join(', '),
       lastResolutionDate: r.lastResolutionDate,
@@ -141,6 +158,7 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
       <table className={rowStyles.table}>
         <thead>
           <tr>
+            <NodeIdTh />
             <th>Domain</th>
             <th>Historic IPs</th>
             <th>Current IPs</th>
@@ -150,15 +168,17 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
             <th>External sightings</th>
             <th>Dangling subs</th>
             <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
+            <th />
           </tr>
         </thead>
         <tbody>
           {sliced.map((r, i) => (
             <tr key={`${r.domain}-${i}`}>
+              <td><NodeIdCell value={r.nodeId} /></td>
               <td><HostCell host={r.domain} /></td>
               <td>
                 {r.historicIpCount > 0 ? (
-                  <span title={r.historicResolutions.map(h => h.address).filter(Boolean).join('\n')}>
+                  <span title={r.historicResolutions.filter(h => h.address).map(describeResolution).join('\n')}>
                     <span className={rowStyles.numCell}>{r.historicIpCount}</span>
                   </span>
                 ) : <span className={rowStyles.nullCell}>0</span>}
@@ -185,6 +205,7 @@ export const DnsDriftTable = memo(function DnsDriftTable({ projectId }: Props) {
               </td>
               <td><NumCell value={r.danglingSubCount} /></td>
               <td><UpdatedAtCell value={r.updatedAt} /></td>
+              <td><MuteNodeButton name={r.domain} graphId={r.nodeId} label="Domain" /></td>
             </tr>
           ))}
         </tbody>

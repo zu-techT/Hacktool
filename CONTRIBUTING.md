@@ -17,10 +17,10 @@ Before anything else, read the [DISCLAIMER.md](DISCLAIMER.md). This is a securit
 - [Contribution Tracks](#contribution-tracks)
 - [Contributor Ranks](#contributor-ranks)
 - [Rewards Breakdown](#rewards-breakdown)
+- [Contributing a Plugin](#contributing-a-plugin)
 - [Architecture & Development Workflow](#architecture--development-workflow)
 - [Reporting Issues](#reporting-issues)
 - [Security Vulnerabilities](#security-vulnerabilities)
-- [Hall of Fame](#hall-of-fame)
 - [Maintainers](#maintainers)
 
 ---
@@ -74,7 +74,7 @@ cp docker-compose.dev.yml docker-compose.override.yml
 
 # Build all images and start core services
 docker compose --profile tools build
-docker compose up -d postgres neo4j recon-orchestrator kali-sandbox agent webapp
+docker compose up -d postgres neo4j recon-orchestrator agent webapp
 ```
 
 Once the override file exists, all `docker compose` commands automatically use dev mode with Next.js hot-reload -- no `-f` flags needed.
@@ -86,9 +86,8 @@ Open `http://localhost:3000` -- you should see the dashboard. See the [README Qu
 Three starting points, ordered by difficulty:
 
 1. **Good First Issues** — look for the `good-first-issue` label on [GitHub Issues](https://github.com/samugit83/redamon/issues)
-2. **"Up for Grabs" column** on the [Project Board](https://github.com/users/samugit83/projects/1)
-3. **Bug you found** — file an issue first, then fix it
-4. **Your own idea** — have a feature or improvement that's not on the roadmap? Just open a PR! All contributions are welcome, even if they're outside the current project plan
+2. **Bug you found** — file an issue first, then fix it
+3. **Your own idea** — have a feature or improvement in mind? Open an issue to discuss it, or just open a PR! All contributions are welcome
 
 ### Step 2 — Claim it
 
@@ -119,7 +118,7 @@ Open a Pull Request against `master`. The [PR template](.github/PULL_REQUEST_TEM
 
 ### Step 5 — Celebrate
 
-Your first merged PR earns you the **Scout** rank and a spot in the [Contributors Wall of Fame](README.md#contributors-wall-of-fame). Welcome to the team.
+Your merged PR counts toward your rank (see [Contributor Ranks](#contributor-ranks)). Welcome to the team.
 
 ---
 
@@ -153,7 +152,7 @@ Test PRs before they merge — pull the branch, run it, verify it works. Test ag
 
 **Difficulty:** Intermediate to Advanced | **Components:** `webapp/`, `recon_orchestrator/`, `agentic/`, `mcp/servers/`
 
-Pick items from the [Roadmap Project Board](https://github.com/users/samugit83/projects/1). Major features include attack paths, cloud security, AD chains, and agent intelligence. Smaller features include new CPE mappings, new MCP tool servers, and new recon modules.
+Open an [issue](https://github.com/samugit83/redamon/issues) describing the feature first, so it can be discussed before you build it. Features range from new attack paths and agent capabilities to smaller additions such as new CPE mappings, new MCP tool servers, and new recon modules.
 
 **Examples:**
 - Implement a new attack path visualization
@@ -161,6 +160,8 @@ Pick items from the [Roadmap Project Board](https://github.com/users/samugit83/p
 - Build a new recon module (like the Shodan integration)
 
 > **Note:** If you need to add a new Python import to `recon_orchestrator` or `agent`, check the Dockerfile first — the container must have the package or it will crash-loop.
+
+> **Building a plugin instead?** A plugin is written in the separate, public **[redamon-plugins](https://github.com/samugit83/redamon-plugins)** repository against the **[Plugin SDK](docs/readmes/README.PLUGIN_SDK.md)**, never in this one: this repository holds the platform that hosts plugins and no plugin logic. If a plugin needs something the platform cannot do yet, the change here is a generic platform capability that any plugin could use (see [README.PLUGINS.md](docs/readmes/README.PLUGINS.md) §11.4), not code for that plugin.
 
 > **Integrating a new tool?** We provide battle-tested AI prompts that guide you through every file and dependency layer — plus an iterative review workflow for zero-bug PRs. See **[AI-Assisted Development](https://github.com/samugit83/redamon/wiki/AI-Assisted-Development)** on the wiki.
 
@@ -206,7 +207,7 @@ Share your RedAmon experience with the community — record videos, write about 
 **How to submit:**
 
 1. Publish your content (YouTube, LinkedIn, blog, etc.)
-2. Send an email to **devergo.sam@gmail.com** with:
+2. Send an email to **samuele@redamon.org** with:
    - **Subject:** `[RedAmon Showcase] <your content title>`
    - **Link** to the video, post, or article
    - **Your LinkedIn profile URL** (so we can tag you in the announcement)
@@ -215,7 +216,7 @@ Share your RedAmon experience with the community — record videos, write about 
 3. The maintainer reviews for policy compliance (authorized targets, no sensitive data, disclaimer present)
 4. Once approved:
    - Your content is added to the [Community Showcase](README.md#community-showcase) in the README
-   - You earn the **Broadcaster** rank and get added to the Wall of Fame
+   - You earn the **Broadcaster** rank
    - The maintainer posts about your content on LinkedIn and **tags your profile**
 
 **What you get:**
@@ -232,10 +233,10 @@ Your contributions earn you ranks. The naming follows red team terminology becau
 
 | Rank | How to earn it | Key reward |
 |------|---------------|------------|
-| **Scout** | 5 merged PRs or 5 confirmed bug reports + 1 merged PR | Name in Wall of Fame |
-| **Broadcaster** | 1 published YouTube video featuring RedAmon | Video in README showcase, name in Wall of Fame |
-| **Hunter** | 10 merged PRs across at least 2 tracks | LinkedIn recommendation from maintainer |
-| **Elite** | 15 merged PRs including at least 1 major roadmap feature | Blog co-authorship, private contributor channel |
+| **Scout** | 5 merged PRs or 5 confirmed bug reports + 1 merged PR | — |
+| **Broadcaster** | 1 published YouTube video featuring RedAmon | Video in README showcase |
+| **Hunter** | 10 merged PRs across at least 2 tracks | LinkedIn recommendation from maintainer (optional) |
+| **Elite** | 15 merged PRs including at least 1 major roadmap feature | Blog co-authorship (optional), private contributor channel |
 | **Core** | Sustained contribution + demonstrated deep codebase knowledge | Push access, roadmap vote, release credits |
 
 **How it works:**
@@ -254,15 +255,53 @@ Every rank unlocks real rewards. No empty promises.
 
 | Reward | Starting rank | Details |
 |--------|--------------|---------|
-| Wall of Fame recognition | Scout | Name + GitHub link in [Contributors Wall of Fame](README.md#contributors-wall-of-fame) |
-| Video in README showcase | Broadcaster | Your video embedded in the [Video Showcase](README.md#video-showcase) section — visible to every visitor |
-| LinkedIn recommendation | Hunter | The maintainer writes a personalized LinkedIn recommendation highlighting your open-source contributions |
+| Video in README showcase | Broadcaster | Your video listed in the [Community Showcase](README.md#community-showcase) section — visible to every visitor |
+| LinkedIn recommendation | Hunter | Optional, at the maintainers' discretion: offered only when you have integrated a feature we judge relevant. The maintainer then writes a personalized LinkedIn recommendation highlighting your open-source contributions |
 | Early access | Hunter | Access to feature branches before public release |
-| Blog co-authorship | Elite | Co-author technical writeups about features you built (published on project blog / Medium / dev.to) |
+| Blog co-authorship | Elite | Optional, at the maintainers' discretion: offered only when you have integrated a feature we judge relevant enough for a writeup. You then co-author a technical writeup about it (published on project blog / Medium / dev.to) |
 | Private contributor channel | Elite | Invitation to a private channel for contributor coordination and early discussions |
 | Push access | Core | Direct push to non-protected branches, ability to merge PRs |
 | Roadmap vote | Core | Participate in prioritization decisions for the project board |
 | Release credit | Core | Named in CHANGELOG.md release notes |
+
+---
+
+## Contributing a Plugin
+
+Plugins are optional features an admin installs into RedAmon from a signed catalog (see the
+[Plugins wiki page](https://github.com/samugit83/redamon/wiki/Plugins)). Their code never lives
+in this repository: every plugin is a folder in the separate, public
+**[redamon-plugins](https://github.com/samugit83/redamon-plugins)** repository, and anyone can
+propose one there **without write access**, through a pull request from a fork.
+
+**The path, for an outside contributor:**
+
+1. **Propose it (recommended).** For anything bigger than a fix, open an issue in
+   [redamon-plugins](https://github.com/samugit83/redamon-plugins/issues) describing what the
+   plugin does, which permissions it needs and where it appears.
+2. **Fork and build.** Fork `samugit83/redamon-plugins` and create your plugin's folder against
+   the [Plugin SDK](docs/readmes/README.PLUGIN_SDK.md): a manifest, Python actions, tests, a
+   README and a changelog. [`skiller/`](https://github.com/samugit83/redamon-plugins/tree/master/skiller)
+   is a complete example.
+3. **Check it.** `tools/run.sh validate <id>` and `tools/run_tests.sh <id>` run everything in
+   Docker, exactly as CI does. Optionally install it on your own RedAmon with a development key.
+4. **Open a pull request** against `master` of `redamon-plugins` and fill in its checklist.
+5. **Wait for an administrator.** A maintainer of `redamon-plugins` reviews the code and the
+   permissions, may ask for changes, and is the only one who can merge it.
+6. **The release is the administrator's.** After the merge, an administrator tags the release
+   and approves the signed catalog; within minutes the plugin appears on the Plugins page of
+   every RedAmon, where each instance's admin decides whether to install it.
+
+The full procedure, with every command and what the review checks, is
+**[CONTRIBUTING.md in redamon-plugins](https://github.com/samugit83/redamon-plugins/blob/master/CONTRIBUTING.md)**;
+the user-facing guide is the wiki page
+**[Building a Plugin](https://github.com/samugit83/redamon/wiki/Building-a-Plugin)**.
+Administrators with write access follow a different procedure, described with this one in
+[README.PLUGINS.md §6.6](docs/readmes/README.PLUGINS.md#66-adding-a-plugin-administrators-and-outside-contributors).
+
+If your plugin needs something the platform cannot do yet (a new extension point, SDK call or
+screen primitive), that part is a pull request to **this** repository, as a generic platform
+capability any plugin could use, never code for one plugin. Open an issue here first.
 
 ---
 
@@ -279,10 +318,11 @@ RedAmon runs as a Docker Compose stack. Here's what each service does and how ch
 | webapp | Next.js / TypeScript | `webapp/` | Frontend + API routes, Prisma ORM |
 | recon-orchestrator | Python | `recon_orchestrator/` | Orchestrates the 6-phase recon pipeline |
 | agent | Python | `agentic/` | AI agent for exploitation + triage |
-| kali-sandbox | Kali Linux | `mcp/` | MCP tool servers (Metasploit, Nmap, Nuclei, Hydra) |
+| kali-sandbox (build only) | Kali Linux | `mcp/` | Image of the MCP tool servers (Metasploit, Nmap, Nuclei, Hydra); the recon orchestrator starts one container from it per person ([README.KALI_SANDBOX.md](docs/readmes/README.KALI_SANDBOX.md)) |
 | postgres | PostgreSQL | `services/postgres_db/` | Project config, user settings |
 | neo4j | Neo4j | `graph_db/` | Knowledge graph for all findings |
 | gvm-* | OpenVAS / GVM | `scanners/gvm_scan/` | Vulnerability scanner (optional profile) |
+| plugin-runner, plugin-gateway | Python | `services/plugin_runner/` | Run installed third-party plugins, one isolated worker per plugin version; the gateway proxy is their only way to the webapp |
 
 **Hot-reload rules:**
 
@@ -356,18 +396,6 @@ If you discover a security vulnerability in RedAmon itself (not in target system
 3. Allow reasonable time for a fix before any public disclosure
 
 For full details, see [SECURITY.md](SECURITY.md). We follow responsible disclosure and credit reporters in release notes.
-
----
-
-## Hall of Fame
-
-The [Contributors Wall of Fame](README.md#contributors-wall-of-fame) in README.md is the living leaderboard. It's updated with every rank promotion and tracks:
-
-- Your name and GitHub profile
-- Your current rank
-- The tracks you've contributed to
-
-This is visible to everyone who visits the repo — your work gets seen.
 
 ---
 

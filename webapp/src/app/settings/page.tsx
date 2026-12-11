@@ -1,30 +1,87 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import dynamic from 'next/dynamic'
 import { useSearchParams } from 'next/navigation'
-import { Plus, Pencil, Trash2, Loader2, Eye, EyeOff, Upload, Download, Swords, RotateCw, Copy, Check, ExternalLink, ChevronDown, ChevronRight, Info, BookOpen, Server } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
+import { Plus, Pencil, Trash2, Loader2, Eye, EyeOff, Upload, Download, Swords, RotateCw, Copy, Check, ExternalLink, ChevronDown, ChevronRight, Info, BookOpen, Server, KeyRound } from 'lucide-react'
 import { useProject } from '@/providers/ProjectProvider'
-import { useAuth } from '@/providers/AuthProvider'
 import { useVersionCheck } from '@/hooks/useVersionCheck'
 // Shared with the inline shortcuts the scan sections render, so a key cannot be
 // described one way here and another way on the card that asks for it.
-import { CredentialDrawer } from '@/components/settings/CredentialDrawer'
-import { githubKeyGroups, trufflehogKeyGroups } from '@/lib/credentialFields'
+import { credentialField, githubKeyGroups, trufflehogKeyGroups, TRUFFLEHOG_KEY_FIELDS } from '@/lib/credentialFields'
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard'
 import { LlmProviderForm } from '@/components/settings/LlmProviderForm'
-import McpServersTab from '@/components/settings/mcp/McpServersTab'
 import type { ProviderData } from '@/components/settings/LlmProviderForm'
-import { TradecraftResourceForm } from '@/components/settings/TradecraftResourceForm'
-import { TradecraftResourceList } from '@/components/settings/TradecraftResourceList'
-import { PROVIDER_TYPES } from '@/lib/llmProviderPresets'
+import { ChunkFailed, loadChunk, type ChunkFallback } from '@/components/ui/LazyChunk/LazyChunk'
+import { PROVIDER_TYPES, isChatProvider, isJevProvider } from '@/lib/llmProviderPresets'
 import { Modal } from '@/components/ui/Modal/Modal'
 import { useAlertModal, useToast, WikiInfoButton, Toggle } from '@/components/ui'
-import { TrafficMindProjectMatrix } from '@/components/traffic/TrafficMindProjectMatrix'
 import styles from '@/components/settings/Settings.module.css'
 import { buildTemplate, templateToJson, validateAndParse, isValidationError } from '@/lib/apiKeysTemplate'
 import type { ParsedImport } from '@/lib/apiKeysTemplate'
+import { ROTATION_TOOL_BY_FIELD, ROTATION_TOOL_NAMES } from '@/lib/rotationTools'
+import { copyText } from '@/lib/copyText'
+import { useApiUsageReport, type ApiUsageController } from '@/components/settings/api-usage/useApiUsageReport'
+import { ApiUsageControls } from '@/components/settings/api-usage/ApiUsageControls'
+import { ApiUsageLlmChip } from '@/components/settings/api-usage/ApiUsageLlmChip'
+import { llmInventoryHint } from '@/lib/apiUsage/inventory'
+import { FeatureModelsSection } from '@/components/settings/FeatureModelsSection'
+import { InstanceLlmProviders } from '@/components/settings/InstanceLlmProviders'
+import { notifyJevProviderChanged } from '@/hooks/useHasJevProvider'
+import { invalidateProviderReads, useLlmProviders } from '@/hooks/useLlmProviders'
+import { useUserSettings, type UserSettingsAnswer } from '@/hooks/useUserSettings'
+import { userKeys } from '@/lib/queryKeys'
+import { JevProviderSection } from '@/components/settings/JevProviderSection'
+import { actionFailedText, failureText, saveWarningLines } from '@/components/settings/failureText'
+import { readApiError } from '@/lib/apiError'
+import { markProjectsStale } from '@/lib/projectStale'
+import { StepUpModal } from '@/components/auth/StepUpModal'
+import { TUNNEL_ACTING_AS_HINT, TunnelStatusReadOnly } from '@/components/settings/TunnelStatusReadOnly'
+import {
+  CHISEL_FORWARDS, NGROK_TOKEN_HINT, TUNNEL_ENABLE_HINT, TUNNEL_SECTION_HINT_MANAGE, TUNNEL_SECTION_HINT_READ,
+} from '@/components/settings/tunnelTexts'
+
+// Each tab's code, and the report dialog, is a chunk loaded when it shows (SET-2): the default tab
+// (LLM Providers) draws without them. LlmProviderForm stays static, JevProviderSection draws it too.
+const ChunkLoading = () => <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
+const AgentSkillsTab = dynamic(
+  () => loadChunk(() => import('@/components/settings/AgentSkillsTab').then((m) => m.AgentSkillsTab), { label: 'Agent Skills' }),
+  { ssr: false, loading: ChunkLoading },
+)
+const TradecraftTab = dynamic(
+  () => loadChunk(() => import('@/components/settings/tradecraft/TradecraftTab').then((m) => m.TradecraftTab), { label: 'Tradecraft' }),
+  { ssr: false, loading: ChunkLoading },
+)
+const CredentialDrawer = dynamic(
+  () => loadChunk(() => import('@/components/settings/CredentialDrawer').then((m) => m.CredentialDrawer), { label: 'these keys' }),
+  { ssr: false, loading: ChunkLoading },
+)
+const McpServersTab = dynamic(
+  () => loadChunk(() => import('@/components/settings/mcp/McpServersTab').then((m) => m.default), { label: 'MCP Servers' }),
+  { ssr: false, loading: ChunkLoading },
+)
+const McpTokensTab = dynamic(
+  () => loadChunk(() => import('@/components/settings/mcp-tokens/McpTokensTab').then((m) => m.default), { label: 'MCP Tokens' }),
+  { ssr: false, loading: ChunkLoading },
+)
+// Mounted only while open; a report that cannot load says so in the dialog the person opened.
+const ReportFailed: ChunkFallback<{ controller: ApiUsageController }> = ({ props, ...failed }) => (
+  <Modal isOpen onClose={props.controller.close} title="API usage report" size="small"><ChunkFailed {...failed} /></Modal>
+)
+const ApiUsageReportModal = dynamic(
+  () => loadChunk(() => import('@/components/settings/api-usage/ApiUsageReportModal').then((m) => m.ApiUsageReportModal), {
+    label: 'the API usage report', fallback: ReportFailed,
+  }),
+  { ssr: false },
+)
+
+/** A Secret Multiscanner credential column (TRUFFLEHOG_KEY_FIELDS). */
+type TrufflehogField = `trufflehog${string}`
 
 interface UserSettings {
+  // Secret Multiscanner credentials, masked like every key.
+  [key: TrufflehogField]: string
   githubAccessToken: string
   supplyChainGithubToken: string
   githubEnterpriseHost: string
@@ -84,7 +141,17 @@ interface UserSettings {
   captureEgressBlockUnspecified: boolean
 }
 
+/**
+ * The Secret Multiscanner credentials as the settings GET returns them (masked).
+ * Loaded into state so the drawer shows which ones are saved, and so a save
+ * sends the masked values back (the PUT keeps a masked value as stored).
+ */
+function trufflehogValues(data: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(TRUFFLEHOG_KEY_FIELDS.map(f => [f.name, typeof data[f.name] === 'string' ? data[f.name] as string : '']))
+}
+
 const EMPTY_SETTINGS: UserSettings = {
+  ...trufflehogValues({}),
   githubAccessToken: '',
   supplyChainGithubToken: '',
   githubEnterpriseHost: '',
@@ -150,32 +217,6 @@ interface RotationInfo {
   rotateEveryN: number
 }
 
-/** Maps settings field name → rotation tool name */
-const TOOL_NAME_MAP: Record<string, string> = {
-  tavilyApiKey: 'tavily',
-  shodanApiKey: 'shodan',
-  serpApiKey: 'serp',
-  nvdApiKey: 'nvd',
-  vulnersApiKey: 'vulners',
-  urlscanApiKey: 'urlscan',
-  fofaApiKey: 'fofa',
-  otxApiKey: 'otx',
-  netlasApiKey: 'netlas',
-  virusTotalApiKey: 'virustotal',
-  zoomEyeApiKey: 'zoomeye',
-  criminalIpApiKey: 'criminalip',
-  securitytrailsApiKey: 'securitytrails',
-  viewdnsApiKey: 'viewdns',
-  quakeApiKey: 'quake',
-  hunterApiKey: 'hunter',
-  publicWwwApiKey: 'publicwww',
-  hunterHowApiKey: 'hunterhow',
-  onypheApiKey: 'onyphe',
-  driftnetApiKey: 'driftnet',
-  wpscanApiToken: 'wpscan',
-  pdcpApiKey: 'pdcp',
-}
-
 function getProviderIconComponent(providerType: string) {
   return PROVIDER_TYPES.find(p => p.id === providerType)?.Icon ?? null
 }
@@ -184,27 +225,185 @@ function getProviderLabel(providerType: string): string {
   return PROVIDER_TYPES.find(p => p.id === providerType)?.name || providerType
 }
 
+const PROVIDERS_LOAD_FAILED = "Couldn't load your providers"
+const NO_PROVIDERS: ProviderData[] = []
+const providerRowsOf = (rows: unknown): ProviderData[] => (Array.isArray(rows) ? rows as ProviderData[] : NO_PROVIDERS)
+const SETTINGS_LOAD_FAILED = "Couldn't load your saved keys"
+const CHAT_SKILLS_LOAD_FAILED = "Couldn't load your chat skills"
+const TUNNEL_OFF_FAILED = 'Your tunnel was not turned off'
+
+// MAX_SKILLS_PER_USER in the chat-skills routes; agent skills have their own, larger cap.
+const CHAT_SKILLS_PER_USER = 50
+
+type ChatSkipReason = 'duplicate' | 'limit' | 'fetchFailed' | 'tooLarge' | 'invalid' | 'saveFailed'
+
+/** The chat-skill community import's answer, with each reason a skill was skipped said apart. */
+function chatImportSummary(data: { imported?: number; message?: string; skippedBy?: Partial<Record<ChatSkipReason, number>> }): string {
+  if (data.message) return data.message
+  const by = data.skippedBy ?? {}
+  const parts = [
+    by.duplicate ? `${by.duplicate} already in your chat skills` : '',
+    by.limit ? `${by.limit} over your ${CHAT_SKILLS_PER_USER}-chat-skill limit` : '',
+    by.tooLarge ? `${by.tooLarge} too large` : '',
+    by.fetchFailed ? `${by.fetchFailed} could not be fetched` : '',
+    by.invalid ? `${by.invalid} not valid` : '',
+    by.saveFailed ? `${by.saveFailed} could not be saved` : '',
+  ].filter(Boolean)
+  return `Imported ${data.imported ?? 0} community chat skill(s)` + (parts.length ? `; skipped ${parts.join(', ')}.` : '.')
+}
+
+/** The form's fields from the settings answer (masked keys, tunnel and capture flags). */
+function settingsFromAnswer(answer: UserSettingsAnswer): UserSettings {
+  // The settings route answers these fields with these types; the answer is typed loosely because
+  // other readers take only a few of its fields.
+  const data = answer as Partial<UserSettings>
+  return {
+    ...trufflehogValues(answer),
+    githubAccessToken: data.githubAccessToken || '',
+    supplyChainGithubToken: data.supplyChainGithubToken || '',
+    githubEnterpriseHost: data.githubEnterpriseHost || '',
+    githubEnterpriseToken: data.githubEnterpriseToken || '',
+    tavilyApiKey: data.tavilyApiKey || '',
+    shodanApiKey: data.shodanApiKey || '',
+    serpApiKey: data.serpApiKey || '',
+    nvdApiKey: data.nvdApiKey || '',
+    vulnersApiKey: data.vulnersApiKey || '',
+    urlscanApiKey: data.urlscanApiKey || '',
+    censysApiToken: data.censysApiToken || '',
+    censysOrgId: data.censysOrgId || '',
+    fofaApiKey: data.fofaApiKey || '',
+    otxApiKey: data.otxApiKey || '',
+    netlasApiKey: data.netlasApiKey || '',
+    virusTotalApiKey: data.virusTotalApiKey || '',
+    zoomEyeApiKey: data.zoomEyeApiKey || '',
+    criminalIpApiKey: data.criminalIpApiKey || '',
+    securitytrailsApiKey: data.securitytrailsApiKey || '',
+    viewdnsApiKey: data.viewdnsApiKey || '',
+    quakeApiKey: data.quakeApiKey || '',
+    hunterApiKey: data.hunterApiKey || '',
+    publicWwwApiKey: data.publicWwwApiKey || '',
+    hunterHowApiKey: data.hunterHowApiKey || '',
+    googleApiKey: data.googleApiKey || '',
+    googleApiCx: data.googleApiCx || '',
+    onypheApiKey: data.onypheApiKey || '',
+    driftnetApiKey: data.driftnetApiKey || '',
+    wpscanApiToken: data.wpscanApiToken || '',
+    pdcpApiKey: data.pdcpApiKey || '',
+    tunnelsEnabled: !!data.tunnelsEnabled,
+    ngrokAuthtoken: data.ngrokAuthtoken || '',
+    chiselServerUrl: data.chiselServerUrl || '',
+    chiselAuth: data.chiselAuth || '',
+    captureProxyEnabled: data.captureProxyEnabled ?? true,
+    captureProxyPort: data.captureProxyPort ?? 8888,
+    captureProxyScope: data.captureProxyScope || 'both',
+    captureProxyStoreBodies: data.captureProxyStoreBodies ?? true,
+    captureProxyMaxBodyKb: data.captureProxyMaxBodyKb ?? 64,
+    captureProxyRetentionDays: data.captureProxyRetentionDays ?? 14,
+    captureProxyRedactSecrets: data.captureProxyRedactSecrets ?? true,
+    captureProxyPassiveDetect: data.captureProxyPassiveDetect ?? true,
+    captureProxyStoreReqBodies: data.captureProxyStoreReqBodies ?? true,
+    captureProxyStoreRespBodies: data.captureProxyStoreRespBodies ?? true,
+    captureProxyMaxStoreMb: data.captureProxyMaxStoreMb ?? 5,
+    captureProxyBodyRules: data.captureProxyBodyRules ?? {},
+    captureEgressBlockEmptyHost: data.captureEgressBlockEmptyHost ?? true,
+    captureEgressBlockHardGuardrail: data.captureEgressBlockHardGuardrail ?? true,
+    captureEgressFailClosed: data.captureEgressFailClosed ?? true,
+    captureEgressBlockUnresolvable: data.captureEgressBlockUnresolvable ?? true,
+    captureEgressBlockPrivate: data.captureEgressBlockPrivate ?? true,
+    captureEgressBlockLoopback: data.captureEgressBlockLoopback ?? true,
+    captureEgressBlockLinkLocal: data.captureEgressBlockLinkLocal ?? true,
+    captureEgressBlockCgnat: data.captureEgressBlockCgnat ?? true,
+    captureEgressBlockReserved: data.captureEgressBlockReserved ?? true,
+    captureEgressBlockMulticast: data.captureEgressBlockMulticast ?? true,
+    captureEgressBlockUnspecified: data.captureEgressBlockUnspecified ?? true,
+  }
+}
+
+/** The PUT's answer without its notes: what is left is the stored row, masked as the GET's. */
+function storedRowOf(answer: Record<string, unknown>): Record<string, unknown> {
+  const row = { ...answer }
+  delete row.warnings
+  delete row.ignoredFields
+  return row
+}
+
+/**
+ * Keyed by the account the page edits: an act-as switch mounts a new page, so no field, unsaved key,
+ * open dialog or late answer of the previous account's reads can be saved into the next account.
+ */
 export default function SettingsPage() {
   const { userId } = useProject()
-  const { isAdmin } = useAuth()
+  return <GlobalSettings key={userId ?? ''} />
+}
+
+function GlobalSettings() {
+  const { userId } = useProject()
   const { alertError, alert: showAlert, confirm: showConfirm } = useAlertModal()
   const toast = useToast()
 
-  // LLM Providers
-  const [providers, setProviders] = useState<ProviderData[]>([])
-  const [providersLoading, setProvidersLoading] = useState(true)
+  // LLM Providers: the account's provider query, which every provider write invalidates.
+  const queryClient = useQueryClient()
+  const providersRead = useLlmProviders(userId, { select: providerRowsOf })
+  const providers = providersRead.data ?? NO_PROVIDERS
+  // A retry after a failure shows as loading, as the first read does.
+  const providersLoading = providersRead.isPending || (providersRead.isError && providersRead.isFetching)
+  // The instance LLM providers the account may use (step 6.11): they open "Models by feature" too.
+  const [instanceProviderCount, setInstanceProviderCount] = useState(0)
+  // A failed fetch must not read as "no providers" (or "no Jev providers"); holds the cause to show.
+  const providersError = providersRead.isError && !providersLoading ? failureText(PROVIDERS_LOAD_FAILED, providersRead.error) : null
   const [showProviderForm, setShowProviderForm] = useState(false)
   const [editingProvider, setEditingProvider] = useState<ProviderData | null>(null)
+  const [jevFormOpen, setJevFormOpen] = useState(false)
+  const [editingJevProvider, setEditingJevProvider] = useState<ProviderData | null>(null)
 
-  // User Settings
-  const [settings, setSettings] = useState<UserSettings>(EMPTY_SETTINGS)
-  const [settingsLoading, setSettingsLoading] = useState(true)
+  // User Settings: the person's settings as read since this page mounted, with the fields typed here
+  // on top. A field the person did not touch follows the stored value, also when another screen saved
+  // it meanwhile.
+  const settingsRead = useUserSettings(userId)
+  // The cached answer can predate a key saved in another tab, by MCP or by an administrator, and the
+  // PUT reads a key sent as '' as "erase it": an untouched field shown from that answer would wipe
+  // the newer key at the next save. So the form shows and saves only an answer read after the mount
+  // (the query reads again on every mount); until then it is loading.
+  const settingsFresh = settingsRead.isFetchedAfterMount
+  // Save is refused until a load succeeds: the form starts empty, and the PUT
+  // keeps a stored key only when it is sent back masked, so saving a form that
+  // never loaded would write '' over every saved key.
+  const settingsLoaded = settingsFresh && settingsRead.isSuccess
+  const settingsAnswer = settingsLoaded ? settingsRead.data : undefined
+  const { refetch: refetchSettings } = settingsRead
+  const [settingsEdits, setSettingsEdits] = useState<Partial<UserSettings>>({})
+  const storedSettings = useMemo(() => (settingsAnswer ? settingsFromAnswer(settingsAnswer) : EMPTY_SETTINGS), [settingsAnswer])
+  const settings = useMemo((): UserSettings => ({ ...storedSettings, ...settingsEdits } as UserSettings), [storedSettings, settingsEdits])
+  // A retry after a failure shows as loading, as the first read does.
+  const settingsLoading = (!settingsFresh && !settingsRead.isError) || (settingsRead.isError && settingsRead.isFetching)
+  const settingsLoadError = settingsRead.isError && !settingsLoading ? failureText(SETTINGS_LOAD_FAILED, settingsRead.error) : null
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
+  // A save that re-points a configured host or tunnel server waits on the password (ID-25).
+  const [settingsStepUp, setSettingsStepUp] = useState<{
+    retry: (password: string) => Promise<void>
+    cancel: () => void
+  } | null>(null)
   const [visibleFields, setVisibleFields] = useState<Record<string, boolean>>({})
+  // A tunnel is an internet-facing listener (HD-06): turning one on takes platform:tunnels. Only an
+  // explicit `false` from the settings GET hides its controls: the PUT is what refuses a change.
+  // The tunnel is this person's own, in their own Kali sandbox (group 1), whatever the identity switch.
+  const canManageTunnels = !settingsAnswer || (settingsAnswer.canManageTunnels !== false && settingsAnswer.tunnelActingAs !== true)
+  // Under act-as the row is the member's: its tunnel is theirs, never offered as the viewer's own.
+  const tunnelActingAs = settingsAnswer?.tunnelActingAs === true
+  const [tunnelTurningOff, setTunnelTurningOff] = useState(false)
+  // Remounts the tunnel status after a turn-off, so it reads the state again.
+  const [tunnelStatusKey, setTunnelStatusKey] = useState(0)
+  // A person's sandbox restarts often and its start turns their tunnel off (I19), so a page left
+  // open must not send the toggle it loaded: only a toggle the person moved since the last load.
+  const [tunnelToggled, setTunnelToggled] = useState(false)
 
-  // Key Rotation
-  const [rotationConfigs, setRotationConfigs] = useState<Record<string, RotationInfo>>({})
+  // Key Rotation: the stored counts, with the tools changed here on top.
+  const [rotationEdits, setRotationEdits] = useState<Record<string, RotationInfo>>({})
+  const rotationConfigs = useMemo(() => ({
+    ...((settingsAnswer?.rotationConfigs ?? {}) as Record<string, RotationInfo>),
+    ...rotationEdits,
+  }), [settingsAnswer, rotationEdits])
   const [rotationModal, setRotationModal] = useState<string | null>(null) // toolName or null
   const [rotationDraft, setRotationDraft] = useState({ extraKeys: '', rotateEveryN: 10 })
   const [rotationDraftDirty, setRotationDraftDirty] = useState(false) // true = user typed new keys
@@ -213,25 +412,11 @@ export default function SettingsPage() {
   const [pendingImport, setPendingImport] = useState<ParsedImport | null>(null)
   const importFileRef = useRef<HTMLInputElement>(null)
 
-  // Attack Skills
-  const [attackSkills, setAttackSkills] = useState<{ id: string; name: string; description?: string | null; createdAt: string }[]>([])
-  const [skillsLoading, setSkillsLoading] = useState(true)
-  const [skillNameModal, setSkillNameModal] = useState(false)
-  const [pendingSkillContent, setPendingSkillContent] = useState('')
-  const [pendingSkillName, setPendingSkillName] = useState('')
-  const [pendingSkillDescription, setPendingSkillDescription] = useState('')
-  const [skillUploading, setSkillUploading] = useState(false)
-  // Edit description modal
-  const [editDescModal, setEditDescModal] = useState(false)
-  const [editingSkillId, setEditingSkillId] = useState('')
-  const [editingSkillDescription, setEditingSkillDescription] = useState('')
-  const [editDescSaving, setEditDescSaving] = useState(false)
-  // Import from Community (Agent Skills)
-  const [importingAgentSkills, setImportingAgentSkills] = useState(false)
 
   // Chat Skills
   const [chatSkills, setChatSkills] = useState<{ id: string; name: string; description?: string | null; category?: string | null; createdAt: string }[]>([])
   const [chatSkillsLoading, setChatSkillsLoading] = useState(true)
+  const [chatSkillsError, setChatSkillsError] = useState<string | null>(null)
   const [chatSkillNameModal, setChatSkillNameModal] = useState(false)
   const [pendingChatSkillContent, setPendingChatSkillContent] = useState('')
   const [pendingChatSkillName, setPendingChatSkillName] = useState('')
@@ -245,168 +430,20 @@ export default function SettingsPage() {
   const [editChatDescSaving, setEditChatDescSaving] = useState(false)
   // Import from Community (Chat Skills)
   const [importingChatSkills, setImportingChatSkills] = useState(false)
-  // Fetch attack skills
-  const fetchSkills = useCallback(async () => {
-    if (!userId) return
-    try {
-      const resp = await fetch(`/api/users/${userId}/attack-skills`)
-      if (resp.ok) setAttackSkills(await resp.json())
-    } catch (err) {
-      console.error('Failed to fetch attack skills:', err)
-    } finally {
-      setSkillsLoading(false)
-    }
-  }, [userId])
-
-  // Upload skill from .md file - read file then open name modal
-  const handleSkillUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file || !userId) return
-
-    const reader = new FileReader()
-    reader.onload = () => {
-      setPendingSkillContent(reader.result as string)
-      setPendingSkillName(file.name.replace(/\.md$/i, ''))
-      setSkillNameModal(true)
-    }
-    reader.readAsText(file)
-    e.target.value = '' // Reset input
-  }, [userId])
-
-  // Confirm skill upload from modal
-  const confirmSkillUpload = useCallback(async () => {
-    if (!userId || !pendingSkillName.trim()) return
-    setSkillUploading(true)
-    try {
-      const resp = await fetch(`/api/users/${userId}/attack-skills`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: pendingSkillName.trim(), description: pendingSkillDescription.trim() || null, content: pendingSkillContent }),
-      })
-      if (resp.ok) {
-        fetchSkills()
-        setSkillNameModal(false)
-        setPendingSkillContent('')
-        setPendingSkillName('')
-        setPendingSkillDescription('')
-        toast.success('Attack skill uploaded')
-      } else {
-        const err = await resp.json()
-        alertError(err.error || 'Failed to upload skill')
-      }
-    } catch (err) {
-      console.error('Failed to upload skill:', err)
-      toast.error('Failed to upload skill')
-    } finally {
-      setSkillUploading(false)
-    }
-  }, [userId, pendingSkillName, pendingSkillDescription, pendingSkillContent, fetchSkills])
-
-  // Download skill as .md
-  const downloadSkill = useCallback(async (skillId: string, skillName: string) => {
-    if (!userId) return
-    try {
-      const resp = await fetch(`/api/users/${userId}/attack-skills/${skillId}`)
-      if (resp.ok) {
-        const skill = await resp.json()
-        const blob = new Blob([skill.content], { type: 'text/markdown' })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = `${skillName}.md`
-        a.click()
-        URL.revokeObjectURL(url)
-      }
-    } catch (err) {
-      console.error('Failed to download skill:', err)
-    }
-  }, [userId])
-
-  // Delete skill
-  const deleteSkill = useCallback(async (skillId: string) => {
-    if (!userId || !(await showConfirm('Delete this skill? It will be removed from all projects.'))) return
-    try {
-      await fetch(`/api/users/${userId}/attack-skills/${skillId}`, { method: 'DELETE' })
-      fetchSkills()
-      toast.success('Attack skill deleted')
-    } catch (err) {
-      console.error('Failed to delete skill:', err)
-      toast.error('Failed to delete skill')
-    }
-  }, [userId, fetchSkills])
-
-  // Open edit description modal
-  const openEditDescription = useCallback(async (skillId: string) => {
-    if (!userId) return
-    try {
-      const resp = await fetch(`/api/users/${userId}/attack-skills/${skillId}`)
-      if (resp.ok) {
-        const skill = await resp.json()
-        setEditingSkillId(skillId)
-        setEditingSkillDescription(skill.description || '')
-        setEditDescModal(true)
-      }
-    } catch (err) {
-      console.error('Failed to fetch skill:', err)
-    }
-  }, [userId])
-
-  // Save edited description
-  const saveEditDescription = useCallback(async () => {
-    if (!userId || !editingSkillId) return
-    setEditDescSaving(true)
-    try {
-      const resp = await fetch(`/api/users/${userId}/attack-skills/${editingSkillId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ description: editingSkillDescription.trim() || null }),
-      })
-      if (resp.ok) {
-        fetchSkills()
-        setEditDescModal(false)
-        setEditingSkillId('')
-        setEditingSkillDescription('')
-        toast.success('Skill description updated')
-      } else {
-        const err = await resp.json()
-        alertError(err.error || 'Failed to update description')
-      }
-    } catch (err) {
-      console.error('Failed to update skill description:', err)
-      toast.error('Failed to update description')
-    } finally {
-      setEditDescSaving(false)
-    }
-  }, [userId, editingSkillId, editingSkillDescription, fetchSkills])
-
-  // Import community agent skills
-  const importCommunityAgentSkills = useCallback(async () => {
-    if (!userId) return
-    setImportingAgentSkills(true)
-    try {
-      const resp = await fetch(`/api/users/${userId}/attack-skills/import-community`, { method: 'POST' })
-      const data = await resp.json()
-      if (resp.ok) {
-        fetchSkills()
-        showAlert(data.message || `Imported ${data.imported ?? 0} community skill(s).`)
-      } else {
-        alertError(data.error || 'Failed to import community skills')
-      }
-    } catch (err) {
-      console.error('Failed to import community skills:', err)
-    } finally {
-      setImportingAgentSkills(false)
-    }
-  }, [userId, fetchSkills])
-
   // Fetch chat skills
   const fetchChatSkills = useCallback(async () => {
     if (!userId) return
     try {
       const resp = await fetch(`/api/users/${userId}/chat-skills`)
-      if (resp.ok) setChatSkills(await resp.json())
+      if (resp.ok) {
+        setChatSkills(await resp.json())
+        setChatSkillsError(null)
+      } else {
+        setChatSkillsError(failureText(CHAT_SKILLS_LOAD_FAILED, await readApiError(resp, CHAT_SKILLS_LOAD_FAILED)))
+      }
     } catch (err) {
       console.error('Failed to fetch chat skills:', err)
+      setChatSkillsError(failureText(CHAT_SKILLS_LOAD_FAILED, err))
     } finally {
       setChatSkillsLoading(false)
     }
@@ -451,12 +488,11 @@ export default function SettingsPage() {
         setPendingChatSkillCategory('general')
         toast.success('Chat skill uploaded')
       } else {
-        const err = await resp.json()
-        alertError(err.error || 'Failed to upload chat skill')
+        alertError((await readApiError(resp, 'Failed to upload chat skill')).message)
       }
     } catch (err) {
       console.error('Failed to upload chat skill:', err)
-      toast.error('Failed to upload chat skill')
+      toast.error(failureText('Failed to upload chat skill', err))
     } finally {
       setChatSkillUploading(false)
     }
@@ -476,9 +512,12 @@ export default function SettingsPage() {
         a.download = `${skillName}.md`
         a.click()
         URL.revokeObjectURL(url)
+      } else {
+        toast.error((await readApiError(resp, 'Failed to download chat skill')).message)
       }
     } catch (err) {
       console.error('Failed to download chat skill:', err)
+      toast.error(failureText('Failed to download chat skill', err))
     }
   }, [userId])
 
@@ -486,12 +525,16 @@ export default function SettingsPage() {
   const deleteChatSkill = useCallback(async (skillId: string) => {
     if (!userId || !(await showConfirm('Delete this chat skill?'))) return
     try {
-      await fetch(`/api/users/${userId}/chat-skills/${skillId}`, { method: 'DELETE' })
+      const resp = await fetch(`/api/users/${userId}/chat-skills/${skillId}`, { method: 'DELETE' })
       fetchChatSkills()
+      if (!resp.ok) {
+        toast.error((await readApiError(resp, 'Failed to delete chat skill')).message)
+        return
+      }
       toast.success('Chat skill deleted')
     } catch (err) {
       console.error('Failed to delete chat skill:', err)
-      toast.error('Failed to delete chat skill')
+      toast.error(failureText('Failed to delete chat skill', err))
     }
   }, [userId, fetchChatSkills])
 
@@ -505,9 +548,12 @@ export default function SettingsPage() {
         setEditingChatSkillId(skillId)
         setEditingChatSkillDescription(skill.description || '')
         setEditChatDescModal(true)
+      } else {
+        toast.error((await readApiError(resp, 'Failed to open the chat skill')).message)
       }
     } catch (err) {
       console.error('Failed to fetch chat skill:', err)
+      toast.error(failureText('Failed to open the chat skill', err))
     }
   }, [userId])
 
@@ -528,12 +574,11 @@ export default function SettingsPage() {
         setEditingChatSkillDescription('')
         toast.success('Chat skill description updated')
       } else {
-        const err = await resp.json()
-        alertError(err.error || 'Failed to update description')
+        alertError((await readApiError(resp, 'Failed to update description')).message)
       }
     } catch (err) {
       console.error('Failed to update chat skill description:', err)
-      toast.error('Failed to update description')
+      toast.error(failureText('Failed to update description', err))
     } finally {
       setEditChatDescSaving(false)
     }
@@ -545,138 +590,77 @@ export default function SettingsPage() {
     setImportingChatSkills(true)
     try {
       const resp = await fetch(`/api/users/${userId}/chat-skills/import-community`, { method: 'POST' })
-      const data = await resp.json()
       if (resp.ok) {
+        const data = await resp.json().catch(() => ({}))
         fetchChatSkills()
-        showAlert(data.message || `Imported ${data.imported ?? 0} community chat skill(s).`)
+        showAlert(chatImportSummary(data))
       } else {
-        alertError(data.error || 'Failed to import community chat skills')
+        alertError((await readApiError(resp, 'Failed to import community chat skills')).message)
       }
     } catch (err) {
       console.error('Failed to import community chat skills:', err)
+      alertError(failureText('Failed to import community chat skills', err))
     } finally {
       setImportingChatSkills(false)
     }
   }, [userId, fetchChatSkills])
 
-  // Fetch providers
-  const fetchProviders = useCallback(async () => {
-    if (!userId) return
-    try {
-      const resp = await fetch(`/api/users/${userId}/llm-providers`)
-      if (resp.ok) setProviders(await resp.json())
-    } catch (err) {
-      console.error('Failed to fetch providers:', err)
-    } finally {
-      setProvidersLoading(false)
-    }
-  }, [userId])
+  const { refetch: refetchProviders } = providersRead
+  const retryProviders = useCallback(() => { void refetchProviders() }, [refetchProviders])
+  // After a provider write: its rows and the model lists built from them (server side too).
+  const providersChanged = useCallback(() => invalidateProviderReads(queryClient, userId), [queryClient, userId])
 
-  // Fetch user settings
-  const fetchSettings = useCallback(async () => {
-    if (!userId) return
-    try {
-      const resp = await fetch(`/api/users/${userId}/settings`)
-      if (resp.ok) {
-        const data = await resp.json()
-        setSettings({
-          githubAccessToken: data.githubAccessToken || '',
-          supplyChainGithubToken: data.supplyChainGithubToken || '',
-          githubEnterpriseHost: data.githubEnterpriseHost || '',
-          githubEnterpriseToken: data.githubEnterpriseToken || '',
-          tavilyApiKey: data.tavilyApiKey || '',
-          shodanApiKey: data.shodanApiKey || '',
-          serpApiKey: data.serpApiKey || '',
-          nvdApiKey: data.nvdApiKey || '',
-          vulnersApiKey: data.vulnersApiKey || '',
-          urlscanApiKey: data.urlscanApiKey || '',
-          censysApiToken: data.censysApiToken || '',
-          censysOrgId: data.censysOrgId || '',
-          fofaApiKey: data.fofaApiKey || '',
-          otxApiKey: data.otxApiKey || '',
-          netlasApiKey: data.netlasApiKey || '',
-          virusTotalApiKey: data.virusTotalApiKey || '',
-          zoomEyeApiKey: data.zoomEyeApiKey || '',
-          criminalIpApiKey: data.criminalIpApiKey || '',
-          securitytrailsApiKey: data.securitytrailsApiKey || '',
-          viewdnsApiKey: data.viewdnsApiKey || '',
-          quakeApiKey: data.quakeApiKey || '',
-          hunterApiKey: data.hunterApiKey || '',
-          publicWwwApiKey: data.publicWwwApiKey || '',
-          hunterHowApiKey: data.hunterHowApiKey || '',
-          googleApiKey: data.googleApiKey || '',
-          googleApiCx: data.googleApiCx || '',
-          onypheApiKey: data.onypheApiKey || '',
-          driftnetApiKey: data.driftnetApiKey || '',
-          wpscanApiToken: data.wpscanApiToken || '',
-          pdcpApiKey: data.pdcpApiKey || '',
-          tunnelsEnabled: !!data.tunnelsEnabled,
-          ngrokAuthtoken: data.ngrokAuthtoken || '',
-          chiselServerUrl: data.chiselServerUrl || '',
-          chiselAuth: data.chiselAuth || '',
-          captureProxyEnabled: data.captureProxyEnabled ?? true,
-          captureProxyPort: data.captureProxyPort ?? 8888,
-          captureProxyScope: data.captureProxyScope || 'both',
-          captureProxyStoreBodies: data.captureProxyStoreBodies ?? true,
-          captureProxyMaxBodyKb: data.captureProxyMaxBodyKb ?? 64,
-          captureProxyRetentionDays: data.captureProxyRetentionDays ?? 14,
-          captureProxyRedactSecrets: data.captureProxyRedactSecrets ?? true,
-          captureProxyPassiveDetect: data.captureProxyPassiveDetect ?? true,
-          captureProxyStoreReqBodies: data.captureProxyStoreReqBodies ?? true,
-          captureProxyStoreRespBodies: data.captureProxyStoreRespBodies ?? true,
-          captureProxyMaxStoreMb: data.captureProxyMaxStoreMb ?? 5,
-          captureProxyBodyRules: data.captureProxyBodyRules ?? {},
-          captureEgressBlockEmptyHost: data.captureEgressBlockEmptyHost ?? true,
-          captureEgressBlockHardGuardrail: data.captureEgressBlockHardGuardrail ?? true,
-          captureEgressFailClosed: data.captureEgressFailClosed ?? true,
-          captureEgressBlockUnresolvable: data.captureEgressBlockUnresolvable ?? true,
-          captureEgressBlockPrivate: data.captureEgressBlockPrivate ?? true,
-          captureEgressBlockLoopback: data.captureEgressBlockLoopback ?? true,
-          captureEgressBlockLinkLocal: data.captureEgressBlockLinkLocal ?? true,
-          captureEgressBlockCgnat: data.captureEgressBlockCgnat ?? true,
-          captureEgressBlockReserved: data.captureEgressBlockReserved ?? true,
-          captureEgressBlockMulticast: data.captureEgressBlockMulticast ?? true,
-          captureEgressBlockUnspecified: data.captureEgressBlockUnspecified ?? true,
-        })
-        if (data.rotationConfigs) {
-          setRotationConfigs(data.rotationConfigs)
-        }
-      }
-    } catch (err) {
-      console.error('Failed to fetch settings:', err)
-    } finally {
-      setSettingsLoading(false)
-    }
-  }, [userId])
+  // Jev is not a chat provider: it has its own section and never counts as an LLM.
+  const chatProviders = useMemo(() => providers.filter(isChatProvider), [providers])
+  const jevProviders = useMemo(() => providers.filter(isJevProvider), [providers])
+  const providerFormOpen = showProviderForm || !!editingProvider || jevFormOpen
+
+  const retrySettings = useCallback(() => { void refetchSettings() }, [refetchSettings])
 
   useEffect(() => {
-    fetchProviders()
-    fetchSettings()
-    fetchSkills()
     fetchChatSkills()
-  }, [fetchProviders, fetchSettings, fetchSkills, fetchChatSkills])
+  }, [fetchChatSkills])
 
   // Delete provider
-  const deleteProvider = useCallback(async (providerId: string) => {
-    if (!userId || !(await showConfirm('Delete this provider? Models from it will no longer be available.'))) return
+  const deleteProvider = useCallback(async (
+    providerId: string,
+    message = 'Delete this provider? Models from it will no longer be available.',
+  ) => {
+    if (!userId || !(await showConfirm(message))) return
     try {
-      await fetch(`/api/users/${userId}/llm-providers/${providerId}`, { method: 'DELETE' })
-      fetchProviders()
+      const resp = await fetch(`/api/users/${userId}/llm-providers/${providerId}`, { method: 'DELETE' })
+      void providersChanged()
+      if (!resp.ok) {
+        toast.error((await readApiError(resp, 'Failed to delete provider')).message)
+        return
+      }
+      const result = await resp.json() as { affectedProjects?: number; warning?: string | null }
+      // The projects that picked it as their Jev provider were cleared on the server.
+      markProjectsStale()
+      notifyJevProviderChanged()
       toast.success('Provider deleted')
+      if (result.warning) await showAlert(result.warning)
     } catch (err) {
       console.error('Failed to delete provider:', err)
-      toast.error('Failed to delete provider')
+      toast.error(failureText('Failed to delete provider', err))
     }
-  }, [userId, fetchProviders])
+  }, [userId, providersChanged])
 
-  // Save user settings
-  const saveSettings = useCallback(async () => {
-    if (!userId) return
+  // Save user settings. Resolves true once the PUT succeeded, so a caller (the
+  // API usage check's "Save and check") only proceeds on saved keys.
+  const saveSettings = useCallback(async (): Promise<boolean> => {
+    if (!userId) return false
+    if (!settingsLoaded) {
+      toast.error(settingsLoadError
+        ? `${settingsLoadError}. Nothing was saved, so your stored keys are unchanged; reload them first.`
+        : 'Your saved keys are still loading. Nothing was saved.')
+      return false
+    }
     setSettingsSaving(true)
     try {
       // Build rotation configs payload from pending state
       const rotPayload: Record<string, { extraKeys: string; rotateEveryN: number }> = {}
-      for (const [, toolName] of Object.entries(TOOL_NAME_MAP)) {
+      for (const toolName of ROTATION_TOOL_NAMES) {
         const info = rotationConfigs[toolName]
         if (info && (info as RotationInfo & { _extraKeys?: string })._extraKeys !== undefined) {
           // New keys were set via the modal - send them
@@ -695,91 +679,116 @@ export default function SettingsPage() {
 
       // TrafficMind capture settings are edited from the /traffic page modal, not
       // here - strip them so a stale save on this page can't clobber those edits.
+      // featureModels likewise: the Models by feature tiles save their own keys,
+      // and a stale copy riding this save would put back models changed since.
+      // The tunnel fields only from an account that may change the tunnel: anyone
+      // else's save of their own keys must not depend on a tunnel they cannot touch.
       const settingsPayload = Object.fromEntries(
-        Object.entries(settings).filter(([k]) => !k.startsWith('captureProxy') && !k.startsWith('captureEgress'))
+        Object.entries(settings).filter(([k]) =>
+          !k.startsWith('captureProxy') && !k.startsWith('captureEgress') && k !== 'featureModels'
+          && (canManageTunnels || !(TUNNEL_SETTING_KEYS as readonly string[]).includes(k))
+          && !(k === 'tunnelsEnabled' && !tunnelToggled))
       )
-      const resp = await fetch(`/api/users/${userId}/settings`, {
+      const send = (stepUpPassword?: string) => fetch(`/api/users/${userId}/settings`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...settingsPayload, rotationConfigs: rotPayload }),
+        body: JSON.stringify({ ...settingsPayload, rotationConfigs: rotPayload, ...(stepUpPassword ? { stepUpPassword } : {}) }),
       })
-      if (resp.ok) {
-        const data = await resp.json()
-        setSettings({
-          githubAccessToken: data.githubAccessToken || '',
-          supplyChainGithubToken: data.supplyChainGithubToken || '',
-          githubEnterpriseHost: data.githubEnterpriseHost || '',
-          githubEnterpriseToken: data.githubEnterpriseToken || '',
-          tavilyApiKey: data.tavilyApiKey || '',
-          shodanApiKey: data.shodanApiKey || '',
-          serpApiKey: data.serpApiKey || '',
-          nvdApiKey: data.nvdApiKey || '',
-          vulnersApiKey: data.vulnersApiKey || '',
-          urlscanApiKey: data.urlscanApiKey || '',
-          censysApiToken: data.censysApiToken || '',
-          censysOrgId: data.censysOrgId || '',
-          fofaApiKey: data.fofaApiKey || '',
-          otxApiKey: data.otxApiKey || '',
-          netlasApiKey: data.netlasApiKey || '',
-          virusTotalApiKey: data.virusTotalApiKey || '',
-          zoomEyeApiKey: data.zoomEyeApiKey || '',
-          criminalIpApiKey: data.criminalIpApiKey || '',
-          securitytrailsApiKey: data.securitytrailsApiKey || '',
-          viewdnsApiKey: data.viewdnsApiKey || '',
-          quakeApiKey: data.quakeApiKey || '',
-          hunterApiKey: data.hunterApiKey || '',
-          publicWwwApiKey: data.publicWwwApiKey || '',
-          hunterHowApiKey: data.hunterHowApiKey || '',
-          googleApiKey: data.googleApiKey || '',
-          googleApiCx: data.googleApiCx || '',
-          onypheApiKey: data.onypheApiKey || '',
-          driftnetApiKey: data.driftnetApiKey || '',
-          wpscanApiToken: data.wpscanApiToken || '',
-          pdcpApiKey: data.pdcpApiKey || '',
-          tunnelsEnabled: !!data.tunnelsEnabled,
-          ngrokAuthtoken: data.ngrokAuthtoken || '',
-          chiselServerUrl: data.chiselServerUrl || '',
-          chiselAuth: data.chiselAuth || '',
-          captureProxyEnabled: data.captureProxyEnabled ?? true,
-          captureProxyPort: data.captureProxyPort ?? 8888,
-          captureProxyScope: data.captureProxyScope || 'both',
-          captureProxyStoreBodies: data.captureProxyStoreBodies ?? true,
-          captureProxyMaxBodyKb: data.captureProxyMaxBodyKb ?? 64,
-          captureProxyRetentionDays: data.captureProxyRetentionDays ?? 14,
-          captureProxyRedactSecrets: data.captureProxyRedactSecrets ?? true,
-          captureProxyPassiveDetect: data.captureProxyPassiveDetect ?? true,
-          captureProxyStoreReqBodies: data.captureProxyStoreReqBodies ?? true,
-          captureProxyStoreRespBodies: data.captureProxyStoreRespBodies ?? true,
-          captureProxyMaxStoreMb: data.captureProxyMaxStoreMb ?? 5,
-          captureProxyBodyRules: data.captureProxyBodyRules ?? {},
-          captureEgressBlockEmptyHost: data.captureEgressBlockEmptyHost ?? true,
-          captureEgressBlockHardGuardrail: data.captureEgressBlockHardGuardrail ?? true,
-          captureEgressFailClosed: data.captureEgressFailClosed ?? true,
-          captureEgressBlockUnresolvable: data.captureEgressBlockUnresolvable ?? true,
-          captureEgressBlockPrivate: data.captureEgressBlockPrivate ?? true,
-          captureEgressBlockLoopback: data.captureEgressBlockLoopback ?? true,
-          captureEgressBlockLinkLocal: data.captureEgressBlockLinkLocal ?? true,
-          captureEgressBlockCgnat: data.captureEgressBlockCgnat ?? true,
-          captureEgressBlockReserved: data.captureEgressBlockReserved ?? true,
-          captureEgressBlockMulticast: data.captureEgressBlockMulticast ?? true,
-          captureEgressBlockUnspecified: data.captureEgressBlockUnspecified ?? true,
-        })
-        if (data.rotationConfigs) {
-          setRotationConfigs(data.rotationConfigs)
-        }
+      const applySaved = (data: Awaited<ReturnType<Response['json']>>) => {
+        // The answer is the stored row: it replaces the cached one (the GET's tunnel hints stay),
+        // and the fields typed here are saved now.
+        queryClient.setQueryData<UserSettingsAnswer>(userKeys.settings(userId), old => ({ ...old, ...storedRowOf(data) }))
+        setSettingsEdits({})
+        setRotationEdits({})
         setSettingsDirty(false)
+        setTunnelToggled(false)
         toast.success('Settings saved')
+        const warnings = saveWarningLines(data)
+        if (warnings.length) toast.warning(warnings.join('\n'), 'Saved, but not applied')
       }
+      const resp = await send()
+      if (resp.ok) {
+        applySaved(await resp.json())
+        return true
+      }
+      const err = await readApiError(resp, 'Failed to save settings')
+      // The dialog sends the password with the same save; this save resolves with its outcome.
+      if (err.code === 'step_up_required') {
+        return await new Promise<boolean>(resolve => setSettingsStepUp({
+          retry: async (password) => {
+            const again = await send(password)
+            // Thrown, the dialog stays open and shows why (a wrong password, a lockout).
+            if (!again.ok) throw await readApiError(again, 'Failed to save settings')
+            applySaved(await again.json())
+            resolve(true)
+          },
+          cancel: () => resolve(false),
+        }))
+      }
+      toast.error(err.message)
+      // A new GitHub Enterprise host or chisel URL needs its secret typed again
+      // (HD-24): take the person to the field the answer names.
+      if (err.code === 'secret_reentry_required' && typeof err.body?.field === 'string') {
+        focusSecretField(err.body.field)
+      }
+      return false
     } catch (err) {
       console.error('Failed to save settings:', err)
-      toast.error('Failed to save settings')
+      toast.error(failureText('Failed to save settings', err))
+      return false
     } finally {
       setSettingsSaving(false)
     }
-  }, [userId, settings, rotationConfigs])
+  }, [userId, settings, rotationConfigs, settingsLoaded, settingsLoadError, canManageTunnels, tunnelToggled, queryClient])
+
+  // Turning one's own tunnel off needs no permission (per-user sandboxes): a person who lost the
+  // Tunnels permission still stops the tunnel their sandbox runs.
+  const turnOwnTunnelOff = useCallback(async () => {
+    if (!userId) return
+    setTunnelTurningOff(true)
+    try {
+      const resp = await fetch(`/api/users/${userId}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tunnelsEnabled: false }),
+      })
+      if (!resp.ok) {
+        toast.error((await readApiError(resp, TUNNEL_OFF_FAILED)).message)
+        return
+      }
+      const data = await resp.json()
+      queryClient.setQueryData<UserSettingsAnswer>(userKeys.settings(userId), old => old && { ...old, tunnelsEnabled: data.tunnelsEnabled === true })
+      setSettingsEdits(prev => {
+        const next = { ...prev }
+        delete next.tunnelsEnabled
+        return next
+      })
+      setTunnelStatusKey(k => k + 1)
+      toast.success('Your tunnel is off')
+      const warnings = saveWarningLines(data)
+      if (warnings.length) toast.warning(warnings.join('\n'), 'Saved, but not applied')
+    } catch (err) {
+      toast.error(failureText(TUNNEL_OFF_FAILED, err))
+    } finally {
+      setTunnelTurningOff(false)
+    }
+  }, [userId, toast, queryClient])
+
+  // The person's own tunnel state, with its off control.
+  const ownTunnelStatus = (
+    <TunnelStatusReadOnly
+      key={tunnelStatusKey}
+      perPerson
+      canManage={canManageTunnels}
+      flagOn={settings.tunnelsEnabled}
+      onTurnOff={turnOwnTunnelOff}
+      turningOff={tunnelTurningOff}
+      actingAs={tunnelActingAs}
+    />
+  )
 
   const updateSetting = useCallback(<K extends keyof UserSettings>(field: K, value: UserSettings[K]) => {
-    setSettings(prev => ({ ...prev, [field]: value }))
+    setSettingsEdits(prev => ({ ...prev, [field]: value }))
     setSettingsDirty(true)
   }, [])
 
@@ -788,7 +797,7 @@ export default function SettingsPage() {
   }, [])
 
   const openRotationModal = useCallback((settingsField: string) => {
-    const toolName = TOOL_NAME_MAP[settingsField]
+    const toolName = ROTATION_TOOL_BY_FIELD[settingsField]
     if (!toolName) return
     const existing = rotationConfigs[toolName]
     setRotationModal(toolName)
@@ -811,7 +820,7 @@ export default function SettingsPage() {
     if (rotationDraftDirty) {
       // User typed new keys - send them (may be empty to clear)
       const keys = rotationDraft.extraKeys.split('\n').filter(k => k.trim())
-      setRotationConfigs(prev => ({
+      setRotationEdits(prev => ({
         ...prev,
         [rotationModal]: {
           extraKeyCount: keys.length,
@@ -821,7 +830,7 @@ export default function SettingsPage() {
       }))
     } else {
       // Only rotateEveryN changed - preserve existing keys
-      setRotationConfigs(prev => ({
+      setRotationEdits(prev => ({
         ...prev,
         [rotationModal]: {
           extraKeyCount: existing?.extraKeyCount ?? 0,
@@ -835,7 +844,7 @@ export default function SettingsPage() {
 
   const clearRotationConfig = useCallback(() => {
     if (!rotationModal) return
-    setRotationConfigs(prev => ({
+    setRotationEdits(prev => ({
       ...prev,
       [rotationModal]: {
         extraKeyCount: 0,
@@ -895,9 +904,9 @@ export default function SettingsPage() {
 
   const confirmImport = useCallback(() => {
     if (!pendingImport) return
-    setSettings(prev => ({ ...prev, ...pendingImport.keys, ...pendingImport.tunneling }))
+    setSettingsEdits(prev => ({ ...prev, ...pendingImport.keys, ...(canManageTunnels ? pendingImport.tunneling : {}) }))
     for (const [tool, cfg] of Object.entries(pendingImport.rotation)) {
-      setRotationConfigs(prev => ({
+      setRotationEdits(prev => ({
         ...prev,
         [tool]: {
           extraKeyCount: cfg.extraKeys.length,
@@ -909,10 +918,10 @@ export default function SettingsPage() {
     setSettingsDirty(true)
     setPendingImport(null)
     toast.success('Keys imported - click "Save Settings" to persist.')
-  }, [pendingImport])
+  }, [pendingImport, canManageTunnels])
 
   const searchParams = useSearchParams()
-  const validTabs = ['providers', 'skills', 'chat-skills', 'tradecraft', 'keys', 'mcp', 'system']
+  const validTabs = ['providers', 'skills', 'chat-skills', 'tradecraft', 'keys', 'mcp', 'mcp-tokens', 'system']
   const initialTab = searchParams.get('tab') || 'providers'
   const [activeTab, setActiveTab] = useState(validTabs.includes(initialTab) ? initialTab : 'providers')
 
@@ -933,105 +942,33 @@ export default function SettingsPage() {
     setActiveTab(next)
   }, [activeTab, settingsDirty, childDirty, confirmDiscard])
 
-  // Tradecraft Resources state
-  type TcResource = import('@/components/settings/TradecraftResourceForm').TradecraftResource & {
-    crawlStoppedBecause?: string
-    crawlStats?: { pages_fetched?: number; llm_calls?: number; elapsed_sec?: number }
-    sitemap?: { nav?: unknown[]; tree?: unknown[]; pages?: unknown[]; links?: unknown[] }
-  }
-  const [tcResources, setTcResources] = useState<TcResource[]>([])
-  const [tcLoading, setTcLoading] = useState(false)
-  const [tcShowForm, setTcShowForm] = useState(false)
-  const [tcEditing, setTcEditing] = useState<TcResource | null>(null)
-  const [tcRefreshingId, setTcRefreshingId] = useState<string | null>(null)
-  const tcPollingRef = useRef<ReturnType<typeof setInterval> | null>(null)
-
-  const fetchTcResources = useCallback(async () => {
-    if (!userId) return
-    setTcLoading(true)
-    try {
-      const r = await fetch(`/api/users/${userId}/tradecraft-resources`)
-      if (r.ok) setTcResources(await r.json())
-    } catch (e) { console.error('fetchTcResources', e) }
-    finally { setTcLoading(false) }
-  }, [userId])
-
-  useEffect(() => {
-    if (activeTab === 'tradecraft' && userId) {
-      fetchTcResources()
-    }
-  }, [activeTab, userId, fetchTcResources])
-
-  // Light polling while a resource has not yet been verified (lastVerifiedAt null)
-  useEffect(() => {
-    if (activeTab !== 'tradecraft' || !userId) {
-      if (tcPollingRef.current) { clearInterval(tcPollingRef.current); tcPollingRef.current = null }
-      return
-    }
-    const anyPending = tcResources.some(r => !r.lastVerifiedAt)
-    if (anyPending && !tcPollingRef.current) {
-      tcPollingRef.current = setInterval(fetchTcResources, 5000)
-    } else if (!anyPending && tcPollingRef.current) {
-      clearInterval(tcPollingRef.current); tcPollingRef.current = null
-    }
-    return () => {
-      if (tcPollingRef.current) { clearInterval(tcPollingRef.current); tcPollingRef.current = null }
-    }
-  }, [activeTab, userId, tcResources, fetchTcResources])
-
-  const tcHandleSave = useCallback(() => {
-    setTcShowForm(false); setTcEditing(null); fetchTcResources(); toast.success('Saved')
-  }, [fetchTcResources, toast])
-
-  const tcHandleCancel = useCallback(() => { setTcShowForm(false); setTcEditing(null) }, [])
-
-  const tcHandleDelete = useCallback(async (r: TcResource) => {
-    if (!userId || !r.id) return
-    const ok = await showConfirm(
-      `Delete "${r.name}"? This removes the catalog entry and disk cache.`,
-      'Delete tradecraft resource',
-    )
-    if (!ok) return
-    try {
-      const resp = await fetch(`/api/users/${userId}/tradecraft-resources/${r.id}`, { method: 'DELETE' })
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-      toast.success('Deleted')
-      fetchTcResources()
-    } catch (e) { toast.error(`Delete failed: ${e instanceof Error ? e.message : String(e)}`) }
-  }, [userId, showConfirm, toast, fetchTcResources])
-
-  const tcHandleRefresh = useCallback(async (r: TcResource) => {
-    if (!userId || !r.id) return
-    setTcRefreshingId(r.id)
-    try {
-      const resp = await fetch(`/api/users/${userId}/tradecraft-resources/${r.id}/refresh`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
-      })
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}))
-        throw new Error(data.error || `HTTP ${resp.status}`)
-      }
-      toast.success('Refreshed')
-      fetchTcResources()
-    } catch (e) { toast.error(`Refresh failed: ${e instanceof Error ? e.message : String(e)}`) }
-    finally { setTcRefreshingId(null) }
-  }, [userId, toast, fetchTcResources])
-
-  const tcHandleToggleEnabled = useCallback(async (r: TcResource, next: boolean) => {
-    if (!userId || !r.id) return
-    // Optimistic update
-    setTcResources(prev => prev.map(x => x.id === r.id ? { ...x, enabled: next } : x))
-    try {
-      const resp = await fetch(`/api/users/${userId}/tradecraft-resources/${r.id}`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: next }),
-      })
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-    } catch (e) {
-      toast.error(`Toggle failed: ${e instanceof Error ? e.message : String(e)}`)
-      fetchTcResources()
-    }
-  }, [userId, toast, fetchTcResources])
+  // API usage report: one report for every saved key, reachable from the API
+  // Keys tab and the LLM Providers tab.
+  const extraKeyCounts = useMemo(
+    () => Object.fromEntries(Object.entries(rotationConfigs).map(([tool, r]) => [tool, r.extraKeyCount])),
+    [rotationConfigs],
+  )
+  const llmUsageRows = useMemo(
+    () => providers.filter(p => p.id).map(p => ({
+      id: p.id!, providerType: p.providerType, name: p.name, apiKey: p.apiKey, baseUrl: p.baseUrl,
+      awsRegion: p.awsRegion, awsAccessKeyId: p.awsAccessKeyId, awsBearerToken: p.awsBearerToken,
+    })),
+    [providers],
+  )
+  const llmUsageHints = useMemo(
+    () => Object.fromEntries(llmUsageRows.map(r => [r.id, llmInventoryHint(r)])),
+    [llmUsageRows],
+  )
+  const apiUsage = useApiUsageReport({
+    userId,
+    active: activeTab === 'keys' || activeTab === 'providers',
+    settingsDirty,
+    saveSettings,
+    values: settings as unknown as Record<string, unknown>,
+    extraKeyCounts,
+    llmRows: llmUsageRows,
+    llmLabel: getProviderLabel,
+  })
 
   if (!userId) {
     return (
@@ -1071,6 +1008,9 @@ export default function SettingsPage() {
         <button className={`${styles.tab} ${activeTab === 'mcp' ? styles.tabActive : ''}`} onClick={() => switchTab('mcp')}>
           <Server size={14} /> MCP Tool Plugins
         </button>
+        <button className={`${styles.tab} ${activeTab === 'mcp-tokens' ? styles.tabActive : ''}`} onClick={() => switchTab('mcp-tokens')}>
+          <KeyRound size={14} /> MCP Server
+        </button>
         <button className={`${styles.tab} ${activeTab === 'system' ? styles.tabActive : ''}`} onClick={() => switchTab('system')}>
           <Info size={14} /> System
         </button>
@@ -1083,11 +1023,14 @@ export default function SettingsPage() {
             <span>LLM Providers</span>
             <WikiInfoButton target="https://github.com/samugit83/redamon/wiki/AI-Model-Providers" title="Open AI Model Providers wiki page" />
           </h2>
-          {!showProviderForm && !editingProvider && (
-            <button className="primaryButton" onClick={() => setShowProviderForm(true)}>
-              <Plus size={14} /> Add Provider
-            </button>
-          )}
+          <div className={styles.sectionHeaderActions}>
+            <ApiUsageControls controller={apiUsage} buttonClassName={styles.sectionHeaderBtn} />
+            {!providerFormOpen && (
+              <button className="primaryButton" onClick={() => setShowProviderForm(true)}>
+                <Plus size={14} /> Add Provider
+              </button>
+            )}
+          </div>
         </div>
         <p className={styles.sectionHint}>
           Models from all providers appear in every project&apos;s LLM selector. Key-based providers auto-discover available models.
@@ -1103,7 +1046,6 @@ export default function SettingsPage() {
             onSave={() => {
               setShowProviderForm(false)
               setEditingProvider(null)
-              fetchProviders()
             }}
             onCancel={() => {
               setShowProviderForm(false)
@@ -1113,14 +1055,19 @@ export default function SettingsPage() {
         )}
 
         {/* Provider list */}
-        {!showProviderForm && !editingProvider && (
+        {!providerFormOpen && (
           providersLoading ? (
             <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
-          ) : providers.length === 0 ? (
+          ) : providersError ? (
+            <div className={styles.emptyState} role="alert">
+              {providersError}.{' '}
+              <button type="button" className="textButton" onClick={retryProviders}>Retry</button>
+            </div>
+          ) : chatProviders.length === 0 ? (
             <div className={styles.emptyState}>No providers configured. Add one to get started.</div>
           ) : (
             <div className={styles.providerList}>
-              {providers.map((p: ProviderData) => {
+              {chatProviders.map((p: ProviderData) => {
                 const Icon = getProviderIconComponent(p.providerType)
                 return (
                 <div key={p.id} className={styles.providerCard}>
@@ -1133,6 +1080,7 @@ export default function SettingsPage() {
                       {getProviderLabel(p.providerType)}
                       {p.providerType === 'openai_compatible' && p.modelIdentifier && ` - ${p.modelIdentifier}`}
                     </div>
+                    {p.id && <ApiUsageLlmChip report={apiUsage.meta?.report} providerId={p.id} hint={llmUsageHints[p.id]} />}
                   </div>
                   <div className={styles.providerActions}>
                     <button className="iconButton" title="Edit" onClick={() => setEditingProvider(p)}>
@@ -1148,74 +1096,45 @@ export default function SettingsPage() {
             </div>
           )
         )}
+
+        {!showProviderForm && !editingProvider && (
+          <JevProviderSection
+            userId={userId}
+            providers={jevProviders}
+            editingProvider={editingJevProvider}
+            loading={providersLoading}
+            error={!!providersError}
+            errorText={providersError ?? undefined}
+            onRetry={retryProviders}
+            formOpen={jevFormOpen}
+            onOpenForm={provider => { setEditingJevProvider(provider); setJevFormOpen(true) }}
+            onFormDone={saved => {
+              setJevFormOpen(false)
+              setEditingJevProvider(null)
+              if (saved) notifyJevProviderChanged()
+            }}
+            onDelete={id => deleteProvider(
+              id, 'Delete this Jev provider? All projects selecting it will be cleared and their Jev hooks will use deterministic fallbacks.')}
+            onDirtyChange={setChildDirty}
+            usageChip={provider => provider.id
+              ? <ApiUsageLlmChip report={apiUsage.meta?.report} providerId={provider.id} hint={llmUsageHints[provider.id]} />
+              : null}
+          />
+        )}
+
+        {!providerFormOpen && <InstanceLlmProviders onCount={setInstanceProviderCount} />}
+
+        {!providerFormOpen && (
+          <FeatureModelsSection
+            userId={userId}
+            providersCount={chatProviders.length + instanceProviderCount}
+            providersLoading={providersLoading}
+          />
+        )}
       </div>}
 
       {/* Tab: Agent Skills */}
-      {activeTab === 'skills' && <div className={styles.section}>
-        <div className={styles.sectionHeader}>
-          <h2 className={styles.sectionTitle} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-            <Swords size={16} /> Agent Skills
-            <WikiInfoButton target="https://github.com/samugit83/redamon/wiki/Agent-Skills" title="Open Agent Skills wiki page" />
-          </h2>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <button
-              className="secondaryButton"
-              onClick={importCommunityAgentSkills}
-              disabled={importingAgentSkills}
-            >
-              {importingAgentSkills ? <Loader2 size={14} className={styles.spin} /> : <Download size={14} />}
-              Import from Community
-            </button>
-            <label className="primaryButton" style={{ cursor: 'pointer' }}>
-              <Upload size={14} /> Upload Skill
-              <input
-                type="file"
-                accept=".md"
-                style={{ display: 'none' }}
-                onChange={handleSkillUpload}
-              />
-            </label>
-          </div>
-        </div>
-        <p className={styles.sectionHint}>
-          Upload .md files defining custom attack skill workflows. Skills become available as toggles in all project settings.
-          {' '}Browse <a href="https://github.com/samugit83/redamon/wiki/Agent-Skills#community-skills" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)', textDecoration: 'underline' }}>community skills</a> for ready-to-use templates.
-        </p>
-
-        {skillsLoading ? (
-          <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
-        ) : attackSkills.length === 0 ? (
-          <div className={styles.emptyState}>No custom skills uploaded yet. Upload a .md file to get started.</div>
-        ) : (
-          <div className={styles.providerList}>
-            {attackSkills.map(skill => (
-              <div key={skill.id} className={styles.providerCard}>
-                <span className={styles.providerIcon}><Swords size={16} /></span>
-                <div className={styles.providerInfo}>
-                  <div className={styles.providerName}>{skill.name}</div>
-                  <div className={styles.providerMeta}>
-                    {skill.description || <span style={{ opacity: 0.5, fontStyle: 'italic' }}>No description</span>}
-                  </div>
-                  <div className={styles.providerMeta}>
-                    Uploaded {new Date(skill.createdAt).toLocaleDateString()}
-                  </div>
-                </div>
-                <div className={styles.providerActions}>
-                  <button className="iconButton" title="Edit description" onClick={() => openEditDescription(skill.id)}>
-                    <Pencil size={14} />
-                  </button>
-                  <button className="iconButton" title="Download" onClick={() => downloadSkill(skill.id, skill.name)}>
-                    <Download size={14} />
-                  </button>
-                  <button className="iconButton" title="Delete" onClick={() => deleteSkill(skill.id)}>
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>}
+      {activeTab === 'skills' && <AgentSkillsTab userId={userId} />}
 
       {/* Tab: Chat Skills */}
       {activeTab === 'chat-skills' && <div className={styles.section}>
@@ -1250,6 +1169,11 @@ export default function SettingsPage() {
 
         {chatSkillsLoading ? (
           <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
+        ) : chatSkillsError ? (
+          <div className={styles.emptyState} role="alert">
+            {chatSkillsError}.{' '}
+            <button type="button" className="textButton" onClick={fetchChatSkills}>Retry</button>
+          </div>
         ) : chatSkills.length === 0 ? (
           <div className={styles.emptyState}>No Chat Skills yet. Click Import from Community to add ready-to-use reference skills, or upload your own .md files.</div>
         ) : (
@@ -1301,53 +1225,19 @@ export default function SettingsPage() {
       </div>}
 
       {/* Tab: Tradecraft Resources */}
-      {activeTab === 'tradecraft' && <div className={styles.section}>
-        <div className={styles.sectionHeader}>
-          <h2 className={styles.sectionTitle}>
-            Tradecraft Resources
-            <WikiInfoButton target="https://github.com/samugit83/redamon/wiki/Tradecraft-Lookup" title="Open Tradecraft Lookup wiki page" />
-          </h2>
-          {!tcShowForm && !tcEditing && (
-            <button className="primaryButton" onClick={() => setTcShowForm(true)}>
-              <Plus size={14} /> Add Resource
-            </button>
-          )}
-        </div>
-        <p className={styles.sectionHint}>
-          Curated knowledge sites the agent consults during exploitation
-          (HackTricks, PayloadsAllTheThings, CVE PoC repos, ...). On add, the
-          agent fetches the homepage, builds a sitemap, and writes a short
-          summary that becomes the tool&apos;s catalog entry. The agent only sees
-          enabled resources.
-        </p>
-        {(tcShowForm || tcEditing) && (
-          <TradecraftResourceForm
-            userId={userId!}
-            resource={tcEditing}
-            onDirtyChange={setChildDirty}
-            onSave={tcHandleSave}
-            onCancel={tcHandleCancel}
-          />
-        )}
-        <TradecraftResourceList
-          resources={tcResources}
-          loading={tcLoading}
-          refreshingId={tcRefreshingId}
-          onEdit={(r) => setTcEditing(r)}
-          onDelete={tcHandleDelete}
-          onRefresh={tcHandleRefresh}
-          onToggleEnabled={tcHandleToggleEnabled}
-        />
-      </div>}
+      {activeTab === 'tradecraft' && <TradecraftTab userId={userId!} onDirtyChange={setChildDirty} />}
 
       {/* Tab: API Keys & Tunneling */}
-      {activeTab === 'keys' && <><div className={styles.section}>
-        <div className={styles.sectionHeader}>
+      {activeTab === 'keys' && <>
+        {/* Outside the card: a sticky element only sticks inside its parent,
+            and this Save also covers the Reverse Shells section below. */}
+        <div className={`${styles.sectionHeader} ${styles.stickyHeader} ${styles.cardHeader}`}>
           <h2 className={styles.sectionTitle} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
             <span>API Keys</span>
             <WikiInfoButton target="settings" title="Open Global Settings wiki page" />
           </h2>
           <div className={styles.sectionHeaderActions}>
+            <ApiUsageControls controller={apiUsage} buttonClassName={styles.sectionHeaderBtn} />
             <button className={styles.sectionHeaderBtn} onClick={downloadKeysTemplate} title="Download a JSON template to fill in your API keys offline">
               <Download size={13} /> Download Template
             </button>
@@ -1361,10 +1251,25 @@ export default function SettingsPage() {
               style={{ display: 'none' }}
               onChange={handleKeysFileSelect}
             />
+            {settingsLoaded && (
+              <>
+                {settingsDirty && <span className={styles.unsavedHint} role="status">Unsaved changes</span>}
+                <button className="primaryButton" onClick={saveSettings} disabled={!settingsDirty || settingsSaving}>
+                  {settingsSaving && <Loader2 size={14} className={styles.spin} />}
+                  Save Settings
+                </button>
+              </>
+            )}
           </div>
         </div>
+        <div className={`${styles.section} ${styles.cardBody}`}>
         {settingsLoading ? (
           <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
+        ) : settingsLoadError ? (
+          <div className={styles.emptyState} role="alert">
+            {settingsLoadError}. Saving is off until they load, so nothing stored is overwritten.{' '}
+            <button type="button" className="textButton" onClick={retrySettings}>Retry</button>
+          </div>
         ) : (
           <div className={styles.settingsGrid}>
             {/* Each drawer carries its own anchor and title, so neither needs
@@ -1394,9 +1299,7 @@ export default function SettingsPage() {
             />
 
             <SecretField
-              label="Tavily API Key"
-              hint="Enables web_search tool for CVE research and exploit lookups"
-              signupUrl="https://app.tavily.com/home"
+              {...keyText('tavilyApiKey')}
               badges={['AI Agent']}
               value={settings.tavilyApiKey}
               visible={!!visibleFields.tavilyApiKey}
@@ -1406,9 +1309,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.tavily || null}
             />
             <SecretField
-              label="Shodan API Key"
-              hint="Enables the shodan tool for internet-wide OSINT (search, host info, DNS, count)"
-              signupUrl="https://account.shodan.io/"
+              {...keyText('shodanApiKey')}
               badges={['AI Agent', 'Recon Pipeline', 'Standalone + Uncover']}
               value={settings.shodanApiKey}
               visible={!!visibleFields.shodanApiKey}
@@ -1418,9 +1319,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.shodan || null}
             />
             <SecretField
-              label="SerpAPI Key"
-              hint="Enables google_dork tool for Google dorking OSINT (site:, inurl:, filetype:). Free: 250 searches/month"
-              signupUrl="https://serpapi.com/manage-api-key"
+              {...keyText('serpApiKey')}
               badges={['AI Agent']}
               value={settings.serpApiKey}
               visible={!!visibleFields.serpApiKey}
@@ -1430,9 +1329,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.serp || null}
             />
             <SecretField
-              label="WPScan API Token"
-              hint="Enriches execute_wpscan results with vulnerability data from the WPScan database. Free: 25 requests/day"
-              signupUrl="https://wpscan.com/register"
+              {...keyText('wpscanApiToken')}
               badges={['AI Agent']}
               value={settings.wpscanApiToken}
               visible={!!visibleFields.wpscanApiToken}
@@ -1442,9 +1339,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.wpscan || null}
             />
             <SecretField
-              label="PDCP API Key"
-              hint="Optional. Enriches the cve_intel tool by lifting the 10 req/min anonymous rate limit on ProjectDiscovery's CVE database (vulnx)."
-              signupUrl="https://cloud.projectdiscovery.io"
+              {...keyText('pdcpApiKey')}
               badges={['AI Agent']}
               value={settings.pdcpApiKey}
               visible={!!visibleFields.pdcpApiKey}
@@ -1454,9 +1349,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.pdcp || null}
             />
             <SecretField
-              label="NVD API Key"
-              hint="NIST NVD API key - increases CVE lookup rate limit from 5 to 120 requests/30s"
-              signupUrl="https://nvd.nist.gov/developers/request-an-api-key"
+              {...keyText('nvdApiKey')}
               badges={['Recon Pipeline']}
               value={settings.nvdApiKey}
               visible={!!visibleFields.nvdApiKey}
@@ -1466,9 +1359,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.nvd || null}
             />
             <SecretField
-              label="Vulners API Key"
-              hint="Vulners CVE database - alternative to NVD for vulnerability lookups with richer exploit data"
-              signupUrl="https://vulners.com/#register"
+              {...keyText('vulnersApiKey')}
               badges={['Recon Pipeline']}
               value={settings.vulnersApiKey}
               visible={!!visibleFields.vulnersApiKey}
@@ -1478,10 +1369,8 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.vulners || null}
             />
             <SecretField
-              label="URLScan API Key"
-              hint="Optional - used by URLScan.io OSINT enrichment for higher rate limits. Works without key (public results only)"
-              signupUrl="https://urlscan.io/user/signup"
-              badges={['Recon Pipeline']}
+              {...keyText('urlscanApiKey')}
+              badges={['AI Agent', 'Recon Pipeline']}
               value={settings.urlscanApiKey}
               visible={!!visibleFields.urlscanApiKey}
               onToggle={() => toggleFieldVisibility('urlscanApiKey')}
@@ -1491,9 +1380,7 @@ export default function SettingsPage() {
             />
 
             <SecretField
-              label="Censys API Token"
-              hint="Censys Platform personal access token - used by Recon Pipeline and Uncover engine"
-              signupUrl="https://accounts.censys.io/settings/personal-access-tokens"
+              {...keyText('censysApiToken')}
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.censysApiToken}
               visible={!!visibleFields.censysApiToken}
@@ -1501,9 +1388,7 @@ export default function SettingsPage() {
               onChange={v => updateSetting('censysApiToken', v)}
             />
             <SecretField
-              label="Censys Organization ID"
-              hint="Censys Organization ID - paired with API Token above. Found on your Censys account page"
-              signupUrl="https://accounts.censys.io/settings/personal-access-tokens"
+              {...keyText('censysOrgId')}
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.censysOrgId}
               visible={!!visibleFields.censysOrgId}
@@ -1511,9 +1396,7 @@ export default function SettingsPage() {
               onChange={v => updateSetting('censysOrgId', v)}
             />
             <SecretField
-              label="FOFA API Key"
-              hint="FOFA cyberspace search - asset discovery by banner, certificate, domain. Key format: email:key"
-              signupUrl="https://en.fofa.info/"
+              {...keyText('fofaApiKey')}
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.fofaApiKey}
               visible={!!visibleFields.fofaApiKey}
@@ -1523,9 +1406,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.fofa || null}
             />
             <SecretField
-              label="AlienVault OTX Key"
-              hint="Open Threat Exchange - threat intelligence pulses, malware indicators, passive DNS, reputation scoring"
-              signupUrl="https://otx.alienvault.com/settings"
+              {...keyText('otxApiKey')}
               badges={['Recon Pipeline']}
               value={settings.otxApiKey}
               visible={!!visibleFields.otxApiKey}
@@ -1535,9 +1416,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.otx || null}
             />
             <SecretField
-              label="Netlas API Key"
-              hint="Netlas.io - internet-wide scan data with banners, certificates, and WHOIS info"
-              signupUrl="https://app.netlas.io/profile/"
+              {...keyText('netlasApiKey')}
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.netlasApiKey}
               visible={!!visibleFields.netlasApiKey}
@@ -1547,9 +1426,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.netlas || null}
             />
             <SecretField
-              label="VirusTotal API Key"
-              hint="Multi-engine reputation for IPs and domains. Free tier: 4 lookups/min, 500/day"
-              signupUrl="https://www.virustotal.com/gui/my-apikey"
+              {...keyText('virusTotalApiKey')}
               badges={['Recon Pipeline']}
               value={settings.virusTotalApiKey}
               visible={!!visibleFields.virusTotalApiKey}
@@ -1559,9 +1436,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.virustotal || null}
             />
             <SecretField
-              label="ZoomEye API Key"
-              hint="ZoomEye cyberspace search - host/device discovery with port, banner, and geo data"
-              signupUrl="https://www.zoomeye.ai/profile"
+              {...keyText('zoomEyeApiKey')}
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.zoomEyeApiKey}
               visible={!!visibleFields.zoomEyeApiKey}
@@ -1571,9 +1446,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.zoomeye || null}
             />
             <SecretField
-              label="Criminal IP API Key"
-              hint="AI-powered threat intelligence - IP/domain risk scoring, vulnerability detection, proxy/VPN/Tor identification"
-              signupUrl="https://search.criminalip.io/mypage/information"
+              {...keyText('criminalIpApiKey')}
               badges={['Recon Pipeline', 'Standalone + Uncover']}
               value={settings.criminalIpApiKey}
               visible={!!visibleFields.criminalIpApiKey}
@@ -1583,9 +1456,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.criminalip || null}
             />
             <SecretField
-              label="SecurityTrails API Key"
-              hint="SecurityTrails DNS history - reveals a domain's pre-CDN origin IPs. Used by Origin Discovery. Free tier available"
-              signupUrl="https://securitytrails.com/corp/api"
+              {...keyText('securitytrailsApiKey')}
               badges={['Recon Pipeline']}
               value={settings.securitytrailsApiKey}
               visible={!!visibleFields.securitytrailsApiKey}
@@ -1595,9 +1466,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.securitytrails || null}
             />
             <SecretField
-              label="ViewDNS API Key"
-              hint="ViewDNS.info IP history - historical A records exposing the origin behind a CDN. Used by Origin Discovery"
-              signupUrl="https://viewdns.info/api/"
+              {...keyText('viewdnsApiKey')}
               badges={['Recon Pipeline']}
               value={settings.viewdnsApiKey}
               visible={!!visibleFields.viewdnsApiKey}
@@ -1614,9 +1483,7 @@ export default function SettingsPage() {
               </p>
             </div>
             <SecretField
-              label="Quake API Key"
-              hint="360 Quake cyberspace search - asset discovery by service, certificate, and banner"
-              signupUrl="https://quake.360.net/quake/#/index"
+              {...keyText('quakeApiKey')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.quakeApiKey}
               visible={!!visibleFields.quakeApiKey}
@@ -1626,9 +1493,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.quake || null}
             />
             <SecretField
-              label="Hunter API Key"
-              hint="Qianxin Hunter cyberspace search - Chinese threat intelligence platform"
-              signupUrl="https://hunter.qianxin.com/"
+              {...keyText('hunterApiKey')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.hunterApiKey}
               visible={!!visibleFields.hunterApiKey}
@@ -1638,9 +1503,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.hunter || null}
             />
             <SecretField
-              label="PublicWWW API Key"
-              hint="Search engine for source code - find websites using specific technologies, scripts, or snippets"
-              signupUrl="https://publicwww.com/profile/signup.html"
+              {...keyText('publicWwwApiKey')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.publicWwwApiKey}
               visible={!!visibleFields.publicWwwApiKey}
@@ -1650,9 +1513,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.publicwww || null}
             />
             <SecretField
-              label="HunterHow API Key"
-              hint="hunter.how internet search - asset discovery and reconnaissance"
-              signupUrl="https://hunter.how/"
+              {...keyText('hunterHowApiKey')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.hunterHowApiKey}
               visible={!!visibleFields.hunterHowApiKey}
@@ -1662,9 +1523,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.hunterhow || null}
             />
             <SecretField
-              label="Google Custom Search API Key"
-              hint="Google Custom Search JSON API - for Uncover Google search engine (different from SerpAPI)"
-              signupUrl="https://developers.google.com/custom-search/v1/introduction"
+              {...keyText('googleApiKey')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.googleApiKey}
               visible={!!visibleFields.googleApiKey}
@@ -1672,9 +1531,7 @@ export default function SettingsPage() {
               onChange={v => updateSetting('googleApiKey', v)}
             />
             <SecretField
-              label="Google Custom Search CX"
-              hint="Programmable Search Engine ID - paired with Google API Key above"
-              signupUrl="https://programmablesearchengine.google.com/controlpanel/create"
+              {...keyText('googleApiCx')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.googleApiCx}
               visible={!!visibleFields.googleApiCx}
@@ -1682,9 +1539,7 @@ export default function SettingsPage() {
               onChange={v => updateSetting('googleApiCx', v)}
             />
             <SecretField
-              label="Onyphe API Key"
-              hint="Onyphe - cyber defense search engine for exposed assets, threat detection, and attack surface management"
-              signupUrl="https://search.onyphe.io/signup"
+              {...keyText('onypheApiKey')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.onypheApiKey}
               visible={!!visibleFields.onypheApiKey}
@@ -1694,9 +1549,7 @@ export default function SettingsPage() {
               rotationInfo={rotationConfigs.onyphe || null}
             />
             <SecretField
-              label="Driftnet API Key"
-              hint="Driftnet - fast internet-wide port and service discovery"
-              signupUrl="https://driftnet.io/auth?state=signup"
+              {...keyText('driftnetApiKey')}
               badges={['Uncover', 'Recon Pipeline']}
               value={settings.driftnetApiKey}
               visible={!!visibleFields.driftnetApiKey}
@@ -1718,28 +1571,35 @@ export default function SettingsPage() {
           </h2>
         </div>
         <p className={styles.sectionHint}>
-          Configure reverse shell tunneling. Choose ngrok (free, single port) or chisel (requires VPS). Tunnels must be explicitly enabled below and are turned OFF automatically on restart - re-enable them each session (they expose an internet-reachable listener, breaking the LAN-only posture).
+          {tunnelActingAs ? TUNNEL_ACTING_AS_HINT : canManageTunnels ? TUNNEL_SECTION_HINT_MANAGE : TUNNEL_SECTION_HINT_READ}
         </p>
         {settingsLoading ? (
           <div className={styles.emptyState}><Loader2 size={16} className={styles.spin} /> Loading...</div>
+        ) : settingsLoadError ? (
+          <div className={styles.emptyState} role="alert">
+            {settingsLoadError}. Saving is off until they load, so nothing stored is overwritten.{' '}
+            <button type="button" className="textButton" onClick={retrySettings}>Retry</button>
+          </div>
+        ) : !canManageTunnels ? (
+          ownTunnelStatus
         ) : (
+          <>
+          {ownTunnelStatus}
           <div className={styles.settingsGrid}>
             <div className="formGroup">
               <label className="formLabel" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
                 <input
                   type="checkbox"
                   checked={settings.tunnelsEnabled}
-                  onChange={e => updateSetting('tunnelsEnabled', e.target.checked)}
+                  onChange={e => { setTunnelToggled(true); updateSetting('tunnelsEnabled', e.target.checked) }}
                 />
                 <span>Enable tunnels</span>
               </label>
-              <span className="formHint">
-                When off, saved credentials are stored but no tunnel is started. Enabling exposes port 4444 to the internet via ngrok/chisel.
-              </span>
+              <span className="formHint">{TUNNEL_ENABLE_HINT}</span>
             </div>
             <SecretField
               label="ngrok Auth Token"
-              hint="Enables ngrok TCP tunnel for reverse shells on port 4444. Stageless payloads only."
+              hint={NGROK_TOKEN_HINT}
               signupUrl="https://dashboard.ngrok.com/get-started/your-authtoken"
               value={settings.ngrokAuthtoken}
               visible={!!visibleFields.ngrokAuthtoken}
@@ -1756,11 +1616,12 @@ export default function SettingsPage() {
                 placeholder="e.g. http://your-vps.com:9090"
               />
               <span className="formHint">
-                Your VPS chisel server URL. Run on VPS: <code>chisel server -p 9090 --reverse</code>. Tunnels port 4444 (reverse-shell handler).
+                Your VPS chisel server URL. Run on VPS: <code>chisel server -p 9090 --reverse</code>. {CHISEL_FORWARDS}
               </span>
             </div>
             <SecretField
               label="Chisel Auth"
+              inputId={secretFieldId('chiselAuth')}
               hint="user:pass for chisel server authentication (optional - only if your chisel server requires auth)"
               value={settings.chiselAuth}
               visible={!!visibleFields.chiselAuth}
@@ -1768,121 +1629,19 @@ export default function SettingsPage() {
               onChange={v => updateSetting('chiselAuth', v)}
             />
           </div>
-        )}
-        {settingsDirty && !settingsSaving && (
-          <div className={styles.formActions} style={{ justifyContent: 'flex-end', marginTop: '12px' }}>
-            <button className="primaryButton" onClick={saveSettings} disabled={settingsSaving}>
-              Save Settings
-            </button>
-          </div>
+          </>
         )}
       </div></>}
 
       {/* Tab: System */}
       {activeTab === 'mcp' && userId && <McpServersTab userId={userId} onDirtyChange={setChildDirty} />}
+      {activeTab === 'mcp-tokens' && userId && <McpTokensTab userId={userId} onDirtyChange={setChildDirty} />}
 
       {activeTab === 'system' && (
         <>
           <SystemSection />
         </>
       )}
-
-      {/* Skill upload modal */}
-      <Modal
-        isOpen={skillNameModal}
-        onClose={() => { setSkillNameModal(false); setPendingSkillContent(''); setPendingSkillName(''); setPendingSkillDescription('') }}
-        title="Upload Attack Skill"
-        size="small"
-        footer={
-          <>
-            <button
-              className="secondaryButton"
-              onClick={() => { setSkillNameModal(false); setPendingSkillContent(''); setPendingSkillName(''); setPendingSkillDescription('') }}
-            >
-              Cancel
-            </button>
-            <button
-              className="primaryButton"
-              disabled={!pendingSkillName.trim() || skillUploading}
-              onClick={confirmSkillUpload}
-            >
-              {skillUploading ? <Loader2 size={14} className={styles.spin} /> : <Upload size={14} />}
-              Upload
-            </button>
-          </>
-        }
-      >
-        <div className="formGroup">
-          <label className="formLabel">Skill Name</label>
-          <input
-            className="textInput"
-            type="text"
-            value={pendingSkillName}
-            onChange={(e) => setPendingSkillName(e.target.value)}
-            placeholder="e.g. SQL Injection Workflow"
-            autoFocus
-          />
-          <span className="formHint">
-            This name appears in project settings and classification badges.
-          </span>
-        </div>
-        <div className="formGroup" style={{ marginTop: '12px' }}>
-          <label className="formLabel">Description</label>
-          <textarea
-            className="textInput"
-            rows={3}
-            value={pendingSkillDescription}
-            onChange={(e) => setPendingSkillDescription(e.target.value)}
-            placeholder="e.g. SQL injection testing against web app parameters using sqlmap"
-            maxLength={500}
-          />
-          <span className="formHint">
-            Helps the agent understand when to use this skill. Without a description, the first 500 characters of the markdown are used instead - a good description improves classification accuracy.
-          </span>
-        </div>
-      </Modal>
-
-      {/* Edit description modal */}
-      <Modal
-        isOpen={editDescModal}
-        onClose={() => { setEditDescModal(false); setEditingSkillId(''); setEditingSkillDescription('') }}
-        title="Edit Skill Description"
-        size="small"
-        footer={
-          <>
-            <button
-              className="secondaryButton"
-              onClick={() => { setEditDescModal(false); setEditingSkillId(''); setEditingSkillDescription('') }}
-            >
-              Cancel
-            </button>
-            <button
-              className="primaryButton"
-              disabled={editDescSaving}
-              onClick={saveEditDescription}
-            >
-              {editDescSaving ? <Loader2 size={14} className={styles.spin} /> : <Pencil size={14} />}
-              Save
-            </button>
-          </>
-        }
-      >
-        <div className="formGroup">
-          <label className="formLabel">Description</label>
-          <textarea
-            className="textInput"
-            rows={3}
-            value={editingSkillDescription}
-            onChange={(e) => setEditingSkillDescription(e.target.value)}
-            placeholder="e.g. SQL injection testing against web app parameters using sqlmap"
-            maxLength={500}
-            autoFocus
-          />
-          <span className="formHint">
-            Helps the agent understand when to use this skill. Without a description, the first 500 characters of the markdown are used instead - a good description improves classification accuracy.
-          </span>
-        </div>
-      </Modal>
 
       {/* Chat Skill upload modal */}
       <Modal
@@ -2006,6 +1765,19 @@ export default function SettingsPage() {
         </div>
       </Modal>
 
+      {apiUsage.view !== 'closed' && <ApiUsageReportModal controller={apiUsage} />}
+
+      {settingsStepUp && (
+        <StepUpModal
+          isOpen
+          title="Confirm the new endpoint"
+          message="The GitHub Enterprise token, or the tunnel, will go to a new address. Enter your password to save the change."
+          confirmLabel="Save"
+          onConfirm={settingsStepUp.retry}
+          onClose={() => { settingsStepUp.cancel(); setSettingsStepUp(null) }}
+        />
+      )}
+
       {/* Key Rotation Modal */}
       <Modal
         isOpen={!!rotationModal}
@@ -2111,7 +1883,7 @@ export default function SettingsPage() {
             <ul style={{ margin: 0, paddingLeft: '18px' }}>
               {pendingImport.keyCount > 0 && <li><strong>{pendingImport.keyCount}</strong> API key{pendingImport.keyCount > 1 ? 's' : ''}</li>}
               {pendingImport.rotationCount > 0 && <li><strong>{pendingImport.rotationCount}</strong> rotation config{pendingImport.rotationCount > 1 ? 's' : ''}</li>}
-              {pendingImport.tunnelingCount > 0 && <li><strong>{pendingImport.tunnelingCount}</strong> tunneling field{pendingImport.tunnelingCount > 1 ? 's' : ''}</li>}
+              {pendingImport.tunnelingCount > 0 && <li><strong>{pendingImport.tunnelingCount}</strong> tunneling field{pendingImport.tunnelingCount > 1 ? 's' : ''}{!canManageTunnels && ' (not imported: turning on or changing a tunnel takes the Tunnels permission)'}</li>}
             </ul>
             <p style={{ marginTop: '12px', fontSize: '12px', color: 'var(--text-tertiary)' }}>
               Empty values and masked values are skipped. You must click <strong>Save Settings</strong> after import to persist.
@@ -2135,7 +1907,7 @@ function SystemSection() {
   const [expandedVersions, setExpandedVersions] = useState<Set<string>>(new Set())
 
   const handleCopy = useCallback(() => {
-    navigator.clipboard.writeText('./redamon.sh update').then(() => {
+    copyText('./redamon.sh update').then(() => {
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)
     })
@@ -2315,9 +2087,30 @@ const BADGE_STYLES: Record<string, React.CSSProperties> = {
   // every badge you add.
   }
 
+/** The settings that change the instance tunnel, which the PUT refuses without the right. */
+const TUNNEL_SETTING_KEYS = ['tunnelsEnabled', 'ngrokAuthtoken', 'chiselServerUrl', 'chiselAuth'] as const
+
+/** The id of a SecretField input; CredentialDrawer rows use `credential-key-<name>`. */
+const secretFieldId = (name: string) => `settings-secret-${name}`
+
+/** A tool key's label, hint and signup link: the catalogue's, which every inline editor reads too. */
+function keyText(name: string): { label: string; hint: string; signupUrl?: string } {
+  const f = credentialField(name)
+  return f ? { label: f.label, hint: f.hint, signupUrl: f.signupUrl } : { label: name, hint: '' }
+}
+
+/** Scroll to the input of a stored secret and focus it, wherever the page renders it. */
+function focusSecretField(name: string) {
+  const input = document.getElementById(`credential-key-${name}`) ?? document.getElementById(secretFieldId(name))
+  if (!(input instanceof HTMLInputElement)) return
+  input.scrollIntoView?.({ block: 'center' })
+  input.focus()
+}
+
 // Reusable secret field component
 function SecretField({
   label,
+  inputId,
   hint,
   signupUrl,
   badges,
@@ -2329,6 +2122,7 @@ function SecretField({
   rotationInfo,
 }: {
   label: string
+  inputId?: string
   hint: string
   signupUrl?: string
   badges?: string[]
@@ -2355,6 +2149,7 @@ function SecretField({
       <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
         <div className={styles.secretInputWrapper} style={{ flex: 1 }}>
           <input
+            id={inputId}
             className="textInput"
             type={visible ? 'text' : 'password'}
             value={value ?? ''}

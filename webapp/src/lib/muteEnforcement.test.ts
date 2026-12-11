@@ -53,6 +53,19 @@ const EXEMPT = new Map<string, string>([
   // node exactly as it was, `:Muted` included, or a version-activate would
   // silently unmute everything. It reads no findings for display.
   ['lib/graphRestore.ts', 'restores muted nodes verbatim; a write path, not a read path'],
+  // The session delete decides which agent vulnerabilities "Also delete" may remove. A person's
+  // mute is a reason to KEEP one, so it must see muted nodes to count them as protected; a mute
+  // rule's is not a decision, so a rule-muted one is listed among the deletable and deleted.
+  ['lib/agentVulnerabilities/sessionDelete.ts', 'reads muted agent vulnerabilities to decide which a delete keeps; not a display of findings'],
+  // The version capture freezes the graph for a later restore, `:Muted` included
+  // (graphRestore's other half); its one finding-label clause EXCLUDES the
+  // agent's findings, which are not version state. Display readers of a
+  // version drop muted nodes in snapshotToGraphPayload.
+  ['lib/scanSnapshot.ts', 'captures muted nodes verbatim for restore; a version store, not a display read'],
+  // The node delete counts the agent findings the deleted node parented, to
+  // decide whether to re-anchor them. The re-anchor re-attaches muted ones too
+  // (a muted finding keeps its one parent), so a muted child must count.
+  ['app/api/graph/route.ts', 'counts the agent findings a deleted node parented, muted included, to re-anchor them; a write path, not a display read'],
 ])
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -124,12 +137,23 @@ describe('the exclusion fragment itself', () => {
   test('reads correctly on an untyped variable', () => {
     // Several queries bind an untyped node (`OPTIONAL MATCH (a)-[:HAS_FINDING]->(tf)`),
     // where `NOT a:Muted` is fine but the NONE form is what we standardised on.
-    expect(notMuted('a')).toBe("NONE(l IN labels(a) WHERE l = 'Muted')")
+    expect(notMuted('a')).toBe(
+      "NONE(l IN labels(a) WHERE l = 'Muted') AND a.stale_since IS NULL"
+    )
+  })
+
+  test('it also excludes findings the scanner has stopped reporting', () => {
+    // X7: a muted or human-judged finding is no longer DELETED when its
+    // scanner stops finding it (deleting it took the operator's own verdict
+    // with it). It is kept and stamped `stale_since`, so every read site has to
+    // exclude it or a resolved finding starts being counted as live.
+    expect(notMuted('v')).toContain('v.stale_since IS NULL')
   })
 
   test('ANDs cleanly for a relationship with two endpoints', () => {
     expect(noneMuted('n', 'm')).toBe(
-      "NONE(l IN labels(n) WHERE l = 'Muted') AND NONE(l IN labels(m) WHERE l = 'Muted')"
+      "NONE(l IN labels(n) WHERE l = 'Muted') AND n.stale_since IS NULL" +
+      " AND NONE(l IN labels(m) WHERE l = 'Muted') AND m.stale_since IS NULL"
     )
   })
 })

@@ -26,6 +26,16 @@
 | **SSE (Server-Sent Events)** | Real-time log streaming from recon pipeline and GVM scans to the webapp |
 | **WebSocket** | Bidirectional real-time communication between the agent and the webapp chat |
 
+## Plugin Platform
+
+| Technology | Role |
+|-----------|------|
+| **Plugin runner** (Python 3.11, FastAPI + Uvicorn) | Supervisor that runs third-party plugin code, one worker process per plugin version. Workers start with `python -I -S` and see only the standard library, the plugin SDK and the plugin's own `vendor/` folder |
+| **plugin-gateway proxy** (Python standard library) | The only door between the internal plugin network and the webapp; built from the runner image |
+| **Ed25519** (Node.js `crypto` in the webapp, Python `cryptography` in `redamon-plugins`) | Signature over the exact bytes of the plugin catalog; archives are pinned by SHA-256 |
+
+See [README.PLUGINS.md](README.PLUGINS.md) for the design and [README.PLUGIN_SDK.md](README.PLUGIN_SDK.md) for the plugin author's contract.
+
 ## AI & LLM
 
 | Technology | Role |
@@ -37,6 +47,7 @@
 | **OpenAI-Compatible** | Any OpenAI-compatible endpoint (Ollama, vLLM, Groq, etc.). Configure in Global Settings |
 | **OpenRouter** | Multi-model gateway — access 300+ models through a single API key. Configure in Global Settings |
 | **AWS Bedrock** | Managed AWS service — access foundation models (Claude, Titan, Llama, Cohere, etc.) via `langchain-aws`. Configure in Global Settings |
+| **Agent in the Loop** | Not a provider: with `AGENT_IN_THE_LOOP_ENABLED=true` the chat model `loop/mcp` hands every model call of a run to the person's own MCP client (Claude Code, Codex) over the inbound MCP server; no key needed |
 | **Tavily** | AI-powered web search used by the agent for CVE research and exploit intelligence |
 | **Model Context Protocol (MCP)** | Standardized protocol for tool integration — the agent calls security tools through MCP servers |
 | **LangChain AWS** | AWS Bedrock integration — `ChatBedrockConverse` for Bedrock foundation models |
@@ -47,7 +58,7 @@
 
 | Technology | Role |
 |-----------|------|
-| **Neo4j** (Community Edition) | Graph database — stores the entire attack surface as an interconnected knowledge graph with 17 node types and 20+ relationship types |
+| **Neo4j** (Community Edition) | Graph database — stores the entire attack surface as an interconnected knowledge graph; every node type and relationship is declared in `graph_db/schema_sections.md` |
 | **APOC** | Neo4j plugin providing advanced procedures and functions for graph operations |
 | **PostgreSQL** (v16) | Relational database — stores project settings, user accounts, and configuration data |
 | **Prisma** | TypeScript ORM for PostgreSQL — schema management, migrations, and type-safe queries |
@@ -57,7 +68,7 @@
 
 | Tool | Category | Role |
 |------|----------|------|
-| **Kali Linux** | Base Platform | Penetration testing distribution used as the base Docker image for recon and MCP tool containers |
+| **Kali Linux** | Base Platform | Penetration testing distribution used as the base image of the Kali sandbox image (`redamon-kali-sandbox`, the MCP tools), from which the recon orchestrator starts one container per person; the recon image is `python:3.11-slim-bookworm` |
 | **Metasploit Framework** | Exploitation | Exploit execution, payload delivery, Meterpreter sessions, auxiliary scanners, and post-exploitation |
 | **Naabu** | Port Scanning | Fast SYN/CONNECT port scanner from ProjectDiscovery |
 | **Nmap** | Network Scanning | Network mapper for deep service detection, OS fingerprinting, and NSE vulnerability scripts — exposed as a dedicated MCP server |
@@ -101,10 +112,10 @@
 
 | Technology | Role |
 |-----------|------|
-| **Docker** | Container runtime — every component runs containerized with zero host dependencies |
+| **Docker** (Engine 28.0.0+) | Container runtime — every component runs containerized with zero host dependencies |
 | **Docker Compose** (v2) | Multi-container orchestration — defines and manages the entire 12+ container stack |
 | **Docker-in-Docker (DinD)** | Architecture pattern allowing the Recon Orchestrator to spawn ephemeral scan containers |
-| **Python** (3.11) | Core language for all backend services — recon pipeline, agent, orchestrator, GVM scanner, GitHub hunter |
+| **Python** (3.11, 3.12) | Core language for all backend services. On 3.11 (each Dockerfile's `FROM python:3.11-slim...`): the agent, recon pipeline, recon orchestrator, plugin runner, supply-chain scanner and analyzer. On 3.12: the GVM scanner, GitHub hunter, TruffleHog, AI attack-surface, capture proxy, BadDNS and Docker broker images. The Kali sandbox runs whatever Python `kalilinux/kali-rolling:latest` ships |
 | **Node.js** (v22) | JavaScript runtime for the Next.js webapp |
 | **Go** (1.25) | Build environment for compiling ProjectDiscovery tools (Naabu, Nuclei) from source |
 | **Bash / Shell** | Container entrypoint scripts, tool orchestration, and automation |
@@ -113,7 +124,7 @@
 
 | Protocol | Role |
 |----------|------|
-| **MCP (Model Context Protocol)** | Standardized tool integration — four MCP servers (Network Recon, Nuclei, Metasploit, Nmap) running inside the Kali sandbox |
+| **MCP (Model Context Protocol)** | Standardized tool integration — five MCP servers (Network Recon, Nuclei, Metasploit, Nmap, Playwright) running inside each person's Kali sandbox |
 | **SSE (Server-Sent Events)** | Unidirectional real-time streaming for recon logs, GVM scan progress, and GitHub hunt output |
 | **WebSocket** | Bidirectional real-time communication for the agent chat interface |
 | **Bolt** (Neo4j) | Binary protocol for high-performance Neo4j graph database queries |

@@ -13,6 +13,7 @@ Features:
 - Normalized output with by_host, services_detected, nse_vulns
 """
 
+import ipaddress
 import json
 import re
 import subprocess
@@ -22,7 +23,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import sys
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -39,6 +40,93 @@ from helpers.ai_signal_catalog import match_ai_nmap_version
 def is_nmap_installed() -> bool:
     """Check if nmap binary is available."""
     return shutil.which("nmap") is not None
+
+
+# nmap prints this and still exits 0 when --host-timeout fires; the host is then
+# written without <ports>, so none of its previous NSE findings was re-checked.
+_HOST_TIMEOUT_MARKER = "due to host timeout"
+
+
+def normalize_ip(ip) -> str:
+    """One spelling per address, so nmap's and the port scan's compare equal."""
+    text = str(ip or "").strip()
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text.lower()
+
+
+def nmap_scanned_ip(xml_path: str, target_ip: str) -> bool:
+    """True only when the XML holds a completed scan of ``target_ip``.
+
+    nmap exits 0 for a host it gave up on: a host timeout (``timedout="true"``),
+    a host that looked down, or a target it could not route to (no <host> at
+    all). An unreadable file is the same: nothing in it was re-checked.
+    """
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (ET.ParseError, OSError):
+        return False
+    want = normalize_ip(target_ip)
+    for host_elem in root.findall("host"):
+        addresses = {normalize_ip(a.get("addr")) for a in host_elem.findall("address")
+                     if a.get("addrtype") in ("ipv4", "ipv6")}
+        if want not in addresses:
+            continue
+        if host_elem.get("timedout") == "true":
+            return False
+        status = host_elem.find("status")
+        if status is not None and status.get("state") != "up":
+            return False
+        return host_elem.find("ports") is not None
+    return False
+
+
+def _keep_every_nse_finding(reason: str) -> None:
+    """Record that this run re-checked no nmap_nse finding, so the prune keeps them all."""
+    try:
+        from recon.helpers import circuit_breaker
+        circuit_breaker.note_degraded("nmap", sources=["nmap_nse"], reason=reason)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _keep_nse_findings_on(ips, payload: dict) -> None:
+    """Record IPs nmap did not scan to completion: their nmap_nse findings are kept.
+
+    Only nmap_nse's: the port scan found these IPs answering, and Nuclei and the
+    other tools re-checked them, so their stale findings there are still pruned.
+    """
+    try:
+        from recon.helpers import circuit_breaker
+        nmap_scope = circuit_breaker.scope((), label="Nmap", unit="host(s)")
+        for ip in sorted(ips):
+            nmap_scope.note_host_skipped(ip)
+        nmap_scope.finish("nmap", host_source="nmap_nse", payload=payload,
+                          source_only_hosts=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _merge_key(host_key: str, ip: str, owners: Dict[str, str], preferred: Dict[str, str],
+               contenders: Dict[str, List[str]]) -> str:
+    """The by_host key for one IP's entry. Two IPs never share one.
+
+    The primary hostname stays the key for the IP the port scan maps that
+    hostname to (else the first such IP in scan order), so a unique hostname
+    keeps today's key. Every other IP behind the same name is keyed by itself.
+    """
+    ips = contenders.get(host_key, [])
+    if len(ips) > 1:
+        owner = preferred.get(host_key)
+        if owner not in ips:
+            owner = ips[0]
+        if normalize_ip(ip) != owner:
+            host_key = ip
+    if host_key in owners and owners[host_key] != normalize_ip(ip):
+        host_key = f"{host_key} ({ip})"
+    owners[host_key] = normalize_ip(ip)
+    return host_key
 
 
 # =============================================================================
@@ -106,6 +194,11 @@ def build_nmap_targets(recon_data: dict, settings: dict) -> Tuple[List[str], str
     ip_list = sorted(unique_ips)
     port_string = ",".join(str(p) for p in sorted(all_ports))
 
+    # The port scan's map can carry addresses a passive source added, so the
+    # RoE IP and CIDR exclusions are applied here too.
+    from recon.helpers.target_admission import admit_ip_map
+    ip_list, ip_to_hostnames, _ = admit_ip_map(settings, recon_data, ip_list, ip_to_hostnames,
+                                               module="nmap")
     return ip_list, port_string, ip_to_hostnames
 
 
@@ -113,7 +206,14 @@ def build_nmap_targets(recon_data: dict, settings: dict) -> Tuple[List[str], str
 # Command Builder
 # =============================================================================
 
-def build_nmap_command(target_ip: str, ports: str, output_file: str, settings: dict) -> List[str]:
+#: The vuln scripts, less the one that follows a redirect to any host:
+#: http-cross-domain-policy passes http.get a redirect_ok of its own (three
+#: hops, no host rule). Every other vuln script keeps http.lua's default rule.
+NSE_SCRIPTS_SAME_HOST = "vuln and not http-cross-domain-policy"
+
+
+def build_nmap_command(target_ip: str, ports: str, output_file: str, settings: dict,
+                       roe_exclusions: Optional[bool] = None) -> List[str]:
     """
     Build nmap CLI command for a single target IP.
 
@@ -122,10 +222,18 @@ def build_nmap_command(target_ip: str, ports: str, output_file: str, settings: d
         ports: Comma-separated port list (e.g. '21,22,80,3306')
         output_file: Path for XML output (-oX)
         settings: Settings dictionary
+        roe_exclusions: the Rules of Engagement exclude hosts (default: from
+            ``settings``). The NSE http scripts then follow a redirect only on
+            the target address, as in IP mode: an admitted address's 302 can
+            name an excluded host (R-2).
 
     Returns:
         List of command arguments
     """
+    if roe_exclusions is None:
+        from recon.helpers.target_admission import admission_context
+        roe_exclusions = bool(admission_context(settings).excluded)
+    same_host = bool(settings.get('IP_MODE')) or roe_exclusions
     VERSION_DETECTION = settings.get('NMAP_VERSION_DETECTION', True)
     SCRIPT_SCAN = settings.get('NMAP_SCRIPT_SCAN', True)
     TIMING = settings.get('NMAP_TIMING_TEMPLATE', 'T3')
@@ -139,7 +247,7 @@ def build_nmap_command(target_ip: str, ports: str, output_file: str, settings: d
 
     # NSE vulnerability scripts
     if SCRIPT_SCAN:
-        cmd.extend(["--script", "vuln"])
+        cmd.extend(["--script", NSE_SCRIPTS_SAME_HOST if same_host else "vuln"])
 
     # XML output
     cmd.extend(["-oX", output_file])
@@ -164,6 +272,32 @@ def build_nmap_command(target_ip: str, ports: str, output_file: str, settings: d
             timeout_str = f"{timeout_str}s"
         cmd.extend(["--host-timeout", timeout_str])
 
+    # The RoE ceiling as nmap's packet rate; the timing template alone does not
+    # bound it. nmap applies --max-rate to its port and host-discovery probes,
+    # not to the -sV or NSE traffic that follows them.
+    from recon.helpers.request_pacer import ceiling_rps
+    ceiling = ceiling_rps(settings)
+    if ceiling:
+        cmd.extend(["--max-rate", f"{ceiling:g}"])
+
+    # IP mode asks nothing about names unless its hostname mode records them,
+    # and then only through the hostnames hook: without -n nmap sends a PTR
+    # query for every target that answers. Its hostnames are not parsed.
+    # Under RoE exclusions -n is what keeps NSE on the address: http.lua lets a
+    # redirect reach any host in the domain of the target's PTR name, and only
+    # with no name does it allow nothing but the same IP (nmap 7.93; --exclude
+    # does not bind NSE).
+    if same_host:
+        cmd.append("-n")
+
+    # Without -6 nmap skips an IPv6 target ("you have to use the -6 option"),
+    # still exits 0 and lists it status="skipped", so it was never scanned.
+    try:
+        if ipaddress.ip_address(str(target_ip).strip()).version == 6:
+            cmd.append("-6")
+    except ValueError:
+        pass
+
     # Target IP
     cmd.append(target_ip)
 
@@ -179,7 +313,8 @@ def parse_nmap_xml(xml_path: str, ip_to_hostnames: Dict[str, List[str]], setting
     Parse Nmap XML output using xml.etree.ElementTree.
 
     Extracts host IP, port number, protocol, state, service product/version/cpe,
-    and NSE script results including CVE extraction.
+    and NSE script results including CVE extraction. A <hostscript> result is a
+    finding with ``host_level: True`` on port 0.
 
     Args:
         xml_path: Path to Nmap XML output file
@@ -217,6 +352,28 @@ def parse_nmap_xml(xml_path: str, ip_to_hostnames: Dict[str, List[str]], setting
     nmap_version = root.attrib.get("scanner", "nmap")
     nmap_version = root.attrib.get("version", nmap_version)
 
+    def _nse_vuln(script_id: str, script_output: str, ip: str, port_num: int):
+        """The finding one NSE script reported, or None when it reported none."""
+        output_upper = script_output.upper()
+        if "NOT VULNERABLE" in output_upper:
+            return None
+        if "LIKELY VULNERABLE" in output_upper:
+            vuln_state = "LIKELY VULNERABLE"
+        elif "VULNERABLE" in output_upper:
+            vuln_state = "VULNERABLE"
+        else:
+            return None
+        cves = re.findall(r'CVE-\d{4}-\d+', script_output)
+        return {
+            "host": ip,
+            "ip": ip,
+            "port": port_num,
+            "script_id": script_id,
+            "state": vuln_state,
+            "output": script_output.strip(),
+            "cve": cves[0] if cves else "",
+        }
+
     # Process each host
     for host_elem in root.findall("host"):
         # Get IP address
@@ -240,6 +397,19 @@ def parse_nmap_xml(xml_path: str, ip_to_hostnames: Dict[str, List[str]], setting
 
         ports_list: List[int] = []
         port_details: List[Dict] = []
+
+        # Host-rule scripts (smb-vuln-ms17-010 and the other SMB checks of the
+        # vuln category) report under <hostscript>, about the host and not one
+        # port, so they are read before a host without <ports> is skipped.
+        # Port 0 is their port key: the writer MERGEs on a non-null port_number.
+        hostscript_elem = host_elem.find("hostscript")
+        for script_elem in (hostscript_elem.findall("script")
+                            if hostscript_elem is not None else []):
+            script_id = script_elem.get("id", "")
+            vuln = _nse_vuln(script_id, script_elem.get("output", ""), ip, 0) if script_id else None
+            if vuln:
+                vuln["host_level"] = True
+                nse_vulns.append(vuln)
 
         # Process ports
         ports_elem = host_elem.find("ports")
@@ -308,6 +478,7 @@ def parse_nmap_xml(xml_path: str, ip_to_hostnames: Dict[str, List[str]], setting
                     "version": version,
                     "port": port_num,
                     "host": primary_hostname,
+                    "ip": ip,
                     "cpe": cpe,
                 })
 
@@ -318,30 +489,9 @@ def parse_nmap_xml(xml_path: str, ip_to_hostnames: Dict[str, List[str]], setting
 
                 if script_id:
                     port_detail["scripts"][script_id] = script_output
-
-                    # Extract vulnerability info from NSE output
-                    vuln_state = ""
-                    output_upper = script_output.upper()
-                    if "NOT VULNERABLE" in output_upper:
-                        continue  # skip non-vulnerable findings
-                    elif "LIKELY VULNERABLE" in output_upper:
-                        vuln_state = "LIKELY VULNERABLE"
-                    elif "VULNERABLE" in output_upper:
-                        vuln_state = "VULNERABLE"
-
-                    if vuln_state:
-                        # Extract CVE IDs
-                        cves = re.findall(r'CVE-\d{4}-\d+', script_output)
-                        cve_str = cves[0] if cves else ""
-
-                        nse_vulns.append({
-                            "host": ip,
-                            "port": port_num,
-                            "script_id": script_id,
-                            "state": vuln_state,
-                            "output": script_output.strip(),
-                            "cve": cve_str,
-                        })
+                    vuln = _nse_vuln(script_id, script_output, ip, port_num)
+                    if vuln:
+                        nse_vulns.append(vuln)
 
             port_details.append(port_detail)
 
@@ -419,11 +569,17 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
 
     if not is_nmap_installed():
         print("[!][Nmap] Binary not found. Ensure nmap is installed.")
+        _keep_every_nse_finding("nmap binary not found")
         return recon_data
 
-    # Check that port_scan data exists
+    # No port_scan section means the port scan failed or never ran, so nothing
+    # was re-checked. One with no IPs is a port scan that found nothing open.
     port_scan = recon_data.get("port_scan", {})
-    if not port_scan or not port_scan.get("by_ip"):
+    if not port_scan:
+        print("[!][Nmap] No port_scan data found -- run port scanners first")
+        _keep_every_nse_finding("no port scan data")
+        return recon_data
+    if not port_scan.get("by_ip"):
         print("[!][Nmap] No port_scan data found -- run port scanners first")
         return recon_data
 
@@ -446,21 +602,42 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
     print(f"[*][Nmap] Timing: {NMAP_TIMING}")
     print(f"[*][Nmap] Host timeout: {NMAP_HOST_TIMEOUT}")
 
-    nmap_parallelism = (settings or {}).get('NMAP_PARALLELISM', 2)
-    print(f"[*][Nmap] Parallelism: {nmap_parallelism} concurrent IPs")
+    nmap_parallelism = (settings or {}).get('NMAP_PARALLELISM', 5)
+    # Each nmap process gets the whole RoE ceiling as its --max-rate, so two at
+    # once would double it (D3): one IP at a time under a ceiling.
+    from recon.helpers.request_pacer import ceiling_rps
+    if ceiling_rps(settings):
+        nmap_parallelism = 1
+        print("[*][Nmap] Parallelism: 1 IP at a time under the RoE ceiling")
+    else:
+        print(f"[*][Nmap] Parallelism: {nmap_parallelism} concurrent IPs")
+
+    # A partial run's RoE can come in the recon dict (metadata.roe) only.
+    from recon.helpers.target_admission import admission_context
+    roe_exclusions = bool(admission_context(settings, recon_data).excluded)
+    if roe_exclusions and NMAP_SCRIPT_SCAN:
+        print("[*][Nmap] NSE redirects kept on the target address (-n, no http-cross-domain-policy): "
+              "RoE exclusions are in force")
 
     scan_id = uuid.uuid4().hex[:12]
     scan_temp_dir = Path(f"/tmp/redamon/.nmap_scan_{scan_id}")
     scan_temp_dir.mkdir(parents=True, exist_ok=True)
 
     def _scan_single_ip(target_ip, idx, total, port_string, nmap_timeout, output_dir):
-        """Scan a single IP with nmap and return parsed results."""
+        """Scan a single IP with nmap and return parsed results.
+
+        None when nmap failed outright; otherwise a tuple whose last item says
+        whether the IP was scanned to completion.
+        """
         xml_output = str(output_dir / f"nmap_{idx}_{target_ip.replace(':', '_')}.xml")
 
-        cmd = build_nmap_command(target_ip, port_string, xml_output, settings)
+        cmd = build_nmap_command(target_ip, port_string, xml_output, settings,
+                                 roe_exclusions=roe_exclusions)
 
         print(f"[*][Nmap] Scanning {target_ip} ({idx}/{total})...")
 
+        from recon.helpers import tool_log
+        started = datetime.now()
         try:
             process = subprocess.Popen(
                 cmd,
@@ -469,11 +646,14 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 text=True,
             )
 
-            _, stderr = process.communicate(timeout=nmap_timeout)
+            stdout, stderr = process.communicate(timeout=nmap_timeout)
+            tool_log.record("nmap", cmd, rc=process.returncode,
+                            duration_s=(datetime.now() - started).total_seconds(),
+                            stdout=stdout, stderr=stderr, files=[xml_output])
 
             if process.returncode != 0 and not Path(xml_output).exists():
                 print(f"[!][Nmap] Scan failed for {target_ip}: {(stderr or '')[:200]}")
-                return [], [], ""
+                return None
 
         except subprocess.TimeoutExpired:
             print(f"[!][Nmap] Scan timed out for {target_ip} after {nmap_timeout}s -- killing")
@@ -482,10 +662,13 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 process.wait(timeout=10)
             except Exception:
                 pass
-            return [], [], ""
+            tool_log.record("nmap", cmd, rc=None,
+                            duration_s=(datetime.now() - started).total_seconds(),
+                            stdout=None, stderr=None, timed_out=True, files=[xml_output])
+            return None
         except Exception as e:
             print(f"[!][Nmap] Error scanning {target_ip}: {e}")
-            return [], [], ""
+            return None
 
         # Parse XML results for this target
         parsed = parse_nmap_xml(xml_output, ip_to_hostnames, settings=settings)
@@ -495,7 +678,13 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
         vulns = parsed.get("nse_vulns", [])
         version = parsed.get("nmap_version", "")
 
-        return hosts, services, vulns, version, " ".join(cmd)
+        scanned = (_HOST_TIMEOUT_MARKER not in (stdout or "")
+                   and nmap_scanned_ip(xml_output, target_ip))
+        if not scanned:
+            print(f"[!][Nmap] {target_ip} was not scanned to completion (host timeout, "
+                  f"host down or unreadable output) -- its previous NSE findings are kept")
+
+        return hosts, services, vulns, version, " ".join(cmd), scanned
 
     try:
         # Aggregate results across all target IPs
@@ -507,6 +696,7 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
 
         start_time = datetime.now()
 
+        results_by_ip: Dict = {}
         max_workers = min(nmap_parallelism, len(ip_list))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
@@ -519,35 +709,40 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             for future in as_completed(futures):
                 ip = futures[future]
                 try:
-                    result = future.result()
-                    if len(result) == 3:
-                        # Error path returns 3-tuple
-                        continue
-                    hosts, services, vulns, version, cmd_str = result
-
-                    if not full_command and cmd_str:
-                        full_command = cmd_str
-                    if not nmap_version and version:
-                        nmap_version = version
-
-                    # Merge host results
-                    for host_key, host_data in hosts:
-                        if host_key in merged_by_host:
-                            existing_ports = set(merged_by_host[host_key]["ports"])
-                            for pd in host_data.get("port_details", []):
-                                if pd["port"] not in existing_ports:
-                                    merged_by_host[host_key]["ports"].append(pd["port"])
-                                    merged_by_host[host_key]["port_details"].append(pd)
-                                    existing_ports.add(pd["port"])
-                            merged_by_host[host_key]["ports"].sort()
-                            merged_by_host[host_key]["port_details"].sort(key=lambda x: x["port"])
-                        else:
-                            merged_by_host[host_key] = host_data
-
-                    merged_services.extend(services)
-                    merged_vulns.extend(vulns)
+                    results_by_ip[ip] = future.result()
                 except Exception as e:
                     print(f"[!][Nmap] Error scanning {ip}: {e}")
+                    results_by_ip[ip] = None
+
+        # Merged in scan order, not completion order, so which IP keeps a
+        # shared hostname as its key does not depend on thread timing.
+        unscanned_ips = {ip for ip, result in results_by_ip.items()
+                         if result is None or not result[-1]}
+        preferred = {h: normalize_ip(d.get("ip"))
+                     for h, d in (port_scan.get("by_host") or {}).items() if isinstance(d, dict)}
+        contenders: Dict[str, List[str]] = {}
+        for ip in ip_list:
+            result = results_by_ip.get(ip)
+            for host_key, _ in (result[0] if result else []):
+                contenders.setdefault(host_key, []).append(normalize_ip(ip))
+        owners: Dict[str, str] = {}
+
+        for ip in ip_list:
+            result = results_by_ip.get(ip)
+            if result is None:
+                continue
+            hosts, services, vulns, version, cmd_str, _ = result
+
+            if not full_command and cmd_str:
+                full_command = cmd_str
+            if not nmap_version and version:
+                nmap_version = version
+
+            for host_key, host_data in hosts:
+                merged_by_host[_merge_key(host_key, ip, owners, preferred, contenders)] = host_data
+
+            merged_services.extend(services)
+            merged_vulns.extend(vulns)
 
         end_time = datetime.now()
         duration = (end_time - start_time).total_seconds()
@@ -596,6 +791,9 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 cve_tag = f" ({vuln['cve']})" if vuln.get("cve") else ""
                 print(f"[+][Nmap] VULN: {vuln['script_id']} on {vuln['host']}:{vuln['port']}{cve_tag}")
 
+        if unscanned_ips:
+            _keep_nse_findings_on(unscanned_ips, nmap_results)
+
         recon_data["nmap_scan"] = nmap_results
 
         if output_file:
@@ -607,6 +805,7 @@ def run_nmap_scan(recon_data: dict, output_file: Path = None, settings: dict = N
 
     except Exception as e:
         print(f"[!][Nmap] Error during scan: {e}")
+        _keep_every_nse_finding("the nmap scan failed")
         return recon_data
     finally:
         try:

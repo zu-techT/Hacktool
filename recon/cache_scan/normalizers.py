@@ -17,7 +17,7 @@ def build_finding(vector: dict, confirmation: dict, confidence: float,
         "technique": vector.get("technique", "unknown"),
         "vector_type": vector.get("vector_type", "header"),
         "cache_header": vector["vector_name"] if vector.get("vector_type") == "header" else "",
-        "cache_param": vector["vector_name"] if vector.get("vector_type") == "param" else "",
+        "cache_param": vector["vector_name"] if vector.get("vector_type") in ("param", "fat_get", "path_param") else "",
         "impact": impact,
         "confidence": round(confidence, 3),
         "confidence_tier": tier,
@@ -37,6 +37,12 @@ def build_finding(vector: dict, confirmation: dict, confidence: float,
             "curl_verify": ev.get("curl_verify", ""),
             "canary": ev.get("canary", ""),
             "differential_change": ev.get("differential_change", ""),
+            # What the confirmation itself observed. cache_signals above come from the
+            # oracle's warm-up probes and say nothing about this vector's clean read.
+            "clean_cache_state": ev.get("clean_cache_state", ""),
+            "baseline_stable": ev.get("baseline_stable"),
+            "control_check": ev.get("control_check", ""),
+            "xss_context": ev.get("xss_context", ""),
         },
     }
 

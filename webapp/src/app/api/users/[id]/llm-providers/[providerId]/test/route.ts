@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from 'next/server'
 import { agentFetch, AgentUnreachableError } from '@/lib/agentFetch'
 import { requireUserAccess } from '@/lib/session'
 import prisma from '@/lib/prisma'
+import { isJevProvider, jevPinnedConfig, type JevProviderType } from '@/lib/llmProviderKinds'
+import { internalError, readUpstreamBody, upstreamFailure } from '@/lib/routeErrors'
+import { llmProviderSecretReentry, secretReentryResponse } from '@/lib/authz/secretEndpointRebind'
+import { restoreMaskedHeaders } from '@/lib/llmProviderMask'
+import { requireSelfPermission } from '@/lib/authz/selfService'
 
 interface RouteParams {
   params: Promise<{ id: string; providerId: string }>
@@ -38,8 +43,10 @@ function hopBudgetMs(configuredSeconds: unknown): number {
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, providerId } = await params
-    const __denied = await requireUserAccess(request, id)
+    const __denied = await requireUserAccess(request, id, { mode: 'write' })
     if (__denied) return __denied
+    const selfRefused = await requireSelfPermission(request, id, 'self:llm_providers')
+    if (selfRefused) return selfRefused
     const body = await request.json()
 
     let config: Record<string, unknown>
@@ -62,14 +69,37 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       }
       const isMasked = (v: unknown) => typeof v === 'string' && v.startsWith('••••')
       const SECRET_FIELDS = new Set(['apiKey', 'awsAccessKeyId', 'awsSecretKey', 'awsBearerToken'])
+      // The stored type decides where the stored key may go. For a Jev row the
+      // body can never redirect the token; for any other row it can never turn
+      // the key into a Jev test.
+      const LOCKED_FOR_JEV = new Set(['providerType', 'baseUrl', 'defaultHeaders', 'modelIdentifier'])
+      const storedIsJev = isJevProvider(provider)
+      if (body.providerType !== undefined && body.providerType !== provider.providerType
+        && (storedIsJev || isJevProvider({ providerType: body.providerType }))) {
+        return NextResponse.json({ success: false, error: 'The backend of a Jev provider cannot be changed' }, { status: 400 })
+      }
+      // The stored key is tested against the stored endpoint only: an edited base
+      // URL or type needs the key typed again (HD-24), or a test would deliver it
+      // to the new address.
+      if (!storedIsJev) {
+        const reentry = llmProviderSecretReentry(provider, body)
+        if (reentry) return secretReentryResponse(reentry, { success: false })
+      }
       config = { ...(provider as unknown as Record<string, unknown>) }
       for (const [key, value] of Object.entries(body)) {
         if (SECRET_FIELDS.has(key) && isMasked(value)) {
           // Keep DB value - user did not retype the secret
           continue
         }
-        config[key] = value
+        if (storedIsJev && LOCKED_FOR_JEV.has(key)) continue
+        // Header values come back masked like the key; the masked ones keep the stored value.
+        config[key] = key === 'defaultHeaders' ? restoreMaskedHeaders(value, provider.defaultHeaders) : value
       }
+    }
+
+    // Saved or unsaved, a Jev test always runs against the backend's pinned transport.
+    if (isJevProvider({ providerType: String(config.providerType) })) {
+      config = { ...config, ...jevPinnedConfig(config.providerType as JevProviderType) }
     }
 
     // Proxy to agent test endpoint. The AGENT does the live call to the
@@ -85,8 +115,20 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       { timeoutMs: hopBudgetMs(config.timeout) },
     )
 
-    const result = await agentResp.json()
-    return NextResponse.json(result, { status: agentResp.status })
+    // A test the agent ran answers `{success, error}` (200, or 400 when the
+    // provider refused), and is passed through as is. Any other body is the agent
+    // itself failing (FastAPI `{detail}` on a bad key or body, a plain-text 500);
+    // its text can quote an exception, so only its status and code go out.
+    const answered = await readUpstreamBody(agentResp)
+    if (answered.json && typeof answered.json.success === 'boolean') {
+      return NextResponse.json(answered.json, { status: agentResp.status })
+    }
+    return NextResponse.json({
+      success: false,
+      error: 'The agent could not test this provider',
+      code: answered.code ?? 'agent_error',
+      upstreamStatus: agentResp.status,
+    }, { status: 502 })
   } catch (error) {
     // The agent being down is an infrastructure outage, not a bad provider
     // config. Returning the raw `TypeError: fetch failed` here is what made
@@ -96,15 +138,9 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       // container logs would otherwise get the same bare 'TypeError: fetch
       // failed' stack that made #184 unreadable in the first place.
       console.error('LLM provider test: agent unreachable:', error.message, error.cause_)
-      return NextResponse.json(
-        { success: false, error: error.message },
-        { status: 503 }
-      )
+      const failure = upstreamFailure('agent', error.cause_, error.message)
+      return NextResponse.json({ success: false, ...failure.body }, { status: failure.status })
     }
-    console.error('Failed to test LLM provider:', error)
-    return NextResponse.json(
-      { success: false, error: String(error) },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to test LLM provider', { extra: { success: false } })
   }
 }

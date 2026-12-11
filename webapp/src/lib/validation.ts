@@ -1,3 +1,9 @@
+import { INVALID_REASON_TEXT, groupHostsByScanRoot } from './domainBatch'
+import { resolveScopeGroups } from './scopeGroups'
+import { REGEX_GITHUB_ORG } from '@/lib/reconSettings/validators'
+import { roeExclusionProblem } from '@/lib/roeScope'
+import { SANDBOX_ADDRESS_POOL, inSandboxAddressPool } from '@/lib/ip-target-utils'
+
 // === IP / Network ===
 export const REGEX_IPV4 = /^((25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(25[0-5]|2[0-4]\d|[01]?\d\d?)$/
 export const REGEX_IPV6 = /^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$/
@@ -15,7 +21,8 @@ export function isValidIpOrCidr(value: string): boolean {
 
 // === Domain / Subdomain ===
 export const REGEX_DOMAIN = /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/
-export const REGEX_SUBDOMAIN_PREFIX = /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/
+// One label or several (`eu.api`): a single-domain prefix may name a host at any depth.
+export const REGEX_SUBDOMAIN_PREFIX = /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/
 
 export function isValidDomain(value: string): boolean {
   return REGEX_DOMAIN.test(value.trim())
@@ -56,7 +63,8 @@ export function isValidHeaderList(headers: string[]): boolean {
 // === GitHub ===
 export const REGEX_GITHUB_TOKEN = /^(ghp_[a-zA-Z0-9]{36,}|github_pat_[a-zA-Z0-9_]{82,})$/
 export const REGEX_GITHUB_REPO = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/
-export const REGEX_GITHUB_ORG = /^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$/
+// The server's recon-settings validator owns the rule; the form checks with the same one.
+export { REGEX_GITHUB_ORG }
 export const REGEX_GIT_BRANCH = /^[a-zA-Z0-9._\/-]+$/
 
 // === URL Paths ===
@@ -75,6 +83,11 @@ export const VALID_HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEA
 // === Validation result ===
 export interface ValidationError { field: string; message: string }
 
+/** Why a target inside the per-user Kali sandboxes' pool is refused, the same words on the form and the server. */
+export function sandboxPoolMessage(entry: string): string {
+  return `${entry.trim()} is inside ${SANDBOX_ADDRESS_POOL}, RedAmon's own Kali sandbox network: it is never a scan target`
+}
+
 export function validateProjectForm(data: Record<string, unknown>): ValidationError[] {
   const errors: ValidationError[] = []
   const ipMode = data.ipMode as boolean
@@ -88,18 +101,31 @@ export function validateProjectForm(data: Record<string, unknown>): ValidationEr
     if (nonEmpty.length === 0) {
       errors.push({ field: 'domainBatchHosts', message: 'At least one hostname is required in Domain batch mode' })
     }
-    for (const host of nonEmpty) {
-      if (!isValidDomain(host.trim())) {
-        errors.push({ field: 'domainBatchHosts', message: `Invalid hostname: ${host.trim()}` })
-      }
+    // The SAME grouping the preview and every write path run, so this check and
+    // validateDomainBatch() can never disagree about an entry.
+    for (const { entry, reason } of groupHostsByScanRoot(nonEmpty).invalid) {
+      errors.push({ field: 'domainBatchHosts', message: `${entry}: ${INVALID_REASON_TEXT[reason]}` })
     }
   }
 
-  // Target domain (required when not IP mode)
+  // Target domain or hostname (required when not IP mode), and its prefixes:
+  // judged by the derivation the server stores, so a public suffix or an IP
+  // literal is refused here as it is on save.
   if (!ipMode && !domainBatchMode) {
     const domain = (data.targetDomain as string || '').trim()
-    if (domain && !isValidDomain(domain)) {
-      errors.push({ field: 'targetDomain', message: 'Invalid domain format (e.g., example.com)' })
+    const prefixes = (data.subdomainList as string[]) || []
+    if (domain && !isValidDomain(domain.replace(/^\*\.?/, ''))) {
+      errors.push({ field: 'targetDomain', message: 'Invalid domain format (e.g., example.com or api.example.com)' })
+    } else if (domain) {
+      for (const { entry, reason } of resolveScopeGroups({ targetDomain: domain, subdomainList: prefixes }).invalid) {
+        if (reason === 'public_suffix') {
+          errors.push({ field: 'targetDomain', message: `${entry} is a public suffix; enter a domain under it` })
+        } else if (reason === 'ip_literal') {
+          errors.push({ field: 'targetDomain', message: `${entry} is an IP address: use IP mode` })
+        } else {
+          errors.push({ field: 'subdomainList', message: `Invalid subdomain prefix: ${entry.replace(/\.$/, '')}` })
+        }
+      }
     }
   }
 
@@ -109,6 +135,8 @@ export function validateProjectForm(data: Record<string, unknown>): ValidationEr
     for (const ip of ips) {
       if (ip.trim() && !isValidIpOrCidr(ip)) {
         errors.push({ field: 'targetIps', message: `Invalid IP/CIDR: ${ip}. CIDR max /24 (256 hosts).` })
+      } else if (inSandboxAddressPool(ip)) {
+        errors.push({ field: 'targetIps', message: sandboxPoolMessage(ip) })
       }
     }
     if (ips.filter(ip => ip.trim()).length === 0) {
@@ -116,12 +144,14 @@ export function validateProjectForm(data: Record<string, unknown>): ValidationEr
     }
   }
 
-  // Subdomain prefixes
-  const subdomainList = data.subdomainList as string[] || []
-  for (const sub of subdomainList) {
-    const clean = sub.replace(/\.$/, '')
-    if (clean && !isValidSubdomainPrefix(clean)) {
-      errors.push({ field: 'subdomainList', message: `Invalid subdomain prefix: ${clean}` })
+  // Subdomain prefixes (single-domain mode is judged with its target above)
+  if (ipMode || domainBatchMode) {
+    const subdomainList = data.subdomainList as string[] || []
+    for (const sub of subdomainList) {
+      const clean = sub.replace(/\.$/, '')
+      if (clean && !isValidSubdomainPrefix(clean)) {
+        errors.push({ field: 'subdomainList', message: `Invalid subdomain prefix: ${clean}` })
+      }
     }
   }
 
@@ -247,13 +277,13 @@ export function validateProjectForm(data: Record<string, unknown>): ValidationEr
     }
   }
 
-  // RoE excluded hosts
-  const roeExcluded = data.roeExcludedHosts as string[] || []
-  for (const host of roeExcluded) {
-    if (host.trim() && !isValidIpOrCidr(host) && !isValidDomain(host)) {
-      errors.push({ field: 'roeExcludedHosts', message: `Invalid excluded host: ${host}. Must be IP, CIDR, or domain.` })
-    }
-  }
+  // The registry validator's rule, so the form accepts every entry MCP, a preset
+  // or the RoE parser can store (paths, `*.domain`) and refuses the same ones.
+  const roeExcluded = (data.roeExcludedHosts as unknown[]) || []
+  roeExcluded.forEach((host, i) => {
+    const problem = roeExclusionProblem(host)
+    if (problem) errors.push({ field: 'roeExcludedHosts', message: `Excluded host ${i + 1} ${problem}` })
+  })
 
   // RoE engagement dates
   const roeStart = data.roeEngagementStartDate as string

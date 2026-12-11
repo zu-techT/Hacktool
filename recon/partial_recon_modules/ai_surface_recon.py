@@ -20,9 +20,11 @@ from urllib.parse import urlparse
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from recon.partial_recon_modules.graph_builders import declared_only, graph_url_scope, quarantined, url_host
+from recon.partial_recon_modules.helpers import ip_mode_recon, partial_settings, scope_roots
+
 
 def run_ai_surface_recon(config: dict) -> None:
-    from recon.project_settings import get_settings
     from recon.main_recon_modules.ai_surface_recon import (
         run_ai_surface_recon as run_full,
     )
@@ -39,35 +41,46 @@ def run_ai_surface_recon(config: dict) -> None:
     print(f"[*][AISurfaceRecon] Project: {project_id}")
     print(f"{'=' * 50}\n")
 
-    settings = get_settings()
+    settings = partial_settings(config)
     settings["AI_SURFACE_RECON_ENABLED"] = True  # operator explicitly asked
 
+    roots = scope_roots(config)
     client = Neo4jClient()
-    recon_data: dict = {
-        "domain": config.get("domain", ""),
+    recon_data: dict = ip_mode_recon({
+        "domain": roots[0] if roots else "",
+        "domains": roots,
         "metadata": {"project_id": project_id},
         "resource_enum": {"by_base_url": {}},
         "http_probe": {"by_url": {}},
         "port_scan": {"by_host": {}},
-    }
+    }, settings)
     by_base = recon_data["resource_enum"]["by_base_url"]
 
     with client.driver.session() as session:
+        # AI surfaces are read project-wide; skip those on a host this run does
+        # not cover (a root dropped from the batch, or left unticked).
+        keep = graph_url_scope(session, user_id, project_id, roots,
+                               config.get("domain_groups"), apex_filter=False)
+
         # AI-tagged endpoints (the §3a candidate set)
         ep_rows = session.run(
             """
             MATCH (b:BaseURL {user_id:$u, project_id:$p})-[:HAS_ENDPOINT]->(e:Endpoint)
-            WHERE (e.ai_interface_type IS NOT NULL AND e.ai_interface_type <> 'non-llm')
-               OR e.is_ai_framework_detected = true
+            WHERE ((e.ai_interface_type IS NOT NULL AND e.ai_interface_type <> 'non-llm')
+               OR e.is_ai_framework_detected = true)
+              AND NOT """ + quarantined("e") + """
             RETURN b.url AS base_url, e.path AS path,
                    coalesce(e.method,'GET') AS method,
                    e.ai_interface_type AS iface,
-                   coalesce(e.is_ai_framework_detected,false) AS ai_fw
+                   coalesce(e.is_ai_framework_detected,false) AS ai_fw,
+                   """ + declared_only("e") + """ AS declared_only
             """,
             u=user_id, p=project_id,
         )
         ep_total = 0
         for row in ep_rows:
+            if row["base_url"] and not keep(url_host(row["base_url"])):
+                continue
             ep_total += 1
             base = row["base_url"] or "unknown"
             path = row["path"] or "/"
@@ -75,6 +88,9 @@ def run_ai_surface_recon(config: dict) -> None:
             ep = bd["endpoints"].setdefault(path, {"methods": [], "parameters": {}})
             if row["method"] not in ep["methods"]:
                 ep["methods"].append(row["method"])
+            # A path is declared-only while every node read for it is: the
+            # chat-shape POST probe skips it (D15).
+            ep["declared_only"] = ep.get("declared_only", True) and bool(row["declared_only"])
             if row["iface"]:
                 ep["ai_interface_type"] = row["iface"]
             # populate http_probe AI flag so the host gate + static fallback fire
@@ -93,37 +109,37 @@ def run_ai_surface_recon(config: dict) -> None:
         )
         for row in host_rows:
             base = row["base_url"]
-            if base:
+            if base and keep(url_host(base)):
                 recon_data["http_probe"]["by_url"][base + "/"] = {
                     "is_ai_framework_detected": True}
 
-        # Open ports per IP. run_full's _confirm_vector_dbs filters these to AI
-        # vector-DB ports via the port catalogue and confirms with a benign read
-        # — the same catalogue-based confirmation the full pipeline performs over
-        # port_scan.by_host (which likewise contains all scanned ports).
-        vdb_rows = session.run(
+        # Addresses with ports, minus the ones the run's RoE excludes.
+        ip_rows = session.run(
             """
-            MATCH (ip:IP {user_id:$u, project_id:$p})-[:HAS_PORT]->(p:Port)
-            RETURN DISTINCT ip.address AS ip, p.number AS port
+            MATCH (ip:IP {user_id:$u, project_id:$p})-[:HAS_PORT]->(:Port)
+            RETURN DISTINCT ip.address AS ip
             """,
             u=user_id, p=project_id,
         )
-        for row in vdb_rows:
-            ip = row["ip"]
-            port = row["port"]
-            if ip is None or port is None:
-                continue
-            host = ip
-            rec = recon_data["port_scan"]["by_host"].setdefault(
-                host, {"ip": ip, "ports": []})
-            if port not in rec["ports"]:
-                rec["ports"].append(port)
+        port_ips = sorted({row["ip"] for row in ip_rows if row["ip"] and keep(row["ip"])})
+    # IP mode: the vector-DB reads go to target addresses only. The graph can
+    # hold a port on an address no target list names (B-01's forward answer).
+    from recon.helpers.target_admission import clamp_to_targets
+    port_ips = clamp_to_targets(recon_data, port_ips)
 
     print(f"[*][AISurfaceRecon] Loaded {ep_total} AI-tagged endpoint(s) from graph")
     if ep_total == 0 and not recon_data["http_probe"]["by_url"]:
         print("[-][AISurfaceRecon] No AI surfaces in graph — nothing to probe")
         client.close()
         return
+
+    # run_full's _confirm_vector_dbs sends a read to every vector-DB port in
+    # port_scan.by_host, which in the full pipeline holds what its own active
+    # scan found. A port only a passive source reported (Shodan, Uncover...)
+    # is a third party's crawl, often of an address outside the engagement.
+    active_ports = client.active_open_ports(user_id, project_id, port_ips) if port_ips else {}
+    for ip, ports in active_ports.items():
+        recon_data["port_scan"]["by_host"][ip] = {"ip": ip, "ports": sorted(ports)}
 
     # Reuse the exact same runner as the full pipeline.
     recon_data = run_full(recon_data, output_file=None, settings=settings)

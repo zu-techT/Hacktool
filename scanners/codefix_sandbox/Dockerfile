@@ -13,11 +13,21 @@
 # via `docker exec` from the orchestrator (which holds the real docker socket).
 # It simply stays alive (`sleep infinity`) so it can be exec'd into.
 
-FROM node:20-bookworm-slim
+FROM node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
 
-# Common build toolchains. Keep this list in sync with the stacks CodeFix is
-# expected to build. Builds needing a toolchain not installed here will fail
-# (documented limitation) — extend this layer to add coverage.
+# Debian packages come from snapshot.debian.org at a fixed instant, so a rebuild
+# installs the same versions as the build that was tested (versions/pins.json).
+# The snapshot must be no older than the base image.
+ARG DEBIAN_SNAPSHOT=20261210T000000Z
+RUN sed -i -e "s|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}|" \
+           -e "s|http://deb.debian.org/debian|http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}|" \
+        /etc/apt/sources.list.d/debian.sources \
+    && printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99redamon-snapshot
+
+# Common build toolchains. Builds needing a toolchain not installed here will
+# fail (documented limitation): extend this layer to add coverage. The CodeFix
+# prompt never names a tool itself; it lists what /etc/codefix/runtimes (below)
+# says this image has.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
         python3-pip \
@@ -47,6 +57,21 @@ RUN git config --system --add safe.directory '*'
 # NOT set at spawn time because it is incompatible with some hosts (snap Docker +
 # AppArmor block execve for non-root users when no_new_privs is set).
 RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
+
+# The tools this image really has, each with the version it reported, which the
+# CodeFix agent reads at the start of a run and lists in its prompt. Built after
+# every layer that installs a tool, so the list is true by construction. The
+# build fails on an image without node, python3 or git: CodeFix cannot build
+# anything there.
+COPY scanners/codefix_sandbox/list_runtimes.sh /usr/local/lib/codefix/list_runtimes.sh
+RUN mkdir -p /etc/codefix \
+    && sh /usr/local/lib/codefix/list_runtimes.sh > /etc/codefix/runtimes \
+    && chmod 0644 /etc/codefix/runtimes \
+    && for tool in node python3 git; do \
+           cut -f1 /etc/codefix/runtimes | grep -qx "$tool" \
+               || { echo "codefix sandbox: $tool missing from /etc/codefix/runtimes" >&2; exit 1; }; \
+       done \
+    && cat /etc/codefix/runtimes
 
 # Package managers default their caches to $HOME; with a read-only rootfs those
 # writes fail, so point everything at the writable tmpfs mounted at /tmp.

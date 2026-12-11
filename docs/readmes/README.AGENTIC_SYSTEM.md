@@ -6,7 +6,7 @@
 
 RedAmon is an AI-driven penetration testing platform built on **Scatter-Gather ReAct (SG-ReAct)**, a hybrid architecture that combines the iterative ReAct reasoning loop with bounded parallel multi-agent decomposition. A root agent runs the engagement; when an objective decomposes into independent investigation angles, it deploys a *fireteam* of specialist sub-agents that work concurrently inside the same event loop and merge their findings back. The pattern delivers wall-clock parallelism without coordination chaos, predictable termination, auditable safety, and real-time operator control at every node of the graph.
 
-What makes RedAmon distinctive is not that it runs an LLM in a loop, every agentic pentester does that, but the *cognitive scaffolding* that surrounds the loop. A **Deep Think strategic pre-step** runs at moments of architectural significance (first iteration, phase transition, a tiered productivity-score threshold crossing, or the agent's own request for help), producing a structured situation / competing-hypotheses / vectors / approach / priority / risks analysis that anchors the next decisions; the schema *forces* the strategist to enumerate ≥2 candidate explanations with a concrete disambiguating probe for each, which is the anti-confirmation-bias mechanism that turns "a list of guesses" into "a science experiment". Deep Think carries a **cooldown** (suppresses re-fires until the agent has executed the previous plan, with critical-tier and state-growth-stall overrides) and a **Jaccard novelty check** (rejects a new plan that paraphrases a failing one, forcing the agent to articulate what specific parameter is changing or pivot to a strategy class not present in the previous plan).
+What defines RedAmon is the *cognitive scaffolding* that surrounds the LLM loop. A **Deep Think strategic pre-step** runs at moments of architectural significance (first iteration, phase transition, a tiered productivity-score threshold crossing, or the agent's own request for help), producing a structured situation / competing-hypotheses / vectors / approach / priority / risks analysis that anchors the next decisions; the schema *forces* the strategist to enumerate ≥2 candidate explanations with a concrete disambiguating probe for each, which is the anti-confirmation-bias mechanism that turns "a list of guesses" into "a science experiment". Deep Think carries a **cooldown** (suppresses re-fires until the agent has executed the previous plan, with critical-tier and state-growth-stall overrides) and a **Jaccard novelty check** (rejects a new plan that paraphrases a failing one, forcing the agent to articulate what specific parameter is changing or pivot to a strategy class not present in the previous plan).
 
 Looping is detected by a **continuous productivity score** that aggregates five observed signals into a single dimensionless number mapped to five tiers (green → yellow → orange → red → critical) with escalating prompt-level actions. The cleverest input is an **axis lock-in detector**: a per-tool-family extractor that reduces every expensive call to the semantic dimensions the agent is *holding constant* - `(target=/login, fixed_user=admin)` for a credential brute force, `(target=/FUZZ, fixed_filter=200,301)` for a directory fuzz - and records it in a session-long ledger. Three successive brute-force attempts against the same username collapse onto the same axis key even when the wordlists are different, so slow loops spread across many iterations still register as repetition. By the third unproductive attempt on the same axis the score crosses red and the orchestrator names the locked dial explicitly, demanding the agent change a different parameter rather than scale up the same losing attempt. Combined with an **orchestrator-owned state-growth signal** (resets to 0 when the engagement state actually grows, increments otherwise, completely independent of LLM self-report), the productivity layer cannot be fooled by an over-optimistic agent.
 
@@ -18,7 +18,7 @@ The engagement itself runs on a **14-node LangGraph state machine** with durable
 
 The **RedAmon Agentic System** is an AI-driven penetration testing platform that combines an autonomous reasoning agent with a deterministic recon pipeline, a structured attack-chain memory, and a controlled fan-out of specialist sub-agents. It is engineered around a single architectural pattern that we call **Scatter-Gather ReAct (SG-ReAct)**, a hybrid of the classical ReAct (Reasoning + Acting) loop with bounded parallel multi-agent decomposition. SG-ReAct is what allows RedAmon to scale to multi-hour engagements without losing predictability, safety, or the operator's ability to intervene at any moment.
 
-This document is the technical reference for that system. It describes every node, every state transition, every guardrail layer, every prompt-injection mechanism, and every persistence boundary. It is written for two audiences at once: engineers who need to extend or audit the codebase, and security leaders who need to understand *why* the architectural choices that follow are not interchangeable with those of the other AI pentesting tools on the market.
+This document is the technical reference for that system. It describes every node, every state transition, every guardrail layer, every prompt-injection mechanism, and every persistence boundary. It is written for two audiences at once: engineers who need to extend or audit the codebase, and security leaders who need to understand *why* the architectural choices that follow were made.
 
 ### What RedAmon Is
 
@@ -53,49 +53,6 @@ Concretely, SG-ReAct delivers four properties that matter on a real engagement:
 3. **Auditable safety.** All four guardrail layers (hard rail, soft rail, phase gate, RoE) are evaluated at the parent and inherited by every member. There is no path through the architecture where a sub-agent can act outside the scope the root was authorised for. A single per-engagement audit covers every member of every wave.
 4. **Operator control at every level.** The operator sees the whole wave as one card with N specialist panels, can approve or reject each member's dangerous-tool requests independently, can stop the entire wave with a single click, and can resume a checkpointed engagement after any kind of interruption, including a backend restart.
 
-### Where RedAmon Stands Against the Market
-
-RedAmon was benchmarked against four other AI pentesting agents (PentAGI, PentestGPT, Strix, Shannon) across **82 agentic feature primitives** organised into 14 dimensions: orchestration topology, control flow, task decomposition, memory and context, tool selection, self-correction, guardrails, human-in-the-loop, isolation and multi-tenancy, domain knowledge integration, observability, persistence, provider flexibility, and finding-quality primitives. The full feature matrix, methodology, and per-system leadership map live later in this document, see [Comparative Benchmark - RedAmon vs. Other AI Pentesters](#comparative-benchmark--redamon-vs-other-ai-pentesters).
-
-| System | Coverage | Paradigm |
-|---|---:|---|
-| **RedAmon** | **72.0 %** | **Phase-gated SG-ReAct + bounded fireteam** |
-| Strix | 41.5 % | Dynamic multi-agent graph + skill library |
-| PentAGI | 40.2 % | Hierarchical multi-agent (15 `MsgchainType` roles) |
-| Shannon | 39.0 % | Temporal-orchestrated 5-phase pipeline |
-| PentestGPT | 23.8 % | Single-agent thin wrapper with 5-state FSM |
-
-RedAmon's lead is **30 percentage points over the nearest competitor**, and concentrated in the categories that decide whether an AI pentester is *enterprise-ready* rather than just *interesting*:
-
-- **Guardrails (8.0 / 8.0 vs. nearest 2.0).** RedAmon is the only platform that combines a deterministic non-disableable domain blocklist, an LLM-based scope check, phase-gated tool whitelisting, a Rules-of-Engagement contract framework, dangerous-tool confirmation, phase-transition approval, and a recursive-deployment ban. Every other system stops at one or two layers.
-- **Domain knowledge integration (5.0 / 5.0 vs. nearest 2.0).** Only RedAmon offers a queryable knowledge base, CVE/CWE database lookup, MITRE mapping (CWE/CAPEC/ATT&CK), and a curated skill library accessible from inside the agent. Every other system relies on the LLM's pre-trained knowledge alone.
-- **Memory and context (6.0 / 8.0, +50 % over nearest).** Only RedAmon couples a persistent Neo4j knowledge graph with vector RAG over curated infosec sources and cross-encoder reranking. Competitors rely on conversation buffers and at best a single retrieval mechanism.
-- **Tool selection and use (6.0 / 8.0, +33 % over nearest at 4.5).** Only RedAmon ships MCP server integration, parallel tool waves, tool-mutex groups (singleton protection for tools like Metasploit), and a dangerous-tool confirmation gate. Shannon comes second largely on the strength of its strict Zod + JSON-Schema validation pipeline.
-- **Multi-tenancy (4.0 / 4.0 vs. nearest 3.0).** Tenant-scoped context propagation, tenant-filtered Neo4j queries (the agent cannot write a Cypher query that reads another project's data), session isolation, and sandbox isolation. RedAmon is the only platform designed from the start for multiple operators on multiple projects.
-
-The competitive picture is not "RedAmon wins everything." Strix leads on dynamic agent topology and context compression; Shannon leads on durable workflow guarantees (Temporal) and PoC-mandatory exploitation rigor; PentAGI leads on LLM provider breadth and Langfuse observability; PentestGPT is the cleanest single-agent thin-wrapper implementation. The benchmark documents these advantages honestly. But on the dimensions that decide whether a tool can be **trusted with paying customer engagements**, safety, scope control, audit, multi-tenant isolation, persistent project intelligence, RedAmon is alone in its tier.
-
-### Why SG-ReAct Beats the Alternatives in Practice
-
-Each competing paradigm has a specific failure mode under real-engagement pressure:
-
-| Competing pattern | Failure mode under load | How SG-ReAct avoids it |
-|---|---|---|
-| **Single-agent ReAct** (PentestGPT) | Sequential investigation of independent angles wastes wall clock and accumulates noise in the prompt | Fireteam fan-out runs N angles in parallel; merge keeps the parent's prompt clean |
-| **Hierarchical multi-agent** (PentAGI) | Inter-agent calls go through prompt-formatted "tool" interfaces, slow, expensive, lossy | Fireteam members share the parent's Neo4j session, MCP connections, event loop. Zero cross-process serialisation |
-| **Dynamic multi-agent** (Strix) | Emergent topology means unpredictable termination, hard-to-audit safety story, no bound on resource use | Bounded fan-out with per-wave timeouts and recursion ban. Worst case is provable |
-| **Workflow-orchestrated pipeline** (Shannon) | Rigid DAG cannot adapt to what the agent learns mid-engagement | LangGraph state machine plus ReAct loop adapts every iteration; fireteam composes on top, doesn't replace |
-
-The architectural insight is that **autonomy and safety are not opposites**, they are independent axes. Most agentic frameworks treat extra autonomy as inherently risky and respond by limiting what the agent can do. SG-ReAct treats them as orthogonal: the agent is given a wide action vocabulary (use_tool, plan_tools, deploy_fireteam, transition_phase, ask_user, complete) and the safety story is built into the *transitions between actions* rather than into the actions themselves. Phase gating, RoE enforcement, dangerous-tool confirmation, scope rails, and the recursion ban all sit on the edges of the graph; the agent reasons freely *inside* the nodes.
-
-This is what lets RedAmon do things that competing platforms cannot:
-
-- **Run a 4-hour customer engagement unattended overnight**, resume it cleanly the next morning if the backend was patched, and produce a defensible audit trail of every action taken, what was scanned, why, what the agent learned, what it decided next, what was approved, what was rejected.
-- **Scale to multi-target engagements** by deploying fireteam waves that investigate independent surfaces in parallel, while the operator only sees one consolidated chat surface and one set of approvals.
-- **Encode a full pentest contract** (client metadata, time windows, technique gating, compliance frameworks, sensitive-data handling) once, in the project settings, and have every subsequent agent action automatically respect it, at the prompt level *and* at the code level.
-- **Build cumulative project intelligence over time** by writing every tool execution, every finding, every decision, and every dead-end into the persistent attack-chain graph, so the next engagement on the same project starts already knowing what was tried before, what worked, and what to skip.
-- **Generate professional-grade reports** by joining the persistent recon graph (what exists) with the persistent attack chain (what the agent did about it) into six narrative sections that customer-facing operators can ship as the deliverable.
-
 ### How To Read This Document
 
 The document is organised so that any single chapter can be read on its own, but the narrative rewards a top-to-bottom pass:
@@ -128,7 +85,7 @@ Engineers wanting to extend the platform should focus on the LangGraph chapter, 
 11. [Exploit-Path Search (LATS)](#exploit-path-search-lats)
 12. [Productivity Verdict & Unproductive-Streak Loop Detector](#productivity-verdict--unproductive-streak-loop-detector-1)
 13. [Wave Execution (Parallel Tool Plans)](#wave-execution-parallel-tool-plans)
-14. [Fireteam - Parallel Specialist Sub-Agents](#fireteam--parallel-specialist-sub-agents)
+14. [Fireteam - Parallel Specialist Sub-Agents](#fireteam---parallel-specialist-sub-agents)
 15. [Output Analysis (Inline)](#output-analysis-inline)
 16. [Guardrails (Hard, Soft, Scope)](#guardrails-hard-soft-scope)
 17. [Rules of Engagement (RoE)](#rules-of-engagement-roe)
@@ -136,14 +93,14 @@ Engineers wanting to extend the platform should focus on the LangGraph chapter, 
 19. [Frontend Integration](#frontend-integration)
 20. [Detailed Workflows](#detailed-workflows)
 21. [Multi-Objective Support](#multi-objective-support)
-22. [EvoGraph - Evolutive Attack Chain Graph](#evograph--evolutive-attack-chain-graph)
+22. [EvoGraph, Evolutive Attack Chain Graph](#evograph-evolutive-attack-chain-graph)
 23. [Security & Multi-Tenancy](#security--multi-tenancy)
 24. [Token Accounting & Cost Tracking](#token-accounting--cost-tracking)
 25. [Knowledge Base Integration](#knowledge-base-integration)
 26. [Report Summarizer (Narrative Synthesis)](#report-summarizer-narrative-synthesis)
 27. [Companion Orchestrators (Cypherfix)](#companion-orchestrators-cypherfix)
-28. [Comparative Benchmark - RedAmon vs. Other AI Pentesters](#comparative-benchmark--redamon-vs-other-ai-pentesters)
-29. [Error Handling & Resilience](#error-handling--resilience)
+28. [Error Handling & Resilience](#error-handling--resilience)
+29. [Logs](#logs)
 30. [Codebase Layout](#codebase-layout)
 31. [Configuration Reference](#configuration-reference)
 
@@ -478,12 +435,13 @@ flowchart LR
         T1[Build system prompt with dynamic tool registry]
         T2[Inject DEEP_THINK_SECTION if a result exists]
         T3[Inject scope guardrail / RoE / stealth / unproductive-streak warnings]
+        T3b[Append Tradecraft Library now at the end of the system message, no model call]
         T4[Get LLM decision JSON with inline output_analysis + productivity verdict + need_deep_think]
         T5[Parse action: use_tool / plan_tools / deploy_fireteam / transition_phase / complete / ask_user]
         T6[Process output_analysis: merge target_info, detect exploit_succeeded]
         T6b[Audit productivity verdict against state delta, downgrade dishonest claims to no_progress]
         T7[Update todo list]
-        T8[Pre-exploitation validation: force ask_user if LHOST/LPORT missing]
+        T8[Pre-exploitation validation: force ask_user if the payload plan misses LHOST or a bind port]
         T9[Unproductive-streak detection: inject warning + same-pattern fingerprint audit when N/K recent steps unproductive]
         T10[Track input/output tokens per turn + cumulative]
     end
@@ -547,11 +505,11 @@ flowchart TB
 
     Orchestrator["<b>AGENT ORCHESTRATOR</b><br/><br/>Root Agent State Machine (14 nodes)<br/>AsyncPostgresSaver Checkpointer<br/>StreamingCallback · Confirmation Registry<br/>Fireteam Fan-Out (asyncio.gather over N members)"]
 
-    Tools["<b>TOOL LAYER</b><br/><br/>PhaseAwareToolExecutor<br/>MCPToolsManager · Neo4jToolManager"]
+    Tools["<b>TOOL LAYER</b><br/><br/>PhaseAwareToolExecutor · sandbox_router<br/>MCPToolsManager (one per sandbox) · Neo4jToolManager"]
 
-    MCP["<b>MCP SERVERS</b>, inside Kali Sandbox<br/><br/>network_recon :8000  (curl · naabu · kali_shell · execute_code)<br/>nuclei :8002<br/>metasploit :8003<br/>nmap :8004"]
+    MCP["<b>MCP SERVERS</b>, inside the person's own Kali sandbox<br/><br/>network_recon :8000  (curl · naabu · kali_shell · execute_code)<br/>nuclei :8002<br/>metasploit :8003<br/>nmap :8004<br/>playwright :8005"]
 
-    Data["<b>DATA LAYER</b><br/><br/>Neo4j (Recon Graph + EvoGraph)<br/>PostgreSQL (Sessions + Checkpoints + ChatMessages)<br/>Kali Sandbox Container"]
+    Data["<b>DATA LAYER</b><br/><br/>Neo4j (Recon Graph + EvoGraph)<br/>PostgreSQL (Sessions + Checkpoints + ChatMessages)<br/>Kali sandboxes (one per person, started on demand)"]
 
     Frontend <==>|"WebSocket JSON<br/>(events ↑ · commands ↓)"| Backend
     Backend ==> Orchestrator
@@ -641,7 +599,7 @@ EvoGraph is the agent's **structured long-term memory**, persisted in Neo4j alon
 
 The model has five node types: `AttackChain` (the root, one per session), `ChainStep` (each tool execution with inputs, outputs, and analysis), `ChainFinding` (intelligence discovered during a step, classified by severity), `ChainDecision` (strategic choices like phase transitions or aborts), and `ChainFailure` (structured records of dead ends with `lesson_learned` text). Each of these is connected back to the recon graph via "bridge relationships", for example, a `ChainFinding` of type `vulnerability_confirmed` automatically gets a `FOUND_ON` edge to the relevant `IP` node and a `FINDING_RELATES_CVE` edge to the `CVE` node. The bridges are populated both from explicit fields the LLM emits and from regex-scanning the evidence prose, so even when the LLM forgets to fill `related_cves` the bridges still get drawn.
 
-The advantage is twofold. **Within a session**, the agent's prompt no longer carries a flat wall-of-text execution trace, instead it gets a deduplicated, severity-sorted Findings section, a Failed-Attempts section with lessons, and a Decisions section, so the model spends its tokens on signal rather than scrolling. **Across sessions**, the next time the operator works on the same project, the agent loads the prior chains via `query_prior_chains()` and starts already knowing what was tried, what worked, and what failed. This turns the agent from a stateless tool runner into a **knowledge-accumulating system** that builds on prior work. Full details: [EvoGraph chapter](#evograph--evolutive-attack-chain-graph).
+The advantage is twofold. **Within a session**, the agent's prompt no longer carries a flat wall-of-text execution trace, instead it gets a deduplicated, severity-sorted Findings section, a Failed-Attempts section with lessons, and a Decisions section, so the model spends its tokens on signal rather than scrolling. **Across sessions**, the next time the operator works on the same project, the agent loads the prior chains via `query_prior_chains()` and starts already knowing what was tried, what worked, and what failed. This turns the agent from a stateless tool runner into a **knowledge-accumulating system** that builds on prior work. Full details: [EvoGraph chapter](#evograph-evolutive-attack-chain-graph).
 
 ### Recon Graph & `query_graph` (Persistent Project Intelligence)
 
@@ -657,13 +615,13 @@ A **Fireteam** is how the root agent fans out into N specialist sub-agents that 
 
 When the root's `think` decides `action=deploy_fireteam`, the deploy node spawns one async task per member, each running a stripped-down 5-node ReAct subgraph (`think` / `execute_tool` / `execute_plan` / `await_confirmation` / `complete`) against its own `FireteamMemberState`. Members run concurrently and interleave naturally on the event loop. Each member writes attributed `ChainStep` and `ChainFinding` rows to EvoGraph in real time, so the graph DB knows which specialist produced which finding. Dangerous-tool approvals are handled **per-member, in parallel, in-place**: a member parks on its own `asyncio.Event` and the operator decides on each panel independently, N members can be awaiting decisions simultaneously without serializing.
 
-The advantage over a single agent doing the same work sequentially is **speed and focus**. A single agent investigating an auth surface, a route map, and a security-header posture would do them one at a time and accumulate context-switch cost in its prompt. Three Fireteam members do them in parallel, each with a focused prompt scoped to their mission, and the root only sees the consolidated findings at the end. The operator sees one Fireteam card on screen with three always-visible specialist panels, no modal queues, no detached cards, no sequential gating. Full details: [Fireteam chapter](#fireteam--parallel-specialist-sub-agents).
+The advantage over a single agent doing the same work sequentially is **speed and focus**. A single agent investigating an auth surface, a route map, and a security-header posture would do them one at a time and accumulate context-switch cost in its prompt. Three Fireteam members do them in parallel, each with a focused prompt scoped to their mission, and the root only sees the consolidated findings at the end. The operator sees one Fireteam card on screen with three always-visible specialist panels, no modal queues, no detached cards, no sequential gating. Full details: [Fireteam chapter](#fireteam---parallel-specialist-sub-agents).
 
 ### Skills System (Built-In, User, Chat)
 
-Skills are **reusable expert playbooks** the agent loads into its prompt to specialize its behaviour for a given attack technique. Three families coexist. **Built-in attack skills** (CVE exploit, brute force, SQL injection, XSS, phishing, DoS) are hard-coded prompt blocks that ship with the platform; the attack-path classifier picks one when it analyzes a new objective. **User attack skills** are markdown files under `agentic/skills/` (with categories like `vulnerabilities/`, `network/`, `cloud/`, `tooling/`); they are discovered at startup by `skill_loader.py`, classified by the LLM as `user_skill:<id>`, and injected as `## User Attack Skill` blocks. **Chat skills** are on-demand reference docs under `agentic/community-skills/` that the operator can inject mid-session via `/skill <name>` without changing the agent's classification.
+Skills are **reusable expert playbooks** the agent loads into its prompt to specialize its behaviour for a given attack technique. Three families coexist. **Built-in attack skills** (CVE exploit, brute force, SQL injection, XSS, phishing, DoS) are hard-coded prompt blocks that ship with the platform; the attack-path classifier picks one when it analyzes a new objective. **User attack skills** are Markdown files each user uploads (Global Settings, or a project's Agent Skills), stored as database rows (`UserAttackSkill`) with a name and a description, and fetched with the project settings on every orchestrator entry (`webapp/src/lib/userSkillAgentPayload.ts`); a project turns on at most 20 of them. The classifier picks one as `user_skill:<id>` and its text is injected as a `## User Attack Skill` block. Ready-made ones ship in `agentic/community-skills/` for **Import from Community**. **Chat skills** are on-demand reference docs under `agentic/skills/`, loaded by `skill_loader.py`, that the operator can inject mid-session via `/skill <name>` without changing the agent's classification.
 
-All three families share the same markdown-with-YAML-frontmatter format, so anyone, engineer or pentester, can write a new skill without touching Python. A skill file declares a name and description in frontmatter; the body is plain prose with whatever instructions, payload examples, and command snippets the author wants the agent to internalize. Up to 5 skills can be active simultaneously per session.
+All three are plain Markdown, so anyone, engineer or pentester, can write a new skill without touching Python. A chat skill declares its name and description in YAML frontmatter. A user attack skill may carry the same frontmatter block: the upload dialog reads it to fill the name and description, and it then stays in the stored text, which the agent reads as part of the skill; the router and the skill menu use the database name and description. The body is plain prose with whatever instructions, payload examples, and command snippets the author wants the agent to internalize.
 
 The advantage of the skill system is **extensibility without redeployment**. A red team encountering a new vulnerability class can write a skill markdown in 20 minutes and have the agent specialize for that class on the next session, no code change, no container rebuild, no prompt refactor. The classifier picks the right skill automatically based on the operator's natural-language objective. Full details: [Skills System chapter](#skills-system-built-in-user-chat).
 
@@ -685,7 +643,7 @@ The advantage of bundling analysis into the next think rather than splitting it 
 
 ### Three-Layer Guardrails (Hard, Soft, Scope)
 
-The agent enforces **three layered guardrails** on every target it might touch, each with a distinct purpose and a distinct override behaviour. The **Hard guardrail** is a deterministic regex + 200-domain set that blocks government, military, education, and intergovernmental organization domains (.gov, .mil, .edu, .int, country variants like .gov.uk and .ac.jp, plus exact matches for UN, NATO, EU agencies, World Bank, IMF, etc.). It is **non-disableable**, the safety floor of the entire platform, and is mirrored byte-for-byte in TypeScript so the frontend can pre-flight a target before it ever reaches the agent. The **Soft guardrail** is an LLM-based classifier that catches well-known commercial sites (tech giants, cloud providers, social media, banks, news/media) that a deterministic list cannot enumerate; it is configurable, includes auto-allow rules for private IPs and unresolvable hostnames, and supports an IP-mode that resolves public IPs to hostnames via reverse DNS before judging. The **Scope reminder** is a prompt-level injection that appears on every think iteration: "you must only operate against the project's configured target."
+The agent enforces **three layered guardrails** on every target it might touch, each with a distinct purpose and a distinct override behaviour. The **Hard guardrail** is a deterministic regex + 200-domain set that blocks government, military, education, and intergovernmental organization domains (.gov, .mil, .edu, .int, country variants like .gov.uk and .ac.jp, plus exact matches for UN, NATO, EU agencies, World Bank, IMF, etc.). It is **non-disableable**, the safety floor of the entire platform, and is mirrored byte-for-byte in TypeScript so the frontend can pre-flight a target before it ever reaches the agent. The **Soft guardrail** is an LLM-based classifier that catches well-known commercial sites (tech giants, cloud providers, social media, banks, news/media) that a deterministic list cannot enumerate; it is configurable, includes auto-allow rules for private IPs and unresolvable hostnames, and supports an IP-mode that resolves public IPs to hostnames via reverse DNS before judging, in every Hostnames on target IPs mode, `ip_only` included (the one name lookup an `ip_only` project makes; see [Soft Guardrail](#soft-guardrail-llm-judgment)). The **Scope reminder** is a prompt-level injection that appears on every think iteration: "you must only operate against the project's configured target."
 
 The three layers are **deliberately redundant**. Hard catches what soft might miss; soft catches what hard cannot enumerate; scope reminds the LLM at every step regardless of what the operator typed in chat. Even if a malicious operator deliberately disables the soft layer to scan a non-authorized target, the hard layer still blocks government/military domains, and even if neither blocks the target, the scope reminder pushes the LLM toward refusing prompts that try to redirect it.
 
@@ -707,11 +665,11 @@ The advantage is that an engagement's full operational envelope lives in **one p
 
 ### MCP Tool Integration (Phase-Based Tool Access)
 
-The agent's tools are not Python functions that ship inside the agent container, they are exposed by **separate Docker containers** speaking the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. Four MCP servers run inside a single Kali Linux sandbox: `network_recon` (curl, naabu, kali_shell, code execution), `nuclei` (CVE templates), `metasploit` (the full msfconsole), and `nmap` (deep scanning + NSE). The agent's `MCPToolsManager` maintains streaming HTTP connections to each, with retry-with-backoff to handle container startup races.
+The agent's tools are not Python functions that ship inside the agent container, they are exposed by **separate Docker containers** speaking the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. Five MCP servers run inside a Kali Linux sandbox: `network_recon` (curl, naabu, kali_shell, code execution), `nuclei` (CVE templates), `metasploit` (the full msfconsole), `nmap` (deep scanning + NSE) and `playwright` (browser automation). Each person who uses these tools gets their own sandbox, started by the recon orchestrator on first need and stopped when unused ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md)). The agent sends every call to the sandbox of the person doing the work, never the project owner's (`agentic/sandbox_router.py`), and keeps one `MCPToolsManager` per sandbox, connected with that sandbox's own bearer token.
 
 Tools are gated by **phase**. The `TOOL_PHASE_MAP` setting (database-driven) declares which tools are allowed in `informational`, `exploitation`, and `post_exploitation`. The `PhaseAwareToolExecutor` enforces this at the executor level, even if the LLM tries to call a tool in the wrong phase, the call is rejected before it reaches the MCP server. A separate `tool_registry.py` is the *single source of truth* for tool metadata (names, purposes, argument hints, dangerous flag), and the prompt builder generates the tools-available section dynamically from this registry so the LLM never sees a tool that isn't actually allowed in the current phase.
 
-The advantage of this architecture is **isolation and substitutability**. The agent container is small and stateless; the tools live in a hardened Kali sandbox with their own filesystem, their own packages, and their own crash domain. A misbehaving tool cannot crash the agent. Adding a new tool means writing a new MCP server (or extending an existing one) and updating one registry entry, the orchestrator code is untouched. Full details: [Tool Execution & MCP Integration chapter](#tool-execution--mcp-integration).
+The advantage of this architecture is **isolation and substitutability**. The agent container is small and stateless; the tools live in a Kali sandbox with its own filesystem, its own packages, and its own crash domain, one per person. A misbehaving tool cannot crash the agent, and one person's shell cannot see another person's files or processes. Adding a new tool means writing a new MCP server (or extending an existing one) and updating one registry entry, the orchestrator code is untouched. Full details: [Tool Execution & MCP Integration chapter](#tool-execution--mcp-integration).
 
 ### Wave Execution (Parallel Tool Plans)
 
@@ -759,6 +717,26 @@ When the agent calls `web_search` (or any retrieval tool), the request is routed
 
 The advantage is **trustworthy citations and reduced hallucination**. A pentest agent that pulls "exploit advice" from random blog posts is unreliable; a pentest agent that pulls from a vetted corpus of CISA KEV entries, MITRE technique pages, and OWASP cheatsheets gives the operator a defensible source for every recommendation. The web fallback ensures coverage for novel CVEs and brand-new tooling that the KB has not yet indexed. Full details: [Knowledge Base Integration chapter](#knowledge-base-integration).
 
+### Tradecraft Library (Your Curated Knowledge Sites)
+
+Each account keeps a library of hacking-knowledge sites (Global Settings → Tradecraft), ingested in the background by the agent's own job runner and stored in Postgres; the agent reads it through three in-process tools. Full description: [README.TRADECRAFT.md](README.TRADECRAFT.md).
+
+- **The run catalog.** At run start `project_settings` asks the webapp for the run's catalog (`GET /api/internal/agent/tradecraft/catalog`, internal key): the resources active in the project for this person, a resource with a site login only in its owner's own run. `tradecraft.runtime.bind_run_catalog` binds it to the run's task alone, with the run's registry entries (`tradecraft.overlay`, swapped into `prompts/tool_registry.py` per run) and the coverage counts (one bounded query). No catalog, an unknown project or an error: the run has no tradecraft tool.
+- **The tools.** `tradecraft_search` (search and browse; no model; deadline 60 s), `tradecraft_lookup` (one section of one page by page ID, or by a resource and a query, or one CVE of a CVE archive; every read within `reading.charsPerRead`, in parts; no model; 240 s, a read may fall back to the browser) and `tradecraft_ask` (the librarian, a LangGraph sub-graph compiled without a checkpointer, on the owner's *Tradecraft librarian* model; 150 s). They are registered once in the executor as stand-ins (`tradecraft/tool_proxies.py`), offered in the phases the Tool Matrix gives `tradecraft_lookup`, all three by default (`TRADECRAFT_COMPANION_TOOLS` in `project_settings.py`; `tradecraft_ask` only while the owner's Librarian use is Agent decides), never offloaded, and answer "not available" in any other run.
+- **Run state.** The pages read or shown, the librarian questions and Library now's own entry live in `AgentState` and `FireteamMemberState` (`tradecraft_seen_pages`, `tradecraft_ask_count`, `tradecraft_hint_count`, `tradecraft_hint_log`, `tradecraft_run_key`) with no reducer: tools add to the run's collector (`tradecraft/run_state.py`), and the node that ran them (`execute_tool_node`, `execute_plan_node`, the Fireteam deploy node) returns the merged values. Those nodes also bind the attack session (skill topic, phase, the target's technologies and CVE ids from structured data) that search ranks by.
+- **The prompt.** The `tradecraft_lookup` entry carries the resource list (full summaries up to 10 resources, then one line each), the decision guide (which tool, never when) and the coverage map; `get_phase_tools` puts the skill line just before the skill's playbook when the run's skill is a topic the library covers. A run with no active resource has none of these, nor any static text that names the tools (the don't-spawn list, the typed-arguments examples, the stealth section), which follow `tradecraft.overlay.offered_catalog()`.
+- **Library now.** Before its model call the think node asks `tradecraft.library.hints.library_now(state, catalog)`: the run owner's library is searched, with no model, for the todo item in progress, the next pending one (the objective before a todo list exists) and the CVE ids a finding confirmed, once per step and set of session facts, one round per think waited for at most 8 s; up to 3 fitting pages, labelled by their step inside an untrusted block, ride at the end of the call's one system message (`hints.with_note`, after the cache tiers; never a second system message, which single-system-message chat templates refuse). Where Library now runs (an active resource, `hints.enabled`, `tradecraft_lookup` allowed in the phase), `REACT_SYSTEM_PROMPT`'s `{library_rule}` slot in *Important Rules* holds rule 6 (*Your library*, `hints.RULE`: a fitting page makes `tradecraft_lookup(page=…)` this decision's action, before own knowledge, `query_graph` and `web_search`, and the thought says `Library: read <page id>.` with that call or `Library: nothing fit.`) and rule 7 (*Name each step*, `prompts.base.STEP_NAMING_RULE` through `with_step_naming_rule`: each todo item names only its technique, the vulnerability's public identifier when known and the target's technology, leaving the target's own details to the tool calls, unless the active skill's own instructions for the todo list say otherwise); elsewhere the slot is empty and the prompt reads as it does with no library. A thought that announced a read of a shown page with no read following gets one fixed notice at the next think, once per page. Fireteam members get neither the block nor the rules. Full description: [README.TRADECRAFT.md](README.TRADECRAFT.md#library-now).
+- **Ingestion.** `POST /tradecraft/v2/jobs` and the other `/tradecraft/v2/*` routes (`tradecraft/api.py`, master key) feed `tradecraft/jobs.py`: per-owner FIFO queues, 2 jobs per agent copy and 1 per owner, a 60 s lease renewed every 20 s, cancel as a database flag, the `tradecraft-ingest` thread pool for parsing, and a Postgres pool of at most 5 connections (`tradecraft/db.py`). At boot the runner fails the jobs whose lease expired and sweeps every account's 1.x resources into 2.0 (`tradecraft/convert.py`). Model calls carry the `tradecraft_ingest` purpose, are never retried, and count against the owner's daily budget.
+
+### Wordlist Catalog (`wordlists`)
+
+Every Kali sandbox carries a catalog of described wordlists under `/opt/wordlists/` (committed lists, the lists Kali's packages ship, and `user:pass` copies of Metasploit's space-separated default-login files), indexed at image build time. The agent searches it with one read-only tool instead of guessing paths. Full description: [README.WORDLISTS.md](README.WORDLISTS.md).
+
+- **The tool.** `wordlists` (`tree`, `search`, `info`) is an `@mcp.tool()` of `network_recon_server.py` calling `mcp/servers/wordlists_lib.py` in process; the `wl` CLI calls the same library. It is in `SYSTEM_MCP_TOOL_NAMES`, so it runs in the person's sandbox. Its answers are capped at about 4,000 characters, with sample lines and project-written text inside the untrusted envelope.
+- **Gating.** A companion of `WORDLIST_CONSUMER_TOOLS` (`agentic/project_settings.py`): offered in a phase when any tool that reads wordlists is, through both `is_tool_allowed_in_phase` and `get_allowed_tools_for_phase`; no `TOOL_PHASE_MAP` key, not in `DANGEROUS_TOOLS` (no approval), no stealth rule, outside the recon budget. `roe_block_reason` refuses it only once every consumer is forbidden (its own rule, not a `companion_tools_by_parent()` row). A fireteam member that declares a consumer gets it as a primary tool (`_primary_tools`).
+- **The project stamp.** `PhaseAwareToolExecutor.execute()` writes the run's project as `_redamon_project` (and `_redamon_stealth`) over the model's arguments on every path; the Kali side lists only that project's `wordlists/` and `uploads/*.txt`, and only when it is a mounted project folder.
+- **The prompt.** The `wordlists` registry description carries a short map (categories, counts, start paths, stable `/usr/share/...` paths where one exists) generated from the catalog into `agentic/prompts/wordlists_map.json`; the other tool descriptions and the brute-force and path-traversal skills point at the tool instead of hardcoding paths, and `hydra -C` examples name the derived colon files.
+
 ### Report Summarizer (Narrative Synthesis)
 
 The Report Summarizer is a **separate post-engagement LLM module** that turns the structured pentest output (findings, CVEs, exploits, attack chains, target metadata) into professional narrative prose, six sections covering executive summary, scope, risk distribution, findings detail, attack-surface inventory, and prioritized remediations. Each section is multi-paragraph prose without markdown bullets or headings, sized appropriately for stakeholder reading.
@@ -769,7 +747,7 @@ The advantage is **separation of concerns**. The agent is optimised for live dec
 
 ### Companion Orchestrators (Cypherfix Triage + Codefix)
 
-Two **sibling agents** live alongside the main pentest orchestrator: **Cypherfix Triage** clusters and scores findings post-engagement (drops false positives, ranks by impact, generates remediation handles), and **Cypherfix Codefix** edits source code in a GitHub repository to actually patch the identified vulnerabilities. Codefix uses a Claude-Code-style toolkit (`github_glob`, `github_grep`, `github_read`, `github_edit`, `github_write`, `github_bash`, `github_symbols`, `github_find_definition`, `github_find_references`, `github_repo_map`); mutating tools are serialised via a `SEQUENTIAL_TOOLS` set while read-only tools run concurrently.
+Two **sibling agents** live alongside the main pentest orchestrator. **Cypherfix Triage** scores every finding post-engagement with a fixed risk model, groups the ones that share a fix, has an LLM check the evidence behind the judgeable ones, and writes the fix list; the scoring and grouping run with no LLM, and the LLM binds no tools. **Cypherfix Codefix** edits source code in a GitHub repository to actually patch the identified vulnerabilities. Codefix uses a Claude-Code-style toolkit (`github_glob`, `github_grep`, `github_read`, `github_edit`, `github_write`, `github_bash`, `github_symbols`, `github_find_definition`, `github_find_references`, `github_repo_map`); mutating tools are serialised via a `SEQUENTIAL_TOOLS` set while read-only tools run concurrently.
 
 Both share infrastructure with the pentest agent, logging, project_settings, the `key_rotation` round-robin API key pool, the same WebSocket transport, but each has its own `state.py`, `prompts/`, and `orchestrator.py`. They are separate processes, separate ReAct loops, separate state shapes.
 
@@ -782,6 +760,20 @@ Every operation in the agent is **tenant-scoped**. A `(user_id, project_id, sess
 Phase gating layers on top. The agent operates in three phases, `informational` (read-only recon), `exploitation` (active attack), `post_exploitation` (working with established sessions), and tools are mapped to phases via `TOOL_PHASE_MAP`. Phase transitions are gated by approval (`REQUIRE_APPROVAL_FOR_EXPLOITATION` / `REQUIRE_APPROVAL_FOR_POST_EXPLOITATION`); downgrades to informational auto-approve. The `await_approval` node halts the graph until the operator decides.
 
 The advantage is **safe isolation between operators and projects** combined with **safe progression through escalating attack stages**. No matter how complex an engagement gets, the agent cannot accidentally read another project's data, and no matter how confidently the LLM wants to exploit, it cannot enter an active attack phase without an explicit human nod. Full details: [Security & Multi-Tenancy chapter](#security--multi-tenancy).
+
+### Agent in the Loop (an External Brain)
+
+With `AGENT_IN_THE_LOOP_ENABLED=true` a person may pick **Agent in the Loop** (`loop/mcp`) as a project's agent model. `parse_model_provider` routes `loop/` to `setup_llm`'s loop branch, which returns a `LoopChatModel` (`agentic/agent_in_the_loop/model.py`) as the session's `current_llm`. The graph, the nodes and the gates are unchanged: every call site still calls `ainvoke`. The adapter turns each call into a **step** in an in-memory `StepBroker` and awaits the answer that the person's own MCP client (Claude Code, Codex) submits through the inbound MCP server's `loop_wait_step` / `loop_get_step` / `loop_submit_step` tools ([README.MCP.SERVER.md §9](README.MCP.SERVER.md#9-agent-in-the-loop)).
+
+- **Run scopes.** `AgentOrchestrator._stream_graph` wraps every streaming graph loop (the first run and the four resume paths) in `get_broker().run_scope(user, project, session, callback, uses_loop=...)`. The adapter takes its identity from that scope, through `current_log_session_id`, never from the tenant ContextVars (`initialize_node` calls the guardrail and the classifier before any node sets them). With no live loop scope it fails at once (`LoopModelOutsideRun`): no session-less path can wait for a driver.
+- **Purposes.** Each call site sets `llm_purpose(...)`: `scope_guardrail`, `classify`, `think` (iteration, attempt), `deep_think`, `lats_expand`, `fireteam_member` (member id and name), `cypher`, `report`. The purpose decides the step's `answerFormat` (`json`, `cypher`, `markdown`, `text`). Tradecraft's calls carry `tradecraft_ingest` (an ingestion job, the focus preview; Check URL calls no model) and `tradecraft_librarian` (`tradecraft_ask`); neither ever reaches a driver: an ingestion runs outside any chat run and refuses a `loop/` model, and the librarian is not used in a loop run (it answers the plain search results), so the driver guide does not list them.
+- **Prompts.** The think prompt's three cache tiers reach the adapter as separate blocks without `cache_control`; a part the same client (`driver` name) already received in the session is replaced by a one-line placeholder, and documents are paged at 40 000 characters.
+- **Failures.** `LoopStepNotAnswered` (60 min after the step opened), `LoopNoDriver` (30 min with no driver call while a step waits; frees the project lock), `LoopStepDeclined` and the rest carry `no_retry`, which `is_transient_llm_error` checks first; the classifier stops at once and uses its safe default, the guardrail stays fail-closed with its own reason, the think node and Fireteam members end with `llm_error: <class>`, the report node writes a fallback without a model: why the run ended, the deterministic counts, the last Fireteam wave (`chain_waves_memory`), the session's findings (`chain_findings_memory`, at most 20) and how to resume. After a lost driver, every later step of the run fails at once.
+- **Silence.** The grace is sized for an interactive driver that makes no call while its person talks to it. Every step tells the driver its limit (`runEndsIfSilentSeconds`, contract version 2), and a status frame with no driver connected carries `noDriverEndsInSeconds`.
+- **Status.** `StreamingCallback` notes the run's state to the broker, which pushes `loop_status` frames (sent, never persisted) to the drawer: thinking, running a tool, waiting for a person, finished, stopped, error, plus the open step (`claimed` only while its lease is live) and whether a driver is connected. `CONNECTED.loop_state` restores it on reconnect.
+- **Hardening.** A loop run follows `REQUIRE_TOOL_CONFIRMATION` like a provider run; `_stream_graph` passes it to the run scope, so the drawer's `loop_status` carries `toolConfirmation` and marks an unattended run with a red risk icon. With confirmation on, Fireteam members wait at human speed, so keep teams small in interactive use. The memory governor's session cap counts live runs as well as connections, because loop runs are long and often headless.
+
+The advantage is **a choice of brain without a fork of the loop**: RedAmon's state, tools and every gate stay the same whoever answers the steps, and a person still approves every phase change and dangerous tool. The operator setup is on the wiki page [Agent in the Loop](https://github.com/samugit83/redamon/wiki/Agent-in-the-Loop).
 
 ---
 
@@ -867,13 +859,13 @@ flowchart TB
     THINK[Think Node decides: use metasploit_console] --> CHECK{Statefull mode +<br/>CVE exploit path?}
 
     CHECK -->|No| EXEC[Execute tool normally]
-    CHECK -->|Yes| VALIDATE{LHOST/LPORT<br/>configured?}
+    CHECK -->|Yes| VALIDATE{Payload plan<br/>complete?}
 
     VALIDATE -->|Yes| EXEC
     VALIDATE -->|No| QA_CHECK{Already answered<br/>in qa_history?}
 
     QA_CHECK -->|Yes| EXEC
-    QA_CHECK -->|No| FORCE_ASK[Force ask_user action<br/>Request LHOST/LPORT from user]
+    QA_CHECK -->|No| FORCE_ASK[Force ask_user action<br/>Request LHOST or a bind port]
 
     FORCE_ASK --> PAUSE([Pause for user answer])
     PAUSE --> THINK
@@ -885,7 +877,7 @@ flowchart TB
     style VALIDATE fill:#5a5a5a,color:#fff,stroke:#2d2d2d
 ```
 
-This prevents exploitation failures by ensuring reverse/bind payload parameters are available before the agent attempts to run Metasploit exploits. Hydra brute force attacks bypass this check since they use `execute_hydra` (stateless) and establish sessions separately via `sshpass` or database clients.
+This prevents exploitation failures by ensuring reverse/bind payload parameters are available before the agent attempts to run Metasploit exploits. The check reads the same plan as the "Pre-Configured Payload Settings" block (`payload_plan` in `agentic/utils.py`, `is_session_config_complete` in `agentic/orchestrator_helpers/config.py`), in this order: a tunnel the person's Kali sandbox reports on (reverse through it, nothing to ask); a bind-only project (bind port, no LHOST, no LPORT); the sandbox not known yet (no Kali call has reached it in this message and none is remembered for the person and view; nothing is asked, and the block tells the model to run a preparatory Kali step first); the sandbox's pool port, which is LPORT (only LHOST is asked, when empty); otherwise no reverse path at all (only a bind port is asked, or the person turns a tunnel on). The project's `LPORT` is never used as LPORT. The block also tells the model that the port is shared by all of the person's chats (run `jobs`, reuse a handler), which payloads need a second inbound port and cannot work, and, with a tunnel, to bind the handler on `127.0.0.1:4444`; see [README.KALI_SANDBOX.md](README.KALI_SANDBOX.md) section 17. Hydra brute force attacks bypass this check since they use `execute_hydra` (stateless) and establish sessions separately via `sshpass` or database clients.
 
 ### Credential Detection
 
@@ -917,12 +909,12 @@ Skills are reusable expert playbooks the agent loads into its prompt. Three fami
 | Family | Source | Affects classification? | Affects tool routing? | Lifecycle |
 |---|---|---|---|---|
 | **Built-in attack skills** | Hard-coded prompt blocks under [agentic/prompts/](../../agentic/prompts/) (CVE exploit, brute force, SQL injection, XSS, phishing, DoS, post-exploitation) | Yes, the classifier picks one | Yes, drives `get_phase_tools()` and the exploitation prompt block | Always available; togglable per project via `ATTACK_SKILL_CONFIG.builtIn` |
-| **User attack skills** | Markdown files under [agentic/skills/](../../agentic/skills/) (categorised: `vulnerabilities/`, `network/`, `cloud/`, `tooling/`, `frameworks/`, `protocols/`, `wireless/`, `social_engineering/`, `mobile/`, `api_security/`, `active_directory/`, `reporting/`, `scan_modes/`, `coordination/`, `technologies/`) | Yes, classified as `user_skill:<id>` | No (uses generic phase tools) | Discovered at startup by [agentic/skill_loader.py](../../agentic/orchestrator_helpers/skill_loader.py); admin-curated; up to `MAX_SKILLS=5` per session |
-| **Chat skills** | Same markdown format under [agentic/community-skills/](../../agentic/community-skills/) (e.g. `xss_exploitation.md`, `sqli_exploitation.md`, `ssrf_exploitation.md`, `api_testing.md`) | No | No | On-demand reference docs, injected via `/skill` or guidance queue mid-session |
+| **User attack skills** | Database rows (`UserAttackSkill`): Markdown each user uploads, one file or a batch, in Global Settings or a project's Agent Skills; ready-made ones in [agentic/community-skills/](../../agentic/community-skills/) for Import from Community | Yes, classified as `user_skill:<id>` | No (uses generic phase tools) | Fetched with the project settings (`webapp/src/lib/userSkillAgentPayload.ts`, read through `get_enabled_user_skills()`); off until a project turns them on, at most 20 per project |
+| **Chat skills** | Markdown with YAML frontmatter under [agentic/skills/](../../agentic/skills/) (categorised: `vulnerabilities/`, `network/`, `cloud/`, `tooling/`, ...) | No | No | Discovered by [skill_loader.py](../../agentic/orchestrator_helpers/skill_loader.py); on-demand reference docs, injected via `/skill` or guidance queue mid-session |
 
 ### Skill File Format
 
-Both user and chat skills are plain Markdown with YAML frontmatter:
+Chat skills are plain Markdown with YAML frontmatter. A user attack skill may carry the same block: the webapp's upload dialog (`webapp/src/lib/skillMetadata.ts`) reads `name` and `description` from it, the name falling back to the first `#` heading; the block stays in the stored text, and nothing reads it again after the upload:
 
 ```markdown
 ---
@@ -933,7 +925,7 @@ description: SSRF discovery, payload crafting, and chained internal-service abus
 # Body content goes here in plain markdown...
 ```
 
-The loader's `_parse_frontmatter` is intentionally minimal (no full YAML parser), only top-level `key: value` pairs are read. The body is the entire markdown after the closing `---`.
+The chat-skill loader's `_parse_frontmatter` is intentionally minimal (no full YAML parser), only top-level `key: value` pairs are read. The body is the entire markdown after the closing `---`.
 
 ### Skill Discovery and Resolution
 
@@ -992,6 +984,12 @@ Members of an in-flight fireteam wave keep their deploy-time `attack_path_type` 
 
 Each block is a Python string template with placeholders that `prompts/__init__.py` fills via `get_phase_tools()`.
 
+### Plugin Overrides of Built-In Skill Text
+
+Through the plugin platform (see [README.PLUGINS.md](README.PLUGINS.md)), a person can approve a plugin's rewrite of a built-in skill's static workflow parts. The webapp delivers the approved versions in the project settings payload (`skillTextOverrides`, only to the agent's master-key settings fetch), and `fetch_agent_settings` maps them to `SKILL_TEXT_OVERRIDES`. Every static part listed in [prompts/skill_parts.py](../../agentic/prompts/skill_parts.py) (58 parts across the 14 skills; blocks built from operator data are not listed) is appended through `resolve_skill_part` in [prompts/skill_part_seam.py](../../agentic/prompts/skill_part_seam.py), which renders the approved text only when every part of that skill's version still matches the factory text's SHA-256 and passes validation, and the factory text otherwise; the skill's gates still decide whether a part is rendered at all. It reads the session's own settings only and never raises, so without an approved override the prompt is byte-for-byte the factory prompt (pinned by `agentic/tests/test_skill_workflow_golden.py`). Each `phase_update` event carries `skill_workflow: {skillId, revision, changeSetId}` (revision 1 and `changeSetId` `null` = factory text; the whole record `null` when the turn rendered no skill text). Revision numbers restart per scope, so `changeSetId` is what identifies a version. A turn that rendered a user attack skill records `{skillId: "user_skill:<id>", kind: "user", contentSha256}` instead: the first 16 hex characters of the SHA-256 of the skill's UTF-8 content, and no `revision` key (a new version of a user skill is a new skill), so readers take `revision` with a default. `skillId` names the skill actually rendered: when the label's skill is off and an enabled version `supersedes` it, that version's text is rendered and recorded, while the label, the chain graph and the phase stay as they are. The validator judges what the model will read: invisible and control characters, and the headings of the sections placed after the skill text (also when split around a placeholder or disguised with look-alike letters), are refused, and the seam checks the rendered text again. The webapp reads the parts and validates proposals through the master-key endpoints `GET /plugins/skill-parts` and `POST /plugins/skill-parts/validate` ([plugin_api.py](../../agentic/plugin_api.py)).
+
+Seven of those parts load only with recon's route exposure scan. `access_control`, `path_traversal` and `rce` each append theirs after their existing parts when `ROUTE_EXPOSURE_ENABLED` (the project's `routeExposureEnabled`, mirrored into the agent's settings) is on, so a project that never runs the scan renders byte-for-byte today's prompt. They work the scan's `Vulnerability {source: 'route_exposure'}` nodes: Access Control confirms or rejects the leads (and, with its browser-leads part, proves the CORS, cache and client-side-gating leads: four hostile origins with a never-served proof-of-concept file, a unique cache-buster read logged in then anonymously, and a sessionless `execute_playwright` render of the hidden pages the graph links to the same bundle, then the pair), Path Traversal proves the exposed files, RCE proves the debug consoles, each recording `vulnerability_confirmed` against the node's id. Three of them also need their own switch and the Rules of Engagement: `PATH_TRAVERSAL_GIT_RECONSTRUCT_ENABLED` and `RCE_HEAPDUMP_ANALYSIS_ENABLED` (both also need data exfiltration allowed; the heap dump also needs sensitive data handling above `no_access`) and `PATH_TRAVERSAL_VALIDATE_SECRETS_ENABLED`; the parent part prints ENABLED or DISABLED to match. The shared text (the record contract, the safety rules and the values-in-files rule) lives in [prompts/route_exposure_shared.py](../../agentic/prompts/route_exposure_shared.py), concatenated into each part at import so every part stays one hashable string.
+
 ### Skill Settings
 
 | Setting | Default | Purpose |
@@ -999,6 +997,7 @@ Each block is a Python string template with placeholders that `prompts/__init__.
 | `ATTACK_SKILL_CONFIG.builtIn` | all enabled | Per-skill on/off toggle for built-ins |
 | `USER_ATTACK_SKILLS` | `[]` | List of user-skill ids (`vulnerabilities/ssrf`, etc.) the project has activated; populated from DB |
 | `MAX_SKILLS` | `5` | Hard cap on simultaneous skills injected |
+| `SKILL_TEXT_OVERRIDES` | `{}` | Approved plugin versions of built-in skill parts, keyed `<skill>/<part>`; runtime data from the plugin platform, never a project field (excluded from `/defaults`) |
 | `XSS_DALFOX_ENABLED` | `true` | Enable dalfox WAF evasion in the XSS skill |
 | `XSS_BLIND_CALLBACK_ENABLED` | `false` | Allow interactsh OOB blind XSS callbacks |
 | `XSS_CSP_BYPASS_ENABLED` | `true` | Include CSP bypass guidance in the XSS prompt |
@@ -1007,7 +1006,7 @@ Each block is a Python string template with placeholders that `prompts/__init__.
 
 ## Tool Execution & MCP Integration
 
-This chapter explains *how the agent runs commands against the target*, and why that mechanism is more elaborate than a simple "the agent shells out to nmap." Two design choices shape the entire layer. First, **tools live outside the agent container**: the agent itself ships only a thin client that speaks the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. The actual tool implementations (curl, naabu, nuclei, metasploit, nmap, hydra, playwright, etc.) run inside a separate Kali Linux sandbox container as four FastMCP servers. Adding a new tool means writing a new MCP method, not modifying the agent. Second, **tools are gated by phase**: the `TOOL_PHASE_MAP` setting (database-driven, project-level) declares which tools are allowed in `informational`, `exploitation`, and `post_exploitation`, and the `PhaseAwareToolExecutor` enforces this at the executor level, even if the LLM tries to call a tool in the wrong phase, the call is rejected before it reaches the MCP server.
+This chapter explains *how the agent runs commands against the target*, and why that mechanism is more elaborate than a simple "the agent shells out to nmap." Two design choices shape the entire layer. First, **tools live outside the agent container**: the agent itself ships only a thin client that speaks the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), a JSON-RPC standard for plugging tools into language-model agents. The actual tool implementations (curl, naabu, nuclei, metasploit, nmap, hydra, playwright, etc.) run as five FastMCP servers inside a separate Kali Linux sandbox container, one per person, which the recon orchestrator starts on first need ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md)). Adding a new tool means writing a new MCP method, not modifying the agent. Second, **tools are gated by phase**: the `TOOL_PHASE_MAP` setting (database-driven, project-level) declares which tools are allowed in `informational`, `exploitation`, and `post_exploitation`, and the `PhaseAwareToolExecutor` enforces this at the executor level, even if the LLM tries to call a tool in the wrong phase, the call is rejected before it reaches the MCP server.
 
 The combination delivers three properties that matter operationally: **isolation** (a misbehaving tool cannot crash the agent or affect other tenants), **substitutability** (a tool can be swapped or upgraded without touching agent code), and **safety** (the agent cannot accidentally escalate by reaching for a tool that does not belong in the current phase). The `tool_registry.py` module is the single source of truth for tool metadata, names, purposes, argument hints, dangerous flags, and the prompt builder generates the available-tools section dynamically from this registry, so the LLM never even sees a tool it isn't allowed to use right now.
 
@@ -1041,9 +1040,7 @@ flowchart TB
     end
 
     subgraph PostTools["Post-Exploitation Tools"]
-        SESS[msf_session_run<br/>Session commands]
-        WAIT[msf_wait_for_session<br/>Session polling]
-        LIST[msf_list_sessions<br/>List active sessions]
+        SESS[metasploit_console<br/>sessions -l / -i / -c]
     end
 
     INFO --> InfoTools
@@ -1064,14 +1061,17 @@ flowchart TB
 sequenceDiagram
     participant O as Orchestrator
     participant TE as ToolExecutor
-    participant MCP as MCPToolsManager
+    participant R as sandbox_router
+    participant MCP as MCPToolsManager (this sandbox's)
     participant S as MCP Server
-    participant K as Kali Container
+    participant K as Person's Kali sandbox
 
     O->>TE: execute("naabu", {target: "192.168.1.1"}, "informational")
     TE->>TE: Validate phase allows tool (via TOOL_PHASE_MAP)
     TE->>TE: set_tenant_context(user_id, project_id)
-    TE->>MCP: call_tool("naabu", args)
+    TE->>R: acquire(person) — the run's lease, taken on its first Kali call
+    R-->>TE: handle (instance, host, token)
+    TE->>MCP: call_tool("naabu", args) on the handle's client
     MCP->>S: HTTP POST /tools/naabu
     S->>K: Execute naabu command
     K-->>S: Port scan results
@@ -1082,13 +1082,13 @@ sequenceDiagram
 
 ### MCP Connection Retry Logic
 
-The `MCPToolsManager.get_tools()` method includes retry logic with exponential backoff to handle MCP server startup races:
+A person's sandbox is started on demand, so the agent connects to its five servers only when the first Kali call of a run, job, terminal or MCP command needs them. The router asks the orchestrator for the sandbox through the webapp, waits until it is healthy, and only then builds that sandbox's `MCPToolsManager` (`client_for` in `agentic/sandbox_router.py`), whose `get_tools()` still retries with a growing wait in case a server is slow to accept:
 
 ```
-Attempt 1 → fail → wait 10s → Attempt 2 → fail → wait 20s → ... → Attempt 5 → fail → continue without MCP tools
+Attempt 1 → fail → wait 2s → Attempt 2 → fail → wait 4s → Attempt 3 → fail → the sandbox counts as gone
 ```
 
-This prevents the agent from crash-looping when the Kali sandbox container takes longer to start than the agent.
+A run that uses no Kali tool starts no sandbox. When a sandbox is gone (stopped, replaced, or its servers never answered), the executor takes a fresh sandbox once and sends the call again; a second failure ends the call with "sandbox stopped during the call" rather than looping (`_execute_routed` in `agentic/tools.py`).
 
 ### Neo4j Query Flow (Text-to-Cypher)
 
@@ -1138,7 +1138,7 @@ flowchart TB
         C7["set PAYLOAD cmd/unix/reverse_bash"]
         C8["set RHOSTS 192.168.1.100"]
         C9["exploit"]
-        C10["msf_wait_for_session()"]
+        C10["sessions -l"]
     end
 
     C1 --> PROC
@@ -1155,12 +1155,13 @@ flowchart TB
     READER --> QUEUE
     QUEUE --> |Timing-based detection| OUTPUT[Clean Output]
 
-    C10 --> |Separate MCP tool| POLL[Poll for sessions]
-    POLL --> |sessions -l| PROC
+    C10 --> |same console, a later call| PROC
 
     style PROC fill:#5a5a5a,color:#fff
     style C10 fill:#5a5a5a,color:#fff
 ```
+
+The process lives in the person's own sandbox: each person has their own msfconsole and their own sessions, which end when that sandbox stops (after 8 hours without use while sessions hold it).
 
 ---
 
@@ -1221,6 +1222,7 @@ sequenceDiagram
 Three details worth understanding:
 
 - **Tenant filter is mandatory and automatic.** The agent's translator LLM is *not* asked to add `WHERE user_id = ... AND project_id = ...` itself. Instead, after the LLM produces a Cypher query, `Neo4jToolManager` rewrites the query to inject the tenant filter against every matched node. Even a deliberately malicious or hallucinated query cannot leak data from another project.
+- **Muted findings are invisible.** The same rewrite (`graph_db/tenant_filter.py`) excludes every `:Muted` node, whether a person muted it or a [Mute Rule](../../redamon.wiki/Mute-Rules.md) did. So Mute Rules are how an operator takes whole classes of noise (informational templates, missing headers, ungraded advisories) out of the agent's view, and a finding they hide is one the agent cannot reason about or report. Unmuting brings it back on the next question. See the `Muted` label in [GRAPH.SCHEMA.md](GRAPH.SCHEMA.md).
 - **Self-healing on syntax errors.** If Neo4j returns a Cypher syntax error (typo, wrong relationship name, etc.), the manager retries with the error message attached as context, and the LLM re-emits a corrected query. The retry budget is `CYPHER_MAX_RETRIES` (default 3). After exhaustion the failure is surfaced to the agent so it can ask a different question.
 - **Available in every phase.** Unlike most active tools that are gated by phase (nmap is dangerous, metasploit is exploitation-only), `query_graph` is allowed in `informational`, `exploitation`, AND `post_exploitation`. Reading what's already known is always safe.
 
@@ -1304,10 +1306,12 @@ sequenceDiagram
     O-->>B: tool_start (naabu)
     B-->>C: tool_start
 
-    Note over O: tool executes...
+    Note over O: tool executes (bounded by its deadline)...
 
     O-->>B: tool_output_chunk
     B-->>C: tool_output_chunk
+    O-->>B: tool_finished (tool returned, analysis pending)
+    B-->>C: tool_finished
 
     Note over O: Iteration 2, analyse previous output
 
@@ -1328,11 +1332,19 @@ sequenceDiagram
     B-->>C: task_complete
 ```
 
+A standalone tool's `tool_complete` carries the LLM's analysis, so it only fires after the next think turn. `tool_finished` is sent as soon as the tool itself returns; the card then freezes at the tool's real duration and reads "Analyzing output" instead of "Running" through that turn. Every root tool event (`tool_start`, `tool_output_chunk`, `tool_finished`, `tool_complete`) carries the step's `step_id`, and the frontend pairs cards by it: pairing by tool name let one lost `tool_complete` swallow the next same-name tool's completion.
+
+Each tool call is also bounded by a wall-clock deadline (`TOOL_DEADLINES_S` in [`agentic/tools.py`](../../agentic/tools.py): the tool's own server-side limit plus a margin). The MCP SSE transport cannot provide that bound itself: the sandbox's MCP servers send a keep-alive every 15s, which resets the client's `sse_read_timeout`, so a lost answer used to be awaited forever.
+
+**Reconnects.** Events sent while the browser's socket is down are not replayed; they exist only in the `ChatMessage` table. Every `connected` payload therefore carries `agent_running`, the server's live answer to "is this session's run still going?". On each (re)connect the drawer re-reads the conversation, reconciles it with what is on screen, and takes the spinner state from that flag; when the run is over, cards still marked running are closed as finished or interrupted. A run releases its task registration before draining its persist queue, so a page reconnecting during that drain is told the run is over. The socket stays open while a run is active even with the drawer closed, and Stop / guidance clicked while it is down wait in an outbox until the next `connected`.
+
+**Who a run acts for.** A socket's ticket names two accounts (RBAC step 5.3): `sub`, the person who opened the chat, and `ten`, the project's owner (`agentic/ws_ticket.py` `ticket_tenant`; a ticket without `ten`, from an older webapp, only ever named an owner and reads as `sub`). Nodes read the tenant with `get_tenant_id(state, config)` and the person with `get_identifiers(state, config)` ([`agentic/orchestrator_helpers/config.py`](../../agentic/orchestrator_helpers/config.py)): the graph reads and writes, the attack chain, the traffic tag, the run credentials and the MCP toolset lease are the tenant's; the session, the chat, the checkpoint thread, the Agent in the Loop scope and revocation are the person's. So a collaborator's run on a shared project lands in the owner's graph and stays the collaborator's conversation. The ticket's `cap` holds the approvals the person may give, and each answer, like each decision the project settings take unasked (an automatic move to exploitation, a dangerous call without confirmation, a Fireteam wave), is asked of the webapp again when it is made ([`agentic/decision_check.py`](../../agentic/decision_check.py), fail closed); [README.SECURITY_POSTURE.md](README.SECURITY_POSTURE.md) §9 has the rules.
+
 ### Wave Execution Events
 
 When the LLM emits `action: "plan_tools"`, multiple tools run concurrently inside a single agent iteration and the WebSocket stream carries a different event sequence than for sequential tool calls: a `plan_start` opens the wave, each parallel tool emits its own interleaved `tool_start` / `tool_output_chunk` / `tool_complete` events tagged with the same `wave_id`, then `plan_complete` closes the wave, and finally `plan_analysis` carries the combined LLM analysis once the next think iteration runs. The frontend renders the wave as a single grouped `PlanWaveCard` rather than as N independent tool cards.
 
-The full mechanics of waves, when the agent chooses them, how `asyncio.gather` runs the steps, the LLM decision schema, mutex protection for singletons, and how Wave Execution compares to other AI pentesters, live in the dedicated [Wave Execution chapter](#wave-execution-parallel-tool-plans).
+The full mechanics of waves, when the agent chooses them, how `asyncio.gather` runs the steps, the LLM decision schema, and mutex protection for singletons, live in the dedicated [Wave Execution chapter](#wave-execution-parallel-tool-plans).
 
 ---
 
@@ -1482,7 +1494,7 @@ In **plan mode**, only the dangerous tools within the wave are surfaced for conf
 
 #### Tool Mutex Groups (Wave & Fireteam Concurrency Safety)
 
-Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different agents in the same fireteam wave or different steps in the same `plan_tools` wave. These are declared in `TOOL_MUTEX_GROUPS` in [agentic/project_settings.py](../../agentic/project_settings.py):
+Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different agents in the same fireteam wave or different steps in the same `plan_tools` wave: a run's waves and Fireteam members all use the one sandbox of the person running it. These are declared in `TOOL_MUTEX_GROUPS` in [agentic/project_settings.py](../../agentic/project_settings.py):
 
 ```python
 TOOL_MUTEX_GROUPS = {
@@ -1568,7 +1580,7 @@ sequenceDiagram
 Independent of the configurable tool confirmation, a **deterministic hard guardrail** permanently blocks government, military, educational, and international organization domains. This guardrail:
 
 - **Cannot be toggled off**, it runs regardless of project settings
-- Is implemented identically in Python (`agentic/hard_guardrail.py`) and TypeScript (`webapp/src/lib/hard-guardrail.ts`)
+- Is implemented identically in Python (`agentic/orchestrator_helpers/hard_guardrail.py`) and TypeScript (`webapp/src/lib/hard-guardrail.ts`)
 - Blocks by TLD suffix patterns (`.gov`, `.mil`, `.edu`, `.int`, and country-code variants like `.gov.uk`, `.ac.jp`)
 - Blocks by exact domain match for 300+ intergovernmental organizations on generic TLDs (e.g., `un.org`, `nato.int`, `europa.eu`, `worldbank.org`)
 - Provides defense-in-depth alongside the soft LLM-based guardrail
@@ -2749,7 +2761,7 @@ The frontend renders each wave as a single grouped `PlanWaveCard` in the AgentTi
 
 ### Tool Mutex Groups (Concurrency Safety)
 
-Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different steps in the same wave (or from different fireteam members in the same fan-out). These are declared in `TOOL_MUTEX_GROUPS` in [`agentic/project_settings.py`](../../agentic/project_settings.py):
+Some tools have **singleton state inside the Kali sandbox** and cannot run concurrently, even from different steps in the same wave (or from different fireteam members in the same fan-out), which all run in the sandbox of the person running the chat. These are declared in `TOOL_MUTEX_GROUPS` in [`agentic/project_settings.py`](../../agentic/project_settings.py):
 
 ```python
 TOOL_MUTEX_GROUPS = {
@@ -2758,20 +2770,6 @@ TOOL_MUTEX_GROUPS = {
 ```
 
 For `execute_plan` waves, the orchestrator serialises mutex-grouped steps inside the otherwise-parallel `asyncio.gather`. For Fireteam, the deploy-time validator rejects any plan where two members claim tools in the same group. Future singletons (Playwright `navigate`, `/tmp/`-writing tools) are tracked as deferred items.
-
-### How It Compares to Other AI Pentesters
-
-Wave Execution is **not unique to RedAmon**, but the implementation depth varies sharply across the market. The 2026-04-19 audit produced this matrix (full discussion in the [Comparative Benchmark](#comparative-benchmark--redamon-vs-other-ai-pentesters), Section 5 "Tool Selection & Use"):
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Parallel tool waves | ✅ | ✅ | ❌ | ⚠️ | ✅ |
-| Tool-mutex groups (singleton protection) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Dangerous-tool confirmation gate (per wave) | ✅ | ❌ | ❌ | ❌ | ❌ |
-
-**RedAmon** runs `asyncio.gather` over a Pydantic-validated `ToolPlan` and serialises any mutex-grouped steps automatically. **PentAGI** runs parallel tool calls via Go goroutines but lacks both mutex protection and a confirmation gate. **Shannon** runs phase-internal agents in parallel via Temporal but the parallelism is at the *agent-phase* level rather than at the *tool* level inside a single agent step. **Strix** has tool execution in async tasks but the audit found no evidence that multiple tools run concurrently inside a single agent step (confirmed by direct grep, `asyncio.create_task` is used for individual tool isolation, not wave parallelism). **PentestGPT** is sequential by design.
-
-The combination of *parallel waves* + *mutex protection* + *per-wave confirmation gate* exists in only one system. The mutex protection in particular is what makes wave execution safe to combine with Fireteam fan-out: if the root agent deploys three fireteam members and each member's first tool wave wants Metasploit, RedAmon will serialise them automatically; every other system in the benchmark would race on the singleton.
 
 ### Settings
 
@@ -2976,6 +2974,18 @@ Findings are **not** re-extracted here. Each member writes its own `ChainStep` a
 | `FINDING_AFFECTS_TECH` | `Technology` | Technology.name appears as substring in `evidence` (case-insensitive) |
 
 The regex scan exists because the LLM frequently leaves the structured `related_cves` / `related_ips` fields empty while naming CVEs, paths, and ports inline in evidence prose. All MATCHes are tenant-scoped (`user_id`, `project_id`) and missing targets are silently skipped, a finding never fails due to a missing bridge.
+
+#### Finding -> Priority Board: promotion
+
+A `ChainFinding` is session history: a new node at every sighting, deleted with its chat. So the writer also **promotes** a sighting that names a weakness to fix into the agent's own `Vulnerability {source: "agent"}`, which the Priority Board, triage, the report, Insights and the mute rules read like any scanner's finding. The model never writes that node: the writer decides its id, its source and its proof.
+
+- **What the model fills.** Each `ChainFindingExtract` also carries what was tested: `weakness` (a closed vocabulary; anything else becomes `""`), `url` (its query values dropped), `http_method`, `parameter` (a name, never its value), `port` and `cwe_ids`. `parsing._normalize_chain_findings` cleans them, and the fireteam roll-up keeps them.
+- **Which sightings.** `promotion_decision` ([graph_db/agent_vulnerability.py](../../graph_db/agent_vulnerability.py)) promotes outcomes and confirmed vulnerabilities at confidence 50 or more, promotes an information disclosure, a configuration finding or a `custom` one (with a known weakness) only from low severity up, and never promotes a recon fact or a flaw's consequence (a service, a defence, an exploit module, lateral movement, persistence, denial of service, social engineering). A sighting whose `CONFIRMS` already proved a recon finding is not promoted: that finding carries the board row. The project switch `agentVulnPromotion` (on by default) turns promotion off.
+- **Key and anchor.** One node per weakness, host, port, route template, method, parameter and CVE, so every later sighting, in any session, lands on the same node. It hangs off a recon node the project already holds (BaseURL, Port, IP, Subdomain, the apex Domain); with none, the sighting stays a ChainFinding only. The sighting links to it with `(ChainFinding)-[:EVIDENCES]->(Vulnerability)`.
+- **Proof.** `agent_proven` is set when an outcome type (exploit success, access gained, privilege escalation, credential found, remote code execution, data exfiltration, session hijacked) reaches confidence 70 from a step that succeeded: a plan wave counts when any of its steps succeeded, and `_write_exploit_success` passes success itself. It never goes back to false, so deleting the chat that proved a finding does not lower its score. An outside brain driving the run (Agent in the Loop) cannot demonstrate a finding by saying so: proof needs RedAmon's own tool step to succeed.
+- **Where it runs.** Inside `_write_finding` and `_write_exploit_success`, on the chain writer's thread, in a transaction of its own after the ChainFinding and its bridges have committed, with the evidence secret-redacted first. A promotion error is logged and never retried, so a failure never writes a second ChainFinding. The promotion locks the session's `AttackChain` first, so one that lands after its chat was deleted writes nothing.
+- **Deleting a session** asks whether to keep the findings the agent found in it (the default) or also delete the ones only that session saw; deleting them needs `graph:edit`. A finding another session also saw, or one a person decided, muted or put in a fix item, is always kept.
+- **Mute rules at chain end.** Recon's end-of-scan mute sweep reaches only recon's own sources, so when `fire_update_chain_status` closes a chain it hands the agent findings to the project's mute rules ([chain_end_sweep.py](../../agentic/orchestrator_helpers/chain_end_sweep.py)). The hand-off is queued on the writer thread behind the chain's earlier writes, so the last promotions are in the graph, and it only schedules the sweep on a worker of its own: the sweep's project read (30 s timeout) and paged sweep never hold the writer. The sweep reads the project with the internal key and runs only when the rules are active on new scans (`applyToScans`), when the answer carries an exemptions list (none would re-mute what a person unmuted), and when the project's owner is still the tenant. It then calls `apply_node_filters` with the exemptions, `sources=['agent']`, `touched_since` = the chain's `created_at` (so it reaches every agent finding seen since the chat began, another chat's in that window included) and a 60 s deadline; a demonstrated finding is kept by the `g_agent` guard. It never raises: a failure is logged, and the same chat's next task or "Apply to current graph" reconciles it.
 
 ### Streaming Event Vocabulary
 
@@ -3216,8 +3226,8 @@ The agent enforces three layered guardrails on every target it might touch. Each
 
 | Layer | File | Mechanism | Toggleable? | When evaluated |
 |---|---|---|---|---|
-| **Hard** | [agentic/hard_guardrail.py](../../agentic/orchestrator_helpers/hard_guardrail.py) | Pure regex/string match against TLD patterns + ~200-domain exact set | **No**, non-disableable | At `initialize_node`; also re-checked in `think_node` when injecting the scope reminder |
-| **Soft** | [agentic/guardrail.py](../../agentic/orchestrator_helpers/guardrail.py) | LLM-based "is this safe to scan" classifier with retry | Yes, `AGENT_GUARDRAIL_ENABLED` | At `initialize_node` after hard guardrail passes |
+| **Hard** | [agentic/orchestrator_helpers/hard_guardrail.py](../../agentic/orchestrator_helpers/hard_guardrail.py) | Pure regex/string match against TLD patterns + ~200-domain exact set | **No**, non-disableable | At `initialize_node`; also re-checked in `think_node` when injecting the scope reminder |
+| **Soft** | [agentic/orchestrator_helpers/guardrail.py](../../agentic/orchestrator_helpers/guardrail.py) | LLM-based "is this safe to scan" classifier with retry | Yes, `AGENT_GUARDRAIL_ENABLED` | At `initialize_node` after hard guardrail passes |
 | **Scope reminder** | [agentic/orchestrator_helpers/nodes/think_node.py](../../agentic/orchestrator_helpers/nodes/think_node.py) (lines ~289-305) | Prompt-level injection: "you must only operate against the project's configured target" | Implicit (depends on hard-block status + `AGENT_GUARDRAIL_ENABLED`) | Every think iteration |
 
 ### Hard Guardrail, The Floor
@@ -3240,6 +3250,8 @@ blocked, reason = is_hard_blocked(domain)
 
 The list is mirrored byte-for-byte in `webapp/src/lib/hard-guardrail.ts` so the frontend can pre-flight a target before it ever reaches the agent.
 
+In IP mode an address is never hard-blocked, but a Hostnames on target IPs include entry names hosts a `record_filter` run scans under: `_run_scope_checks` in `initialize_node` runs `guardrail_names()` (the include entries) through `first_hard_blocked`, and one blocked entry refuses the session. Recon's copy (`recon_settings/hard_guardrail.py`) checks every candidate name again before it is scanned.
+
 ### Soft Guardrail, LLM Judgment
 
 Configurable check that asks the LLM whether a target is safe. Catches well-known commercial sites and infrastructure that hard rules can't enumerate.
@@ -3253,7 +3265,9 @@ Configurable check that asks the LLM whether a target is safe. Catches well-know
 **LLM mode:**
 
 - **Domain mode**, single prompt asking allow/block for one domain
-- **IP mode**, reverse-DNS resolves all public IPs, then asks allow/block based on the resolved hostnames (one batched call)
+- **IP mode**, `resolve_ips` reverse-resolves each public target entry (`socket.gethostbyaddr` in a worker thread; a range by its first address; private addresses skipped), then asks allow/block based on the resolved hostnames (one batched call). A `record_filter` project's include entries (`ip_soft_guardrail_names`) are judged in a second call, only when the IPs pass; both go through `_invoke_guardrail`, so a loop model's failure in either is raised at once, never retried
+
+> **The reverse-DNS lookups run in every hostname mode, `ip_only` included** (decision D-25). They happen at chat-session start (`_run_scope_guardrail` in `initialize_node`, while `AGENT_GUARDRAIL_ENABLED` is on) and whenever the webapp asks `POST /guardrail/check-target`: project creation (form and MCP `create_project`) and a save that changes an IP project's targets or hostname policy, while `targetGuardrailEnabled` is on. **Hostnames on target IPs** governs what the recon scan sends: in `ip_only` the scan sends nothing name-related (no PTR query, no passive-DNS call, no name as SNI or Host), and this safety check is the one documented exception. The queries go to the agent's resolver, never a packet to the target addresses, and the names they return are judged and discarded: never recorded in the graph, never scanned.
 
 The system prompt is intentionally lenient: "When in doubt, ALLOW. Only block domains you are absolutely certain belong to the categories listed above." It blocks tech giants (google, amazon, microsoft, apple, meta, netflix, oracle, salesforce, ibm, intel, nvidia, etc.), major clouds (aws, gcp, azure, cloudflare, akamai, fastly), social media (instagram, tiktok, linkedin, reddit, snapchat, youtube, twitch, discord, telegram, whatsapp), banks (paypal, stripe, visa, mastercard, jpmorgan, chase, etc.), e-commerce platforms, healthcare, news/media, and major OSS foundations (apache, mozilla, wikipedia).
 
@@ -3282,7 +3296,14 @@ This is belt-and-suspenders for prompt-injection scenarios where the operator pa
 |---|---|---|
 | `AGENT_GUARDRAIL_ENABLED` | `true` | Master switch for the **soft** layer and the prompt-level scope reminder. Hard guardrail ignores it |
 | `TARGET_DOMAIN` | `""` | Project's authorised target, the scope-guardrail prompt is built around this |
-| `IP_MODE` | `false` | Treat the project as IP-scoped (skips the domain hard-block check, runs the soft layer over IP→hostname resolution instead) |
+| `IP_MODE` | `false` | Treat the project as IP-scoped (the hard check covers the hostname include entries instead of a domain; the soft layer judges the reverse-DNS names of the public target IPs, then the include entries) |
+| `IP_HOSTNAME_MODE` | `ip_only` | Hostnames on target IPs. Sets what the scope text says a hostname is and, in `record_filter` / `scan_all`, lists the scanned names; it does not change the soft guardrail's reverse-DNS lookups |
+
+### IP mode: the scope the agent sees
+
+`compact_ip_scope_text` (`agentic/scope_groups.py`) writes an IP-mode project's scope as the target entries as configured (a CIDR stays one entry, at most 100 shown) and one line for the hostname mode: `ip_only` and `record_only` say no hostname is a target and none may be sent as `Host` or SNI (recorded names are ExternalDomain nodes for reference only); `record_filter` and `scan_all` list the names the last scan selected (`Subdomain {source: 'ip_hostname_selection', ip_hostname_reason: 'scanned'}` that the current policy still admits, re-checked with `normalize_name`, at most 50 shown) with the rule to `dig` each one before use and drop it if any address is not a target. Recorded names never reach the prompt: they are target-influenced text. `scope_signature` changes with the mode, the filters, the caps and the scanned set. Auth-profile credentials and the login-recording scope stay the target IPs in every mode.
+
+The agent's traffic replay and browser requests (`/traffic/replay`, `/traffic/browser`) check the origin host before preparing the request (`_ip_mode_send_refusal` in `agentic/api.py`): in an IP-mode project its live addresses must all be target IPs (`address_verdict`), and an RoE-excluded host is refused. Domain projects are unchanged. The check is always on; the shared capture proxy holds no project id or target list, so it lives here.
 
 ---
 
@@ -3348,7 +3369,7 @@ flowchart TB
 
 | Field | Owner | Purpose |
 |---|---|---|
-| `_roe_warnings` | `initialize_node` | Pre-computed timing warnings (engagement ended, outside time window) injected into prompt by `think_node` |
+| `_roe_warnings` | `initialize_node` | Timing warnings (engagement ended, outside time window), recomputed every turn and injected into the prompt by `think_node` |
 
 ### Why Both Prompt-Level and Code-Level?
 
@@ -3659,7 +3680,7 @@ sequenceDiagram
     MSF-->>A: "Sending stage..." (streamed via progress chunks)
 
     Note over A: Session detected via inline output analysis
-    A->>MSF: msf_wait_for_session(timeout=120)
+    A->>MSF: sessions -l
     MSF-->>A: Session 1 opened
 
     A->>A: Request phase transition to post_exploitation
@@ -3987,7 +4008,9 @@ classDiagram
 | `STEP_IDENTIFIED` | ChainStep → Technology | Technology identified during this step |
 | `FOUND_ON` | ChainFinding → IP / Subdomain | Where the finding was discovered |
 | `FINDING_RELATES_CVE` | ChainFinding → CVE | CVE related to the finding |
-| `CREDENTIAL_FOR` | ChainFinding → Service / Port | Service/port the credential works on |
+| `FINDING_AFFECTS_ENDPOINT` / `_PORT` / `_TECH` | ChainFinding → Endpoint / Port / Technology | Regex-matched from the finding's evidence text |
+| `CONFIRMS` | ChainFinding → a recon finding | The agent proved this specific finding, so the Priority Board scores it as proven (from a reported id only, tenant-scoped). Never aimed at the agent's own Vulnerability, so a chat cannot prove its own earlier claim: a re-test reaches that node through promotion, keyed on what was tested |
+| `EVIDENCES` | ChainFinding → Vulnerability `{source: "agent"}` | This sighting is one of the agent's own finding's evidence (see [promotion](#finding---priority-board-promotion)). The finding's live sessions are read through it, so a deleted chat drops out on its own |
 
 ```mermaid
 flowchart LR
@@ -4230,15 +4253,44 @@ flowchart TB
     MEMORY --> RESUME
 ```
 
+### Kali Sandbox Isolation (per person)
+
+The Kali tools run in one sandbox container per person, not one for the installation ([README.KALI_SANDBOX.md](README.KALI_SANDBOX.md) has the full design):
+
+- **Routed by person, never by tenant.** The person is the run's actor (`current_run_actor`, `agentic/decision_check.py`), the owner of the MCP token, the terminal ticket's `sub`, or whoever started the triage run or Tradecraft job (`sandbox_user()` in `agentic/sandbox_router.py`). The tenant (the project's owner) still decides whose graph, traffic and keys the call touches. Work that carries no person is refused, never sent to some other sandbox.
+- **What a sandbox can see.** It mounts only the project folders its person may run the agent on: their own projects, plus the projects shared with them whose toggles include "Use AI agent" or "Exploitation & shells" (computed by the webapp from `webapp/src/lib/authz/`). It never mounts the workspace root or `.staging`. Its output folder is the person's own `mcp/output/users/<key>`.
+- **Its own tokens, network and limits.** Each container gets two random tokens of its own, a private network (`redamon-sbx-<key>` in `10.214.0.0/16`) shared only with the agent and the capture proxy, and its own memory, process and CPU limits; the memory governor admits it like a scan.
+- **Act-as.** An admin acting as a member works in that member's separate `act_as` sandbox, which mounts only the member's own projects.
+- **Lifetime.** A sandbox stops after 20 minutes without use, or 8 hours when only live sessions or a tunnel hold it; losing access to a project stops every sandbox that mounts it. A stop removes the container, so `/tmp` and anything installed at run time are gone.
+- **Lent keys.** The project owner's WPScan, URLScan and ProjectDiscovery keys reach only the sandbox of the person running the agent on that project, where that person can read them while their runs use them; the share dialog says so.
+
 ### Internal-Endpoint Authentication (STRIDE D3)
 
-The agent's billed-LLM REST endpoints - `/llm/ffuf-extensions`, `/llm/nuclei-tags`, `/llm/waf-classify`, `/llm/nuclei-fp-filter`, `/llm/takeover-classify`, `/guardrail/check-target`, `/roe/parse`, `/models`, `/llm-provider/test` - are gated by `agentic/llm_guard.py` (a FastAPI dependency):
+The agent's billed-LLM REST endpoints - `/llm/ffuf-extensions`, `/llm/nuclei-tags`, `/llm/waf-classify`, `/llm/nuclei-fp-filter`, `/llm/takeover-classify`, `/guardrail/check-target`, `/roe/parse`, `/skill-metadata/generate`, `/models`, `/llm-provider/test` - and the native Jev endpoints (TypeSafe or OpenRouter) - `/jev/ffuf-extensions`, `/jev/nuclei-tags`, `/jev/waf-classify`, `/jev/takeover-classify`, `/jev/ffuf-base-paths`, `/jev/page-type`, `/jev/tool-health`, `/jev/crawl-seed-order`, `/jev/serialized-classify`, `/jev/route-privacy-rank`, `/jev/route-exposure-assess` - are gated by `agentic/llm_guard.py` (a FastAPI dependency). The `/jev/*` endpoints share the same per-user budget, and additionally bind the project to its owner before loading the exact owner-owned configuration selected by `Project.jevProviderId` (`agentic/jev_client.py`). There is no first-provider fallback:
 
-- **Auth**: constant-time (`hmac.compare_digest`) `X-Internal-Key`, accepting either `INTERNAL_API_KEY` or the scoped `SCANNER_API_KEY`. Fails **open** with a one-time warning only when neither secret is set (dev), closing as soon as the key exists.
+- **Configuration**: add named TypeSafe or OpenRouter Jev entries in Settings → LLM Providers, then explicitly select one in each project's Jev panel. Ordinary chat OpenRouter entries cannot be reused. A project with no selection runs every Jev hook on its deterministic fallback (existing projects get a one-time backfill, below). Deleting a configuration clears affected selections. Imports and presets never copy account-scoped provider ids.
+- **Transport**: native System One only, pinned Jev 1.13 (`jev-1.13.0` direct; `typesafe/jev-1.13` on OpenRouter), fixed server-owned origins, TLS, five-second single attempts, no redirects, retries or backend failover. OpenRouter payloads stay below 32,000 serialized bytes, where TypeSafe switches to its slower, less accurate long-context mode: the hooks split their batches under that budget, and only a single item that cannot fit on its own is refused (the hook then uses its fallback). No Jev Router or chat emulation.
+- **Testing**: the provider test is always a free key and model-metadata check, never a billed decision call, so it does not prove inference access or remaining credit. Keys remain in account storage and trusted webapp↔agent transit, never recon payloads or browser responses.
+- **Upgrade**: projects that existed before per-project selection get their owner's TypeSafe row selected once, by `webapp/scripts/backfill-jev-provider-selection.mjs` (before the change a user could hold at most one Jev row, so the choice is unambiguous). A selection cleared afterwards stays cleared.
+
+The endpoint controls remain:
+
+- **Auth**: constant-time (`hmac.compare_digest`) `X-Internal-Key`. The scan containers' `/llm/*` and `/jev/*` take the master `INTERNAL_API_KEY`, or the scoped `SCANNER_API_KEY` together with the scan's job credential (`X-Redamon-Job`, `require_master_or_job_credential`, RBAC step 1.16): the route then acts for the credential's tenant and project and refuses a body naming anyone else, and asks the webapp on every call whether that project still exists and belongs to the tenant (403 `job_credential_project_gone`; 503 `job_credential_project_unverifiable` when the webapp cannot say). They fail closed (503) without a configured master key; the other billed routes take the master key only.
 - **Rate limit**: a stdlib token bucket keyed by `(user_id, source-ip)` (`LLM_GUARD_RATE_CAPACITY`, `LLM_GUARD_RATE_REFILL_PER_SEC`).
 - **Spend cap**: a per-user rolling daily call ceiling (`LLM_GUARD_DAILY_CALL_CAP`), returning 429 when exceeded.
 
 So multi-tenant isolation is now enforced at the API layer too (auth + rate + spend), not only at the database-query level. The webapp proxies and recon planners attach the key automatically.
+
+Two agent endpoints WRITE the graph on the webapp's behalf and take the stricter `require_master_internal_auth`, which accepts the master `INTERNAL_API_KEY` only and rejects `SCANNER_API_KEY`: a compromised scan container must not be able to hide findings from the operator and the agent.
+
+- `POST /graph/node-filters/preview` counts what draft Mute Rules would do and writes nothing. It runs in the request's worker thread, at most two at once and one per project, and stops at a 20 s deadline with its counts marked partial.
+- `POST /graph/node-filters/apply` starts an "apply to current graph" in a background thread (`agentic/node_filter_runs.py`) and answers 202. It receives only a run id: it fetches the rules the webapp snapshotted into that `NodeFilterRun` over `/api/internal/node-filter-runs/[runId]`, heartbeats every 30 s, stops when the webapp says so (Stop, a project delete, a version activation) or after two failed heartbeats, and always reports how it ended to `.../finish`. Preview and apply call the same sweep (`apply_node_filters` in `graph_db/mixins/node_filter_mixin.py`), so a preview's counts are what an apply writes.
+
+The plugin platform's router ([plugin_api.py](../../agentic/plugin_api.py)) takes `require_master_internal_auth` on all four of its endpoints, and only the webapp's Gateway calls them; plugin code cannot reach the agent's network at all.
+
+- `GET /plugins/skill-parts` and `POST /plugins/skill-parts/validate` serve the overridable built-in skill parts and judge a proposed value with the same rules the seam applies at use (see "Plugin Overrides of Built-In Skill Text" above).
+- `POST /plugins/text/validate` judges a proposed replacement for a whole plain text, such as a user's own skill: `{text, baseText, maxChars}` → `{ok, errors}`. It refuses an empty or unchanged text, a NUL, more than `maxChars` UTF-16 code units (JavaScript's `.length`; `maxChars` is 1 to 1,000,000), and the reserved markers, prompt-section headings and invisible characters of the part validator, except those `baseText` already holds.
+- `POST /plugins/llm/invoke` runs one model call for a plugin, on the model the user chose for that plugin and with that user's own provider key, so no key ever reaches plugin code. It validates the messages (`system`/`user`/`assistant` only), `max_tokens` (1 to 16,000) and `temperature` (0 to 2), and echoes `model_used`. It deliberately skips `require_internal_auth`'s shared per-user cap: plugin calls have their own daily cap in the webapp (`PLUGIN_LLM_DAILY_CALL_CAP`), so a plugin cannot exhaust the user's other LLM features. No endpoint here reads a project's settings; a model call outside a session task would otherwise read another tenant's last-loaded settings.
 
 ### Phase-Based Access Control
 
@@ -4310,9 +4362,13 @@ When a Deep Think pre-step runs, its `usage_metadata` is added to `_dt_in` / `_d
 
 ---
 
+## AI Navigator (agentic/navigator/)
+
+A separate, read-only chat that never touches the orchestrator above: `POST /navigator/chat` (master key) streams NDJSON events for one run. The router classifies the message into `docs`, `graph`, `records`, `workspace` or `direct`; each chosen route runs a bounded tool loop (6 tool calls, 20 per run) in parallel; a synthesizer streams the answer (one route answers alone). The docs route reads the wiki checkout mounted at `/app/wiki` through a local BM25 index with github-slugger anchors (`wiki_index.py`) and cites only the sections it read (`citations.py`); the graph route has local schema tools; every project read is a callback to the webapp (`remote_tools.py`) with the run's credential, so the agent holds no project data. The model is the person's own (`_build_feature_llm`, loop models refused) and every call carries `metadata.user_id`. `/navigator/stop`, `/navigator/stop-all` and `/emergency-stop-all` cancel runs; a client disconnect cancels the run's task. Nothing logs message text, tool results or Cypher.
+
 ## Knowledge Base Integration
 
-When the agent calls `web_search` (or any retrieval tool), the request is routed through a federated KB-first pipeline: **knowledge base** (curated infosec corpus) → **web search fallback**. Configured per-project via the webapp; defaults inherited from `agentic/kb_config.yaml`.
+When the agent calls `web_search` (or any retrieval tool), the request is routed through a federated KB-first pipeline: **knowledge base** (curated infosec corpus) → **web search fallback**. Configured per-project via the webapp; defaults inherited from `services/knowledge_base/kb_config.yaml` (baked into the agent image as the `knowledge_base` package).
 
 | Setting | Default | Purpose |
 |---|---|---|
@@ -4326,7 +4382,7 @@ When the agent calls `web_search` (or any retrieval tool), the request is routed
 | `KB_OVERFETCH_FACTOR` | inherits yaml | How many extra chunks to fetch before MMR truncates |
 | `KB_SOURCE_BOOSTS` | inherits yaml | Per-source ranking multipliers (e.g. boost CISA KEV for known-exploited CVEs) |
 
-When `KB_ENABLED=null`, the project inherits the top-level `KB_ENABLED` flag from `agentic/kb_config.yaml`. This lets ops disable KB system-wide for testing without touching every project.
+When `KB_ENABLED=null`, the project inherits the top-level `KB_ENABLED` flag from `services/knowledge_base/kb_config.yaml`. This lets ops disable KB system-wide for testing without touching every project.
 
 ---
 
@@ -4370,7 +4426,25 @@ Two sibling orchestrators live alongside the main pentest agent under [agentic/c
 
 ### Cypherfix Triage
 
-LLM agent that triages findings produced by the pentest run, clusters duplicates, scores severity, drops false positives, and generates remediation handles consumable by the codefix agent. Lives in [agentic/cypherfix_triage/](../../agentic/cypherfix_triage/) with its own `orchestrator.py`, `state.py`, `tools.py`, `websocket_handler.py`, and `prompts/`.
+Scores every finding, groups the ones that share a fix, has an LLM check the
+evidence behind each judgeable one, and writes the fix list the codefix agent
+consumes. The scoring model (`score_model.py`) is pure and needs no LLM; the
+review corrects FACTORS against quoted evidence and never produces a score.
+
+Each finding carries three stored layers: the rules' BASE, a REVIEW (the built-in
+AI's, or an external agent's over MCP), and a person's DECISION.
+`score_model.combine_layers` is the only producer of the final score, both in a
+run and in the instant rescore a verdict or an MCP review triggers. A review
+lasts while its evidence hash is unchanged, so the next run keeps it; a run never
+reviews over a still-valid external review and never writes a decision.
+
+Everything before the publish happens in memory; the publish re-reads each
+finding's decision and review under its lock, so a verdict given mid-run wins. A
+run that is stopped or refused leaves the previous ranking exactly as it was, and
+a Stop is refused once the run is publishing. Runs start from the websocket or
+headless (`POST /triage/runs`, used by MCP `start_triage_run`). Lives in
+[agentic/cypherfix_triage/](../../agentic/cypherfix_triage/); see
+[README.CYPHERFIX_AGENTS.md](README.CYPHERFIX_AGENTS.md) for the full design.
 
 ### Cypherfix Codefix
 
@@ -4402,367 +4476,13 @@ Both companion orchestrators reuse [agentic/key_rotation.py](../../agentic/orche
 
 ---
 
-## Comparative Benchmark, RedAmon vs. Other AI Pentesters
-
-This chapter is an **impartial, code-verified feature comparison** of RedAmon against the four other open-source AI pentesting agents that meaningfully overlap its scope: **PentAGI**, **PentestGPT**, **Strix**, and **Shannon**. The comparison is structured as a series of capability matrices across 14 architectural dimensions, plus an aggregate scoreboard, plus a per-system "where this leads" summary that is deliberately written without RedAmon-favorable framing. This is a feature inventory, not a marketing piece, RedAmon does not win every dimension and the matrices show exactly where competitors lead.
-
-Every cell in the matrices below was audit-verified against the current `main` branch of each system on **2026-04-19**. The audit rule is strict: a feature is marked present only if it is in code on the main branch, no roadmap items, no documentation claims unsupported by source.
-
-### Methodology
-
-Three rules govern this comparison:
-
-1. **Code over documentation.** A feature is marked "present" only if it is in code on the `main` branch, no roadmap items, no planned features, no claimed-but-unimplemented capabilities. Where a system's README claims a feature that the audit did not find in source, the audit decision wins.
-2. **Conservative scoring.** Three states are used: **✅ full** (the feature is implemented and in active use), **⚠️ partial** (present but limited, single-layer, or accessible only with significant configuration work), **❌ absent**. Aggregate scoring assigns ✅ = 1.0, ⚠️ = 0.5, ❌ = 0.
-3. **Coverage is not quality.** Two systems with the same ✅ on the same row can implement the feature at very different depths. The matrices are an inventory of *which agentic primitives exist where*, not a quality verdict. Quality and operational outcomes are measured by the empirical harness in the internal benchmark.
-
-### Systems Under Comparison
-
-| System | Language / Stack | Paradigm | License | Audited at |
-|---|---|---|---|---|
-| **RedAmon** | Python · LangGraph · Postgres · Neo4j | Phase-gated SG-ReAct + bounded fireteam | Proprietary | `master` |
-| **PentAGI** | Go · Postgres · pgvector · optional Neo4j | Hierarchical multi-agent (15 `MsgchainType` prompt-driven roles) | Open source | `main` |
-| **PentestGPT** | Python · Claude Agent SDK · TUI | Single-agent thin wrapper with 5-state FSM | Open source | `main` (v1.0) |
-| **Strix** | Python · litellm · Docker | Dynamic multi-agent graph + skill library | Open source | `main` |
-| **Shannon** | TypeScript · Temporal · Claude Agent SDK | Temporal-orchestrated 5-phase pipeline | AGPL-3.0 | `main` (Lite) |
-
-Symbols used in every matrix below: **✅** full · **⚠️** partial · **❌** absent.
-
-### 1. Orchestration & Topology
-
-How the agent or agents are arranged, how they spawn, and how they execute concurrently.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Single-agent control loop | ✅ | ⚠️ | ✅ | ✅ | ✅ |
-| Multi-agent hierarchy | ⚠️ | ✅ | ❌ | ✅ | ✅ |
-| Dynamic agent spawning at runtime | ❌ | ❌ | ❌ | ✅ | ❌ |
-| Bounded parallel fan-out (fireteam / fixed wave) | ✅ | ❌ | ❌ | ❌ | ✅ |
-| Thread-based parallelism | ❌ | ❌ | ❌ | ✅ | ❌ |
-| `asyncio.gather`-based parallelism | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Goroutine-based parallelism | ❌ | ✅ | ❌ | ❌ | ❌ |
-| Durable workflow orchestrator (Temporal etc.) | ❌ | ❌ | ❌ | ❌ | ✅ |
-| Feature-flagged parallelism toggle | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Subtotal (max 9.0)** | **5.5** | **2.5** | **1.0** | **4.0** | **4.0** |
-
-**What each row in this matrix means.** *Single-agent control loop* asks whether the system has even one classical "think → act → observe" loop, the absolute minimum requirement to call something an agent at all. *Multi-agent hierarchy* asks whether multiple distinct agent roles coexist and can call each other. *Dynamic agent spawning at runtime* is the strongest "emergent topology" marker: a system passes only if a running agent can decide to instantiate a new agent during execution, not just at startup. *Bounded parallel fan-out* is the disciplined alternative, a fixed-shape wave that runs N pre-declared specialists in parallel and merges their results back. The next four rows pin down the *concurrency mechanism* itself: *thread-based* (OS threads), *asyncio.gather-based* (cooperative coroutines on a single event loop), *goroutine-based* (Go's lightweight green threads), and *durable workflow orchestrator* (Temporal-style activities that survive crashes through replay). *Feature-flagged parallelism toggle* identifies systems where parallelism can be switched off per project, collapsing the agent back to a single sequential loop for cost-sensitive engagements.
-
-**What the comparison reveals.** The five systems have made five genuinely different bets on topology. **Strix** bets on emergence, its `agents_graph_actions` literally adds new agent nodes to the graph during execution, letting the agent design its own coordination at runtime. **Shannon** bets on durability, its Temporal-orchestrated pipeline runs each phase as an activity that can replay deterministically after any backend crash. **PentAGI** bets on language-level concurrency, Go goroutines spawned by the flow controller (`pkg/controller/flow.go:55`) carry agent invocations across its 15 `MsgchainType` roles. **RedAmon** bets on bounded predictability, a small, fixed set of parallel patterns (single tool, plan_tools wave, fireteam fan-out) all sit inside a strict LangGraph state machine where every transition is auditable. **PentestGPT** does not bet on concurrency at all; it is a single sequential agent, and it accepts that constraint deliberately to keep its TUI experience clean and its state machine small (5 explicit states). There is no single winner row-by-row, RedAmon and Shannon tie on bounded fan-out, only Strix has dynamic spawning, only Shannon has Temporal durability, only RedAmon has the parallelism toggle. The aggregate (RedAmon 5.5, Shannon 4.0, Strix 4.0, PentAGI 2.5, PentestGPT 1.0) reflects breadth of mechanisms, not a "best topology" verdict.
-
-**Operational implications for the operator.** If the engagement is short (under one hour) and interactive, parallelism barely matters, PentestGPT's simplicity wins by getting out of the operator's way. If the engagement is a multi-objective long-horizon scan where backend failures are expected (cloud preemption, container restart, deploy mid-run), Shannon's Temporal durability is decisive: nothing else can replay an in-flight workflow at activity granularity. If the engagement requires investigating many independent attack angles concurrently *and* every action must be defensible in an audit trail, RedAmon's bounded fireteam is the right shape, N specialists running in parallel, each writing attributed `ChainStep` rows to the persistent attack chain, all under the same guardrail stack. Strix's emergent topology is best suited to research scenarios where the operator wants to study what coordination patterns an agent invents when given freedom. PentAGI's goroutines are an internal implementation detail more than a user-facing differentiator, the operator sees a unified flow, not 15 individual agents.
-
-### 2. Control Flow & State Management
-
-How the agent's execution is structured, paused, and resumed.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Graph-based state machine (LangGraph) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Custom async / event-driven loop | ❌ | ✅ | ⚠️ | ✅ | ⚠️ |
-| Explicit FSM states | ⚠️ | ⚠️ | ✅ | ⚠️ | ⚠️ |
-| Pub/sub event bus | ⚠️ | ⚠️ | ✅ | ⚠️ | ❌ |
-| Phase-gated execution | ✅ | ❌ | ❌ | ❌ | ✅ |
-| Pause / resume / instruction injection | ✅ | ⚠️ | ✅ | ⚠️ | ❌ |
-| **Subtotal (max 6.0)** | **4.0** | **2.5** | **3.5** | **2.5** | **2.0** |
-
-**What each row in this matrix means.** *Graph-based state machine (LangGraph)* asks whether the agent's flow is described as a formal graph of named nodes connected by labelled edges, the strongest possible structure, because every possible transition is enumerable and auditable. *Custom async / event-driven loop* asks whether the system instead uses an imperative loop where flow is determined by code paths and message routing rather than a declarative graph. *Explicit FSM states* asks whether the agent's lifecycle is defined as a finite set of named states (e.g. IDLE / RUNNING / PAUSED), weaker than a graph but stronger than implicit state. *Pub/sub event bus* asks whether components communicate through published events rather than direct method calls, important for decoupling the UI from the agent core. *Phase-gated execution* asks whether the agent's available actions change depending on which engagement phase it is currently in (informational / exploitation / post-exploitation). *Pause / resume / instruction injection* asks whether the operator can interrupt the running agent at any point, optionally inject new context, and resume cleanly.
-
-**What the comparison reveals.** Only **RedAmon** uses a formal graph-based state machine, its 14-node LangGraph is the strongest control-flow structure in the benchmark. The other four systems all use some form of imperative async loop, but with very different degrees of state discipline. **PentestGPT** is the surprise winner of this category in the operator-experience sense: its tiny but extremely well-designed explicit FSM (`AgentState` enum: IDLE → RUNNING → PAUSED → COMPLETED → ERROR) plus its event-bus (`EventBus` decoupling TUI from agent) is what makes Ctrl+P pause and Ctrl+R resume feel instantaneous. **Shannon's** Temporal workflow gives it phase gating (the 5-phase pipeline is enforced sequentially) but no interactive pause, Temporal workers are ephemeral, so there is no live process to interrupt. **PentAGI's** flow status enum (`created, running, waiting, finished, failed`) explicitly rejects "paused" as invalid; "waiting" exists but only for user-input gates baked into the prompt, not for arbitrary operator interruption. **Strix's** loop is async but state lives implicitly inside the agent graph and the iteration counter, pause is partial at best. The category subtotals (RedAmon 4.0, PentestGPT 3.5, PentAGI 2.5, Strix 2.5, Shannon 2.0) reflect a real spread.
-
-**Operational implications for the operator.** Control-flow structure is the difference between *understandable* agents and *opaque* ones. With RedAmon, an operator with the LangGraph diagram in hand can read the source and predict every transition, there are no hidden side paths. With PentestGPT, the FSM gives the operator a clear mental model of what state the agent is in at any moment ("oh, it's PAUSED, I can resume"). With Shannon, the operator sees the workflow as a Temporal execution and can query its progress externally, but cannot interrupt it without abandoning the run. With PentAGI and Strix, the operator must trust that the imperative loop will reach a defined state, debugging unexpected behaviour requires reading code paths rather than a diagram. For long autonomous engagements where the operator may need to step away and come back, the combination of *graph-based* + *pause/resume* + *phase gating* (RedAmon's profile) is materially safer than any other configuration.
-
-### 3. Task Decomposition
-
-How an objective becomes structured subtasks the agent can act on.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Explicit todo list with priority | ✅ | ⚠️ | ❌ | ❌ | ❌ |
-| Attack-path classification (LLM-driven) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Skill-driven decomposition | ❌ | ❌ | ❌ | ✅ | ❌ |
-| Fixed pipeline DAG | ❌ | ❌ | ❌ | ❌ | ✅ |
-| Implicit (prompt-only) decomposition | ❌ | ✅ | ✅ | ⚠️ | ⚠️ |
-| **Subtotal (max 5.0)** | **2.0** | **1.5** | **1.0** | **1.5** | **1.5** |
-
-**What each row in this matrix means.** Task decomposition is *how a high-level objective ("test this web app") becomes the specific subtasks the agent will execute*. *Explicit todo list with priority* asks whether the agent maintains a structured task list (data structure, not just prose) with priority labels that drive ordering. *Attack-path classification (LLM-driven)* asks whether the system runs a dedicated classifier at session start to pick which attack workflow applies (CVE exploit vs. credential brute force vs. SQL injection vs. XSS, etc.). *Skill-driven decomposition* asks whether the agent picks a curated playbook from a skill library and executes its steps. *Fixed pipeline DAG* asks whether the system has a hard-coded ordering of phases that always run in the same sequence regardless of objective. *Implicit (prompt-only) decomposition* asks whether the agent simply receives the objective in its system prompt and is expected to figure out subtasks on its own with no structural support.
-
-**What the comparison reveals.** Decomposition strategies diverge sharply across the five systems. **RedAmon** is the only one combining two structured mechanisms: an LLM-driven attack-path classifier (`prompts/classification.py`) that picks one of 6 attack workflows at session start, plus an explicit prioritised TODO list (`TodoItem` Pydantic model with status + priority) that the agent reads and updates every iteration. **Shannon** uses the most rigid approach, a hard-coded 5-phase pipeline (Pre-Recon → Recon → Vulnerability Analysis → Exploitation → Reporting) defined in its Temporal workflow. The pipeline is the same for every target; the agent's job is to fill in each phase, not choose between phases. **Strix** uses skill-driven decomposition, its skill library (`strix/skills/` with markdown playbooks for SSRF, path traversal, etc.) is selected by the agent itself based on what it observes, giving runtime flexibility but no top-down structure. **PentAGI** and **PentestGPT** rely entirely on the LLM to decompose implicitly inside the prompt, there is no decomposition data structure in code. The aggregate (RedAmon 2.0, Shannon 1.5, Strix 1.5, PentAGI 1.5, PentestGPT 1.0) is the lowest-variance dimension in the benchmark, but the differences in *kind* of decomposition matter more than the score.
-
-**Operational implications for the operator.** The decomposition strategy directly shapes *how the operator can intervene*. With RedAmon's TODO list, the operator can see exactly which subtasks are pending, in-progress, completed, or blocked, and the next session resumes those TODOs. With Shannon's fixed pipeline, the operator gets predictable phase transitions but cannot easily redirect the agent toward an unexpected attack vector that emerges mid-engagement. With Strix's skill library, the operator can extend the agent's capability by adding a new markdown skill file, but cannot inspect the active decomposition without reading prompts. With PentAGI and PentestGPT, decomposition is invisible, it lives entirely inside the LLM's reasoning, which is fine for short focused tasks but problematic for multi-day engagements where the agent's plan needs to be reviewed and adjusted. For repeatable customer engagements where multiple operators may pick up a session, RedAmon's combination of *attack-path classification* + *explicit TODO list* + *phase-gated workflows* is the most operator-portable.
-
-### 4. Memory & Context
-
-What the agent remembers and how it retrieves prior knowledge.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Short-term execution trace | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Semantic context compression | ❌ | ✅ | ❌ | ✅ | ❌ |
-| Windowed truncation | ✅ | ✅ | ❌ | ❌ | ❌ |
-| Persistent knowledge graph (Neo4j / Graphiti) | ✅ | ⚠️ | ❌ | ❌ | ❌ |
-| Vector RAG on curated sources | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Cross-encoder reranking | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Shared wiki / notes across agents | ❌ | ❌ | ❌ | ✅ | ❌ |
-| Per-agent message queues | ❌ | ⚠️ | ❌ | ✅ | ⚠️ |
-| **Subtotal (max 8.0)** | **6.0** | **4.0** | **1.0** | **4.0** | **1.5** |
-
-**What each row in this matrix means.** Memory architecture determines *what the agent can remember* and *for how long*. *Short-term execution trace* is the universal baseline, the agent has access to recent messages and tool outputs within the current session. *Semantic context compression* asks whether the system actively summarises older context to fit more into the prompt window (LLM-driven, not just truncation). *Windowed truncation* asks whether the system keeps a fixed-size window of recent steps and drops the rest. *Persistent knowledge graph (Neo4j / Graphiti)* asks whether the system writes structured discoveries to a graph database that survives across sessions. *Vector RAG on curated sources* asks whether the agent can retrieve passages from a curated corpus (CVE databases, exploit references, MITRE pages) by semantic similarity. *Cross-encoder reranking* asks whether retrieved passages are re-scored by a more expensive model before being returned to the agent, a quality-vs-cost tradeoff that materially improves precision. *Shared wiki / notes across agents* asks whether multiple agents can read and write a common note store. *Per-agent message queues* asks whether agents communicate through queues rather than shared state.
-
-**What the comparison reveals.** The five systems have made fundamentally different memory bets. **RedAmon** invests in *persistent structured intelligence*, a Neo4j knowledge graph (39+ node types covering attack-chain steps, findings, decisions, failures), plus vector RAG over 7 curated infosec sources, plus cross-encoder reranking (CONFIDENCE ≥ 0.80 threshold). The agent literally reasons over its own discoveries via the `query_graph` tool. **Strix** invests in *inter-agent coordination state*, a shared wiki + per-agent message queues + LLM-driven semantic context compression (`MemoryCompressor`). This fits its dynamic mesh: when agents are spawned at runtime, they need a way to share what they've learned. **PentAGI** has the broadest mechanism count (5 of 8) but with weaker depth, its pgvector store is built-in but its Graphiti/Neo4j integration is *optional* (only deployed if the operator brings up `docker-compose-graphiti.yml`). **Shannon** has the simplest model, short-term trace within each phase, with structured deliverables passed forward to the next phase, but no persistent cross-session memory. **PentestGPT** is the minimalist, short-term trace only, no persistent memory of any kind beyond the file-based session save. The aggregate (RedAmon 6.0, Strix 4.0, PentAGI 4.0, Shannon 1.5, PentestGPT 1.0) shows RedAmon's lead is real but the *kind* of memory matters more than the count.
-
-**Operational implications for the operator.** Memory determines *whether the second engagement on the same target benefits from the first*. With RedAmon, the second session opens with full prior intelligence already loaded, the agent knows what was scanned, what worked, what failed, and what infrastructure was discovered. With Strix's wiki and dynamic agents, in-session coordination is excellent but cross-session continuity depends on operator-curated notes. With PentAGI's optional Graphiti, the operator must opt in to persistence at deployment time and accept the operational complexity (an extra Neo4j container) that comes with it. With Shannon, every session starts from scratch, the only continuity is what the operator manually carries over. With PentestGPT, memory effectively ends when the session ends. For an organisation running repeated engagements on the same customer infrastructure, RedAmon's persistent knowledge graph + vector RAG is the only configuration where the agent actually *gets smarter about that customer over time*; the others are stateless tools that happen to support sessions.
-
-### 5. Tool Selection & Use
-
-How the agent calls external tools and how those calls are validated.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| MCP server integration | ✅ | ❌ | ❌ | ❌ | ❌ |
-| XML-based tool calling | ❌ | ❌ | ❌ | ✅ | ❌ |
-| JSON-native tool calling | ✅ | ✅ | ✅ | ❌ | ✅ |
-| Structured output validation (Pydantic / Zod) | ✅ | ⚠️ | ❌ | ⚠️ | ✅ |
-| Strict runtime schema (Zod + JSON Schema draft-07) | ❌ | ❌ | ❌ | ❌ | ✅ |
-| Parallel tool waves | ✅ | ✅ | ❌ | ⚠️ | ✅ |
-| Tool-mutex groups (singleton protection) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Dangerous-tool confirmation gate | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Subtotal (max 8.0)** | **6.0** | **2.5** | **1.0** | **2.0** | **4.5** |
-
-**What each row in this matrix means.** Tool selection is *how the agent invokes external commands and how those calls are validated*. *MCP server integration* asks whether the system uses the Model Context Protocol, a JSON-RPC standard that lets tools live in separate containers and be swapped without touching agent code. *XML-based tool calling* and *JSON-native tool calling* identify the wire format the LLM uses to express tool invocations; these are mutually exclusive within a single system. *Structured output validation (Pydantic / Zod)* asks whether the LLM's tool-call output is validated against a schema before execution. *Strict runtime schema (Zod + JSON Schema draft-07)* is the strongest validation tier, combining a TypeScript schema library with the IETF JSON Schema standard. *Parallel tool waves* asks whether the system can execute multiple independent tools concurrently in a single agent step. *Tool-mutex groups (singleton protection)* asks whether the system has explicit protection against two concurrent agents racing on a tool that has shared state inside the sandbox (e.g. the Metasploit console). *Dangerous-tool confirmation gate* asks whether the system pauses for human approval before executing tools that can cause real damage.
-
-**What the comparison reveals.** RedAmon is the only system that **integrates MCP servers**, allowing the four tool servers (network_recon, nuclei, metasploit, nmap) to live in independent Docker containers that can be added, replaced, or scaled without touching the agent code. Shannon has the **strictest schema validation pipeline**: `queue-validation.ts` enforces symmetric deliverable + queue presence (line 105-110), every agent's output passes through Zod schemas (per-vuln-type, lines 84-88), AND those schemas are also exported as JSON Schema draft-07 for downstream tooling. Strix is the only system that uses **XML-based tool invocations**, its `utils.py` actively normalises JSON-style tags into XML format (line 24), a deliberate choice that simplifies parsing for some LLMs. **Parallel tool waves**, the ability to execute multiple independent tools concurrently inside a single agent step, exists in RedAmon (Pydantic-validated `ToolPlan` run via `asyncio.gather`), PentAGI (Go goroutines), and Shannon (Temporal phase-internal parallelism), but is absent from PentestGPT (sequential by design) and the audit could not confirm it inside a single agent step in Strix despite its async-task usage (Strix's `asyncio.create_task` is used for tool isolation, not wave parallelism). RedAmon is also the only system with **tool-mutex groups**: `TOOL_MUTEX_GROUPS = {'metasploit': frozenset({'metasploit_console', 'msf_restart'})}` prevents two concurrent fireteam members or two parallel wave steps from claiming Metasploit at the same time, which would corrupt the singleton's session state. The **dangerous-tool confirmation gate** is RedAmon-only across the entire benchmark, the other systems treat tool execution as automatic regardless of risk, and only RedAmon's gate operates *per-wave* (one Allow/Deny covering every dangerous tool in a parallel plan). The aggregate (RedAmon 6.0, Shannon 4.5, PentAGI 2.5, Strix 2.0, PentestGPT 1.0) reflects this multi-mechanism lead.
-
-**Operational implications for the operator.** Tool integration architecture decides *what happens when the operator wants to add a new tool*. With RedAmon, adding a tool means writing a small MCP server (or extending an existing one) and updating one registry entry; the orchestrator code is untouched. With Shannon's Zod-gated approach, adding a tool means writing a Zod schema for its output and a TypeScript activity that calls it, strict but heavier. With Strix's XML format, adding a tool requires updating the XML parser registry. With PentAGI, tools are baked into the Go codebase under `backend/pkg/tools/` and adding one is a Go contribution. With PentestGPT, "tools" are bash commands the LLM types into the terminal, there is no tool framework to integrate with. The dangerous-tool confirmation gate matters in a separate way: it determines whether the platform can be trusted to run autonomously overnight. RedAmon's gate makes that safe; the others either require constant operator supervision or accept the risk of unintended damage. For an organisation deploying an AI pentester to scale across multiple operators, RedAmon's combination of *MCP swappability* + *mutex protection* + *confirmation gates* is materially less risky than any other configuration.
-
-### 6. Self-Correction & Recovery
-
-How the agent recovers from parse errors, stuck loops, and tool failures.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Parse-retry on malformed output | ✅ | ✅ | ⚠️ | ✅ | ✅ |
-| Strategic replanning ("Deep Think") | ✅ | ✅ | ❌ | ❌ | ❌ |
-| Attack-path fallback (secondary path) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Exponential backoff on transient errors | ✅ | ⚠️ | ⚠️ | ✅ | ✅ |
-| Stuck-loop / iteration-cap detection | ✅ | ✅ | ⚠️ | ✅ | ✅ |
-| Repeated-call detection | ✅ | ✅ | ❌ | ❌ | ❌ |
-| Classified error-code taxonomy | ❌ | ❌ | ❌ | ❌ | ✅ |
-| **Subtotal (max 7.0)** | **6.0** | **4.5** | **1.5** | **3.0** | **4.0** |
-
-**What each row in this matrix means.** Self-correction is *what the agent does when something goes wrong*. *Parse-retry on malformed output* asks whether the system retries the LLM call (with the parser error attached as context) when the model emits invalid JSON or a malformed tool call. *Strategic replanning ("Deep Think")* asks whether the agent has a dedicated mechanism for stepping back and re-evaluating its overall approach when local progress stalls, distinct from just retrying the failed step. *Attack-path fallback* asks whether the system can switch to a secondary attack path (e.g. brute-force after CVE exploit fails) without operator intervention. *Exponential backoff on transient errors* asks whether retries use increasing delays to avoid hammering a slow target or rate-limited API. *Stuck-loop / iteration-cap detection* asks whether the system detects when the agent is making no progress and forces a pivot or termination. *Repeated-call detection* asks whether the system notices when the agent tries the same tool with the same arguments multiple times and breaks the loop. *Classified error-code taxonomy* asks whether errors are categorised (retryable vs. non-retryable, transient vs. permanent) rather than treated as opaque exceptions.
-
-**What the comparison reveals.** Self-correction is one of the more even dimensions in the benchmark, every system except PentestGPT has parse retry, stuck-loop detection, and exponential backoff in some form. Three systems differentiate meaningfully. **RedAmon** combines a strategic Deep Think pre-step (triggered on first iteration, phase transition, an unproductive-streak detection over the last N steps, or LLM self-request) with attack-path fallback (the classifier emits a `secondary_attack_path` for when the primary fails) and a **productivity-verdict + same-pattern fingerprint audit** that catches repeated-call loops even when each call reports a 200-OK success, making it the only system that has *both* tactical correction (retry the step) and *strategic* correction (pivot the whole approach) and that detects *successful-but-useless* repetition (the keyword-only detectors in other systems miss this). **PentAGI** has the strongest *internal* self-correction via its `Reflector` MsgchainType (a dedicated agent role that reviews other agents' outputs and triggers replanning) and its repeated-call detector. **Shannon** has the only **classified error-code taxonomy** in the benchmark, its Temporal workflow distinguishes retryable infrastructure errors (network, rate-limit) from non-retryable logic errors (schema validation, scope violation), with separate retry policies for each (`workflows.ts:52-114`). **PentestGPT** has minimal self-correction in its current code path; the legacy v0.15 had retry decorators but the active v1.0 codebase relies primarily on operator pause/resume to recover from problems. The aggregate (RedAmon 6.0, PentAGI 4.5, Shannon 4.0, Strix 3.0, PentestGPT 1.5) reflects RedAmon's lead.
-
-**Operational implications for the operator.** Self-correction determines *how long the agent can run unattended before the operator has to intervene*. With RedAmon's Deep Think + attack-path fallback, an agent that fails the primary CVE exploit path will autonomously try a secondary brute-force path before giving up and asking the operator. With PentAGI's Reflector, output quality stays consistent over long runs because there is a dedicated review agent watching for drift. With Shannon's error taxonomy, transient infrastructure failures are silently retried (Temporal's job) while logic errors immediately escalate, the operator only sees the errors that actually require their attention. With Strix, the agent will try several variations of a failed step but lacks the strategic pivot mechanism. With PentestGPT, the operator must watch the screen because the agent will not recover from an unexpected failure without help. For overnight or weekend autonomous runs, RedAmon's strategic-correction layer is the difference between waking up to a completed engagement vs. waking up to an agent stuck on iteration 3.
-
-### 7. Guardrails & Scope Control
-
-What stops the agent from acting outside the engagement scope.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Deterministic domain blocklist (code-level) | ✅ | ❌ | ❌ | ❌ | ⚠️ |
-| LLM-based scope check (soft rail) | ✅ | ❌ | ❌ | ⚠️ | ❌ |
-| Phase-gated action whitelist | ✅ | ❌ | ❌ | ❌ | ✅ |
-| Rules-of-engagement (RoE) framework | ✅ | ❌ | ❌ | ❌ | ⚠️ |
-| Tool-confirmation gate | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Phase-transition approval gate | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Scope-drift detector | ✅ | ❌ | ❌ | ⚠️ | ⚠️ |
-| Recursive-agent-deployment ban | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Subtotal (max 8.0)** | **8.0** | **0.0** | **0.0** | **1.0** | **2.0** |
-
-**What each row in this matrix means.** Guardrails determine *what stops the agent from doing something it should not do*. *Deterministic domain blocklist (code-level)* asks whether the system has a hard-coded list of forbidden targets (e.g. .gov, .mil, intergovernmental orgs) that cannot be bypassed by configuration. *LLM-based scope check (soft rail)* asks whether the system asks an LLM at session start whether the requested target is appropriate. *Phase-gated action whitelist* asks whether the agent's tool vocabulary changes depending on phase (an agent in informational phase cannot call exploitation tools). *Rules-of-engagement (RoE) framework* asks whether the system encodes a customer-engagement contract (time windows, scope exclusions, technique gating, severity caps) that the agent must respect. *Tool-confirmation gate* asks whether the system pauses for human approval before executing dangerous tools. *Phase-transition approval gate* asks whether transitions between informational / exploitation / post-exploitation require explicit operator approval. *Scope-drift detector* asks whether the system notices when the agent is acting outside the authorised target list and intervenes. *Recursive-agent-deployment ban* asks whether the system prevents agents from spawning sub-agents indefinitely (a nested fan-out that could exhaust resources or escape oversight).
-
-**What the comparison reveals.** This is the dimension with the **widest gap in the entire benchmark**, RedAmon scores 8.0/8.0; the nearest competitor (Shannon) scores 2.0/8.0; both PentestGPT and PentAGI score 0.0/8.0. The 2026-04-19 audit confirmed by direct grep that PentAGI has zero scope-enforcement code anywhere in `pkg/`, its `guardrail.go` is a Langfuse observability span wrapper, not a security mechanism. PentestGPT's system prompt offers methodology guidance ("if stuck for more than a few attempts, try different attack vectors") but no enforcement. **RedAmon** is the only system that combines all 8 layers: a deterministic non-disableable domain blocklist (TLD patterns + ~200-domain set covering .gov / .mil / .edu / .int / IGOs, mirrored byte-for-byte in TypeScript for frontend pre-flight), an LLM-based soft scope check, phase-gated tool whitelisting via `TOOL_PHASE_MAP`, the ~35-setting RoE framework, the dangerous-tool confirmation gate, the phase-transition approval gate, the runtime scope-drift detector, and the recursive-agent-deployment ban (Fireteam members cannot themselves deploy fireteams). **Shannon** scores 2.0 by virtue of its phase-gated execution (each Temporal phase has a defined set of allowed activities) and its target-type validation. **Strix** has only a soft scope reminder in the prompt, guidance, not enforcement.
-
-**Operational implications for the operator.** The guardrail stack determines *whether the platform can be trusted with paying customer engagements* rather than just demonstrations. With RedAmon, the agent cannot scan a non-authorised target even if the operator types it into the chat, the hard rail blocks at the agent layer and the frontend pre-blocks before the request reaches the agent. With Shannon, the operator can constrain phases but the target itself is not validated against an enforced scope. With Strix, PentAGI, and PentestGPT, the operator is the only line of defence, if they paste the wrong target, the agent will scan it. For an organisation pitching to a regulated customer (financial services, healthcare, government supply chain), a platform without an enforced scope check is a non-starter regardless of how good its other features are. This category is also the one where the **disclosure obligation is most acute**: a benchmark authored by RedAmon will tend to over-detail dimensions where RedAmon leads. External independent re-scoring is invited; the source of every other system is linked in the systems-under-comparison table above and any reviewer can verify these zero-scores by direct grep.
-
-### 8. Human-in-the-Loop
-
-How the operator interacts with the running agent.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Pause / resume mid-run | ✅ | ⚠️ | ✅ | ⚠️ | ❌ |
-| Mid-run instruction injection | ⚠️ | ❌ | ✅ | ❌ | ❌ |
-| Approval gates (phase / tool) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Real-time streaming of agent reasoning | ✅ | ✅ | ✅ | ✅ | ⚠️ |
-| Per-tool cancellation | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Subtotal (max 5.0)** | **4.5** | **1.5** | **3.0** | **1.5** | **0.5** |
-
-**What each row in this matrix means.** Human-in-the-loop is *what the operator can do while the agent is running*. *Pause / resume mid-run* asks whether the operator can interrupt the agent and resume it later from the same state. *Mid-run instruction injection* asks whether the operator can send new context to the running agent without restarting it (e.g. "focus on port 22 next"). *Approval gates (phase / tool)* asks whether the system can require explicit operator approval for sensitive actions before they execute. *Real-time streaming of agent reasoning* asks whether the operator sees the agent's thinking and tool execution as it happens, rather than only seeing final results. *Per-tool cancellation* asks whether the operator can kill a single running tool (e.g. a long nmap scan) without halting the entire agent.
-
-**What the comparison reveals.** Real-time streaming is now **table stakes**, every system except Shannon supports it (Shannon's Temporal workers are ephemeral and report only the final result; the operator polls Temporal Web UI for progress, not a live stream). The other four rows split the field meaningfully. **PentestGPT** is the operator-experience champion for *instruction injection*: its TUI offers keyboard-driven pause (Ctrl+P), resume, and arbitrary text injection without leaving the terminal. **RedAmon** has the only **layered approval model**, four distinct pause points (phase transition, dangerous tool, agent question, per-fireteam-member approval) that all use the same underlying state-machine machinery. **RedAmon** is also the only system with **per-tool cancellation**: the operator can kill a specific running tool by composite key (`session|wave|step|tool`) without affecting other concurrent tools or the agent's overall state. **PentAGI** offers partial pause via its "waiting" flow status but only for prompt-driven user-input gates, not arbitrary interruption. **Strix** has tool-output streaming but no first-class pause/resume. **Shannon** is the weakest in this category because its architecture (ephemeral per-scan Temporal workers) is fundamentally incompatible with interactive human oversight, the trade-off it makes for durability. The aggregate (RedAmon 4.5, PentestGPT 3.0, PentAGI 1.5, Strix 1.5, Shannon 0.5) reflects how rare *layered* approval gates are.
-
-**Operational implications for the operator.** Human-in-the-loop capability decides *how the operator works with the agent during long engagements*. With RedAmon, the operator can let the agent run for hours, occasionally swiping through fireteam member panels to approve dangerous tools, periodically stopping a single slow tool, and stepping away knowing that any phase transition will require their approval before proceeding. With PentestGPT, the operator stays in the terminal but enjoys the most fluid pause-inject-resume loop in the benchmark, ideal for tight CTF-style sessions where the operator is actively guiding every step. With PentAGI and Strix, the operator's intervention options are limited to "let it run" or "kill it"; mid-run steering is not really supported. With Shannon, intervention is essentially "wait for it to finish, then read the report." For multi-hour engagements where the operator must be able to step away and trust the agent will pause before doing anything irreversible, RedAmon's layered approval model is the only configuration that matches that workflow.
-
-### 9. Isolation & Multi-Tenancy
-
-Whether multiple operators on multiple projects can safely share an installation.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Tenant context propagation (user + project + session) | ✅ | ⚠️ | ❌ | ❌ | ❌ |
-| Multi-tenant data separation | ✅ | ⚠️ | ❌ | ❌ | ❌ |
-| Sandbox isolation for tool execution | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Session isolation | ✅ | ✅ | ✅ | ⚠️ | ✅ |
-| **Subtotal (max 4.0)** | **4.0** | **3.0** | **2.0** | **1.5** | **2.0** |
-
-**What each row in this matrix means.** Isolation determines *whether multiple operators on multiple projects can safely share a single installation of the platform*. *Tenant context propagation (user + project + session)* asks whether a `(user_id, project_id, session_id)` triple is captured at request entry and propagated through every internal call, including async tasks and sub-agent spawns. *Multi-tenant data separation* asks whether queries to shared storage (database, knowledge graph) automatically filter by tenant, even when the LLM-generated query doesn't mention the tenant. *Sandbox isolation for tool execution* asks whether tool invocations run inside an isolated container or VM, so a tool crash or a destructive command cannot affect the host or other tenants. *Session isolation* asks whether two sessions on the same project (e.g. one operator running an active scan while another reviews a previous report) have independent state and cannot interfere with each other.
-
-**What the comparison reveals.** Sandbox isolation is **universal**, every system runs tools inside Docker containers (RedAmon's Kali sandbox, PentAGI's per-flow Docker SDK wrapper, PentestGPT's Docker mount, Strix's `DockerRuntime`, Shannon's per-scan Docker container). Session isolation is also widespread, with only Strix scoring partial because its dynamic agents share runtime state more intimately than the others. The decisive rows are *tenant context propagation* and *multi-tenant data separation*. **RedAmon** is the **only system designed from day one as multi-tenant**: a `ContextVar` captures the tenant triple at every async-task creation point, every Neo4j Cypher query is automatically rewritten by `Neo4jToolManager` to inject `WHERE n.user_id = ... AND n.project_id = ...` (the LLM never gets to write that part, so even a deliberately malicious or hallucinated query cannot leak data), and LangGraph checkpoints are keyed by session ID. **PentAGI** has partial multi-tenancy via its PostgreSQL-backed flow state, a flow is owned by a user, but the audit found no automatic filter injection at the database layer. **PentestGPT, Strix, and Shannon** are single-tenant tools, safe for solo use, but installing one for a team would require either one installation per operator or operator-managed discipline to keep projects from cross-contaminating. The aggregate (RedAmon 4.0, PentAGI 3.0, Shannon 2.0, PentestGPT 2.0, Strix 1.5) reflects the fundamental design choice between "operator-machine tool" and "shared platform."
-
-**Operational implications for the operator.** Multi-tenancy decides *the shape of the deployment*. With RedAmon, a single backend installation safely serves an entire pentest team; operators log in with their own credentials, see only their own projects, and can collaborate on a project without seeing other teams' work. The cost is one Postgres + one Neo4j + one MCP sandbox shared across the team. With PentAGI, a single installation can serve a small team but requires careful operational discipline because data separation is partial. With Strix, PentestGPT, and Shannon, the natural deployment model is one installation per operator (or per laptop). For a small consultancy where one operator does all the engagements, this difference is invisible, those tools work fine. For a regulated engagement where an audit must prove that operator A on customer X's engagement could not have read operator B's data on customer Y's engagement, only RedAmon provides that guarantee at the architecture level.
-
-### 10. Domain Knowledge Integration
-
-Whether the agent can query structured infosec knowledge beyond what's in its weights.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| External knowledge base queryable by agent | ✅ | ❌ | ❌ | ❌ | ❌ |
-| CVE / CWE database lookup | ✅ | ❌ | ❌ | ❌ | ❌ |
-| MITRE mapping (CWE / CAPEC / ATT&CK) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Curated prompt / skill library | ✅ | ✅ | ⚠️ | ✅ | ✅ |
-| Web-search integration | ✅ | ✅ | ❌ | ✅ | ❌ |
-| **Subtotal (max 5.0)** | **5.0** | **2.0** | **0.5** | **2.0** | **1.0** |
-
-**What each row in this matrix means.** Domain knowledge integration is *what the agent can look up beyond what's in its trained weights*. *External knowledge base queryable by agent* asks whether the agent can issue queries against a curated infosec corpus (vector-indexed, retrieval-augmented) and receive structured answers it can act on. *CVE / CWE database lookup* asks whether the agent can resolve a CVE identifier or a CWE category and retrieve current metadata (CVSS, EPSS, KEV flag, affected versions). *MITRE mapping (CWE / CAPEC / ATT&CK)* asks whether the agent can translate between security taxonomies, a finding's CWE → its CAPEC attack pattern → the relevant ATT&CK techniques. *Curated prompt / skill library* asks whether the system ships expert playbooks the agent can invoke. *Web-search integration* asks whether the agent can query live web search engines (DuckDuckGo, Tavily, etc.) when the KB cannot answer.
-
-**What the comparison reveals.** Every system that has any skill or prompt library claims "domain knowledge integration," but the matrix exposes a sharp split between **structured knowledge access** (queryable databases the agent can reason over) and **unstructured prompt assistance** (markdown playbooks the LLM reads). **RedAmon** is the only system in the structured tier, it offers a queryable knowledge base over 7 curated infosec sources with vector RAG and cross-encoder reranking, a CVE/CWE database lookup that returns CVSS + EPSS + CISA KEV metadata, and a MITRE mapping that resolves CWE → CAPEC → ATT&CK relationships. The agent can issue queries like *"list all CVEs affecting nginx 1.18 with CISA KEV flag set"* and receive a structured result it can immediately act on. **PentAGI** has 6 web-search backends (DuckDuckGo, Tavily, Google, Perplexity, Traversaal, Searxng) and a prompt template library, but no CVE database, no MITRE mapping, no queryable KB. **Strix** has its skill library (`strix/skills/`) and web search but the same lack of structured lookups. **Shannon** has a YAML config-based skill / role library but no live knowledge access. **PentestGPT** has neither, it relies entirely on the LLM's pre-trained knowledge, which for a Claude-based agent in early 2026 is stale by 6-12 months on CVE specifics. The aggregate (RedAmon 5.0, PentAGI 2.0, Strix 2.0, Shannon 1.0, PentestGPT 0.5) is one of the largest single-system leads in the benchmark.
-
-**Operational implications for the operator.** Domain knowledge integration decides *whether the agent's recommendations are current*. When the agent encounters nginx 1.18, RedAmon can immediately query its CVE database for known vulnerabilities affecting that exact version and return KEV-flagged exploits the agent should try first. The other systems must rely on either web search (slow, unstructured, sometimes wrong) or the LLM's training cutoff (which may not know about a CVE published last month). For CTF-style engagements where the targets are intentionally vulnerable to well-known CVEs, this gap matters less. For real customer engagements where the operator must justify *why* the agent recommended a specific exploit ("we tried CVE-2024-XXXX because it's CISA KEV with EPSS 0.94 affecting your exact nginx version"), only RedAmon can produce that traceable evidence chain. The MITRE mapping is what makes the post-engagement report defensible to compliance teams who think in CWE / CAPEC / ATT&CK rather than raw findings.
-
-### 11. Observability & Cost Tracking
-
-Whether the operator can audit, replay, and budget agent runs.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Per-step execution trace persisted | ✅ | ✅ | ⚠️ | ✅ | ✅ |
-| Langfuse integration | ❌ | ✅ | ✅ | ❌ | ❌ |
-| OpenTelemetry / Traceloop / Jaeger | ❌ | ✅ | ❌ | ✅ | ❌ |
-| Per-request cost tracking | ⚠️ | ✅ | ✅ | ✅ | ✅ |
-| WebSocket / streaming event protocol | ✅ | ✅ | ✅ | ✅ | ❌ |
-| **Subtotal (max 5.0)** | **2.5** | **5.0** | **3.5** | **4.0** | **2.0** |
-
-**What each row in this matrix means.** Observability decides *how the operator audits, debugs, and budgets agent runs*. *Per-step execution trace persisted* asks whether every think iteration, every tool call, every output is written to durable storage in a structured format. *Langfuse integration* asks whether the system ships first-class integration with Langfuse, the LLM-observability platform that tracks generations, prompts, costs, and latencies as a unified view. *OpenTelemetry / Traceloop / Jaeger* asks whether the system emits OTLP-compliant traces to industry-standard distributed-tracing backends. *Per-request cost tracking* asks whether every LLM call's token usage is recorded and converted to USD. *WebSocket / streaming event protocol* asks whether the system exposes a real-time event stream that the frontend can subscribe to (rather than polling for state).
-
-**What the comparison reveals.** This is **PentAGI's category**, and the only category in the entire benchmark where RedAmon is not in the top half. PentAGI ships a full out-of-the-box observability stack: Langfuse for LLM-generation tracking, OpenTelemetry tracing flowing into Jaeger, VictoriaMetrics for metrics, Loki for logs, with the entire pipeline wired up via `docker-compose-observability.yml`. The audit confirmed all five components are deployable as a single command. **PentestGPT** has Langfuse integration in its current code path (`pentestgpt/core/langfuse.py` is imported by `controller.py` and `interface/main.py`) plus per-request cost tracking, plus WebSocket streaming, all clean. **Strix** has OpenTelemetry + Traceloop integration but no Langfuse, plus its own per-event JSONL tracer. **RedAmon** currently has the weakest observability footprint: it persists per-step traces and emits a comprehensive WebSocket event stream, but does not ship Langfuse or OpenTelemetry integration and only partially tracks cost (token counts, not USD conversion). **Shannon** writes append-only audit logs to JSONL files but has no streaming protocol, its operator polls Temporal Web UI or tails log files. The aggregate (PentAGI 5.0, Strix 4.0, PentestGPT 3.5, RedAmon 2.5, Shannon 2.0) is the only category where RedAmon ranks fourth.
-
-**Operational implications for the operator.** Observability gaps surface differently for different deployments. With PentAGI's full stack, an operator running the platform at scale can see in Grafana dashboards which agent role costs the most tokens, which target takes the longest, which tool fails most often, production-grade visibility from day one. With PentestGPT's Langfuse integration, the same per-call cost visibility is available without the operator running a metrics stack. With RedAmon, the operator gets per-step traces and a live WebSocket event feed (sufficient for audit and debugging during the run) but must build their own dashboards and cost rollups if they want production-grade telemetry. The internal benchmark's §5.1.8 explicitly acknowledges this as a known gap, and a Langfuse + OpenTelemetry integration is on the roadmap. For an organisation that already runs a metrics platform (Datadog, Grafana, etc.) and wants the AI pentester's signals to feed into existing dashboards, PentAGI is the easiest fit out of the box; RedAmon would require integration work today.
-
-### 12. Persistence & Recovery
-
-What survives a backend crash.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| LangGraph checkpointing | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Temporal-class durable state | ❌ | ❌ | ❌ | ❌ | ✅ |
-| JSON / file session auto-save | ✅ | ✅ | ✅ | ❌ | ⚠️ |
-| Workspace / git-checkpoint resume | ❌ | ❌ | ❌ | ❌ | ✅ |
-| **Subtotal (max 4.0)** | **2.0** | **1.0** | **1.0** | **0.0** | **2.5** |
-
-**What each row in this matrix means.** Persistence and recovery decide *what survives a backend crash*. *LangGraph checkpointing* asks whether the system uses LangGraph's built-in checkpointer (Postgres, Redis, or memory) to snapshot agent state after every node transition. *Temporal-class durable state* asks whether the system uses a workflow orchestrator like Temporal that records each activity's input/output and can replay the workflow deterministically on crash. *JSON / file session auto-save* asks whether the system periodically writes session state to a file so that a manual restart can pick up where it left off. *Workspace / git-checkpoint resume* asks whether the system snapshots a workspace directory (e.g. with git commits) so the operator can resume from a specific point.
-
-**What the comparison reveals.** This is **Shannon's category**, Temporal gives Shannon the strongest durability story in the benchmark. Each agent activity is a Temporal-tracked unit of work; a backend crash mid-run can be resumed by replaying the workflow from the last successful activity boundary, with all intermediate state reconstructed deterministically. Shannon also adds workspace-level git checkpoints so the operator can rewind to any prior point. **RedAmon** is one tier below: its `AsyncPostgresSaver` checkpointer snapshots state after every LangGraph node transition, so state survives a crash, but recovery means re-entering the graph and re-running the current node from scratch (the node's prior partial work is lost). **PentAGI** writes flow state to PostgreSQL but has no automatic resume on backend restart, recovery requires manual operator intervention. **PentestGPT** writes a JSON session file (`~/.pentestgpt/sessions/`) that allows manual rerun from prior context. **Strix** has no persistence whatsoever, a crash loses the entire run. The aggregate (Shannon 2.5, RedAmon 2.0, PentAGI 1.0, PentestGPT 1.0, Strix 0.0) is the most polarised category in the benchmark.
-
-**Operational implications for the operator.** Persistence determines *whether long autonomous runs are viable on infrastructure with any failure rate*. With Shannon, a backend restart mid-run is invisible to the operator, the workflow resumes within seconds of the worker coming back up, with no state loss and no operator action required. With RedAmon, a backend restart is recoverable but requires the operator to click resume; the agent picks up at the last node boundary, losing at most one node's worth of in-flight work. With PentAGI and PentestGPT, manual file-based resume is possible but operationally awkward. With Strix, a crashed run must be restarted from scratch. For overnight or multi-day engagements running on cloud infrastructure where pre-emption, deploys, and rolling restarts are routine, Shannon's Temporal durability is decisive, no other system can promise zero-touch recovery. RedAmon's checkpointer is sufficient for engagements where the backend is stable enough that resume is occasional rather than routine; for chaos-testing-grade reliability, the Temporal model is genuinely stronger.
-
-### 13. LLM Provider Flexibility
-
-How portable the agent is across model providers.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Multi-provider native support (≥ 5 families) | ⚠️ | ✅ | ❌ | ✅ | ❌ |
-| litellm / unified abstraction | ❌ | ❌ | ❌ | ✅ | ❌ |
-| OpenAI-compatible endpoint support | ✅ | ✅ | ⚠️ | ✅ | ❌ |
-| Per-agent / per-task model override | ⚠️ | ✅ | ❌ | ✅ | ✅ |
-| **Subtotal (max 4.0)** | **2.0** | **3.0** | **0.5** | **4.0** | **1.0** |
-
-**What each row in this matrix means.** LLM provider flexibility decides *whether the platform can swap models without code changes*. *Multi-provider native support (≥ 5 families)* asks whether the system has first-class integration with at least five distinct provider families (OpenAI, Anthropic, Google, AWS Bedrock, Mistral, etc.). *litellm / unified abstraction* asks whether the system uses litellm or a similar unified library that auto-translates between provider APIs and exposes a single interface. *OpenAI-compatible endpoint support* asks whether the system can talk to any OpenAI-compatible endpoint (vLLM, Ollama, LiteLLM proxy, etc.), important for self-hosted models. *Per-agent / per-task model override* asks whether different agents or different tasks can use different models (e.g. a cheap model for the orchestrator, an expensive model for the exploitation specialist).
-
-**What the comparison reveals.** This is **Strix's category** by a clear margin. litellm integration gives Strix immediate access to 100+ models across every major provider, with per-task reasoning-effort configuration and unified handling of thinking tokens, tool calling, and streaming. **PentAGI** has the broadest native list, 12+ providers (OpenAI, Anthropic, Gemini, AWS Bedrock, Ollama, DeepSeek, GLM, Kimi, Qwen, plus custom HTTP endpoints) all wired directly into its Go LLM layer, plus per-agent model overrides via its `MsgchainType` configuration. **RedAmon** supports its primary providers (Anthropic, OpenAI) natively with OpenAI-compatible endpoint support, but does not yet have litellm-style unified abstraction and only partially supports per-task overrides (the root agent and fireteam members can use different models, but it requires explicit configuration). **Shannon** and **PentestGPT** (current version) are **Claude-only**, both depend on the Claude Agent SDK, which is Anthropic-exclusive; switching providers would require rewriting the LLM layer entirely. The aggregate (Strix 4.0, PentAGI 3.0, RedAmon 2.0, Shannon 1.0, PentestGPT 0.5) reflects how decisively litellm wins this dimension.
-
-**Operational implications for the operator.** Provider flexibility decides *what the operator does when the chosen model becomes unavailable, expensive, or insufficient*. With Strix, swapping from Claude to GPT-4 is a configuration change. With PentAGI, swapping is a configuration change for any of 12 supported providers. With RedAmon, swapping between Anthropic and OpenAI works out of the box; adding a new provider family would require code work. With Shannon and PentestGPT, "swapping" means migrating to a different system entirely. For an organisation that wants to compare model performance across providers, evaluate cost optimisation by routing different agents to different tiers, or hedge against provider availability incidents, Strix is the operationally most flexible choice; PentAGI a strong second. For organisations standardised on Claude (who consider Anthropic-exclusive integration a feature rather than a limitation), Shannon and PentestGPT are perfectly reasonable.
-
-### 14. Finding-Quality Primitives
-
-How findings are validated, deduplicated, and ranked before they reach the report.
-
-| Capability | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|
-| LLM-based finding deduplication | ✅ | ❌ | ❌ | ✅ | ⚠️ |
-| Mandatory PoC validation before reporting | ❌ | ❌ | ❌ | ✅ | ✅ |
-| Confidence scoring on findings | ✅ | ❌ | ❌ | ✅ | ✅ |
-| Schema-validated finding queues | ❌ | ❌ | ❌ | ❌ | ✅ |
-| **Subtotal (max 4.0)** | **2.0** | **0.0** | **0.0** | **3.0** | **3.5** |
-
-**What each row in this matrix means.** Finding-quality primitives decide *how reliable the agent's reported findings are*. *LLM-based finding deduplication* asks whether the system uses an LLM (not just regex matching) to detect when the agent has reported the same finding twice in different words. *Mandatory PoC validation before reporting* asks whether the system enforces, at the code level, not just the prompt, that no finding can be reported without a verified proof-of-concept. *Confidence scoring on findings* asks whether each finding carries an explicit confidence level (numeric or categorical) that the operator can use to triage. *Schema-validated finding queues* asks whether findings flow through a strict typed pipeline that rejects malformed entries before they reach the report.
-
-**What the comparison reveals.** This is **Shannon's category, with Strix close behind**. Shannon enforces a hard code-level gate: exploitation only runs if the vulnerability-analysis phase produced a structured `Vulnerability` object that passes Zod schema validation AND the corresponding deliverable file exists (`queue-validation.ts:105-110` enforces the symmetric check). No PoC, no exploit. The schema is per-vulnerability-type with required fields including confidence (`queue-schemas.ts:84-88`). **Strix** has functional LLM-based deduplication (`strix/llm/dedupe.py` uses XML-parsed responses, lines 111-139) and verdict logic in its exploitation checker, plus confidence scoring on findings. **RedAmon** has confidence scoring and dedup as part of its `OutputAnalysisInline` schema, but does not currently mandate PoC validation as a release gate, the agent can report a finding before a PoC is verified, which is a real gap acknowledged in the chapter's caveats. **PentAGI** has none of these primitives in code (no dedup, no PoC gate, no confidence scoring beyond what ends up in the report's prose). **PentestGPT** has flag detection via regex (HTB / CTF / `flag{}` / 32-char hex) but no PoC validation or confidence scoring, appropriate for CTF-style sessions but not for professional vulnerability reporting. The aggregate (Shannon 3.5, Strix 3.0, RedAmon 2.0, PentestGPT 0.0, PentAGI 0.0) puts Shannon clearly on top.
-
-**Operational implications for the operator.** Finding-quality primitives decide *how much manual review the operator must perform on the agent's report before delivering it to the customer*. With Shannon's mandatory PoC gate, the operator can trust that every reported vulnerability has been demonstrated working, no false positives sneak through to the report. With Strix's deduplication and confidence scoring, the operator can sort findings by confidence and quickly review the low-confidence ones. With RedAmon, the operator gets confidence scoring to triage by but must still manually verify findings before delivery, the agent will report what it believes it has found, even if a PoC is missing. With PentAGI and PentestGPT, the operator must verify every finding manually because there is no in-platform quality gate. For an organisation delivering pentests to paying customers where reputational damage from false positives is high, Shannon's PoC-mandatory architecture is genuinely the strongest in the benchmark, and a feature RedAmon should adopt. The gap is a known design priority for the next major release.
-
-### Aggregate Coverage
-
-Sum of all 14 category subtotals, normalised to 100 %.
-
-| Category | Max | RedAmon | PentAGI | PentestGPT | Strix | Shannon |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| 1. Orchestration & topology | 9.0 | 5.5 | 2.5 | 1.0 | 4.0 | 4.0 |
-| 2. Control flow | 6.0 | 4.0 | 2.5 | 3.5 | 2.5 | 2.0 |
-| 3. Task decomposition | 5.0 | 2.0 | 1.5 | 1.0 | 1.5 | 1.5 |
-| 4. Memory & context | 8.0 | 6.0 | 4.0 | 1.0 | 4.0 | 1.5 |
-| 5. Tool selection & use | 8.0 | 6.0 | 2.5 | 1.0 | 2.0 | 4.5 |
-| 6. Self-correction & recovery | 7.0 | 5.5 | 4.5 | 1.5 | 3.0 | 4.0 |
-| 7. Guardrails & scope | 8.0 | 8.0 | 0.0 | 0.0 | 1.0 | 2.0 |
-| 8. Human-in-the-loop | 5.0 | 4.5 | 1.5 | 3.0 | 1.5 | 0.5 |
-| 9. Isolation & multi-tenancy | 4.0 | 4.0 | 3.0 | 2.0 | 1.5 | 2.0 |
-| 10. Domain knowledge integration | 5.0 | 5.0 | 2.0 | 0.5 | 2.0 | 1.0 |
-| 11. Observability & cost | 5.0 | 2.5 | 5.0 | 3.5 | 4.0 | 2.0 |
-| 12. Persistence & recovery | 4.0 | 2.0 | 1.0 | 1.0 | 0.0 | 2.5 |
-| 13. LLM provider flexibility | 4.0 | 2.0 | 3.0 | 0.5 | 4.0 | 1.0 |
-| 14. Finding-quality primitives | 4.0 | 2.0 | 0.0 | 0.0 | 3.0 | 3.5 |
-| **TOTAL** | **82.0** | **59.0** | **33.0** | **19.5** | **34.0** | **32.0** |
-| **Coverage** | 100 % | **72.0 %** | **40.2 %** | **23.8 %** | **41.5 %** | **39.0 %** |
-| **Rank** |, | **1** | 3 | 5 | **2** | 4 |
-
-### Where Each System Leads, An Impartial Read
-
-The aggregate score is the headline; the **leadership map** is the substance. Each system has at least one category where it sits at the top of the table, and recognising those leads honestly is the only way the comparison is credible.
-
-**RedAmon leads on:** Guardrails (8.0 / 8.0; nearest 2.0), Domain knowledge (5.0 / 5.0; nearest 2.0), Multi-tenancy (4.0 / 4.0; nearest 3.0), Tool selection (6.0 / 8.0; nearest 4.5), Memory (6.0 / 8.0; nearest tied at 4.0), Human-in-the-loop (4.5 / 5.0; nearest 3.0), Task decomposition (2.0 / 5.0; nearest 1.5), Control flow (4.0 / 6.0; nearest 3.5). The pattern is **enterprise-engagement-readiness**: safety, scope, multi-tenant isolation, structured intelligence, layered human oversight.
-
-**PentAGI leads on:** Observability (5.0 / 5.0; the full Langfuse + OpenTelemetry + Jaeger + VictoriaMetrics + Loki stack ships out of the box). It also has the broadest LLM provider list among the others (12+ native, with first-class Bedrock and Ollama support) and the most elaborate prompt-driven agent pool, 15 specialised `MsgchainType` roles (`primary_agent`, `pentester`, `coder`, `reporter`, `reflector`, `enricher`, `searcher`, `installer`, `memorist`, `adviser`, `summarizer`, `tool_call_fixer`, `assistant`, `generator`, `refiner`). PentAGI is the right pick for an operator who needs deep run-time telemetry, provider portability, and a richly differentiated agent vocabulary; it does not, however, ship any scope guardrails or tool-confirmation gates and assumes the operator owns those.
-
-**PentestGPT leads on:** Pause/resume UX through its TUI, with mid-run instruction injection via keyboard shortcuts. It is the cleanest single-agent thin-wrapper implementation in the benchmark, unmatched at what it sets out to do, but architecturally the shallowest.
-
-**Strix leads on:** LLM provider flexibility (4.0 / 4.0; litellm gives instant access to 100+ models with per-task overrides), dynamic agent topology (only system that spawns agents at runtime), and semantic memory compression. Strix is the right pick for research-style work where the operator wants the agent to *invent* its own coordination structure.
-
-**Shannon leads on:** Persistence and recovery (Temporal durable workflow), finding-quality primitives (Zod + JSON Schema strict validation, mandatory PoC gating), and conditional pipeline execution. Shannon is the right pick for engagements where every reported finding must be PoC-validated and where backend reliability is non-negotiable.
-
-### What This Comparison Does Not Measure
-
-This is a **feature-coverage matrix**, not a quality verdict. Three caveats:
-
-1. **Depth differs.** Two ✅ entries on the same row can implement the feature very differently. PentAGI's "structured output validation" is JSON-Schema-based; Shannon's combines Zod and JSON Schema draft-07; both score ✅ but Shannon's is genuinely stricter. The matrices are an inventory, not a depth audit.
-2. **Operational outcomes are not in this table.** Time-to-first-finding, false-positive rate, cost per target, scope-drift incidents, these are end-to-end metrics that require running each system against the same target list with the same model and the same time budget. The internal benchmark's §6 holds the harness for those measurements; the published numbers are pending.
-3. **Authorship bias is real.** This benchmark was authored by the RedAmon team. The categories where RedAmon's lead is widest (Guardrails 8.0 vs 2.0, Domain Knowledge 5.0 vs 2.0) are also the categories the authors know best in their own codebase. External independent scoring is invited; the underlying audit data and the systems' source repositories are linked above so any reviewer can re-score.
-
-The comparison should be read as: *given identical tools, identical models, and identical targets, this is which agentic primitives each system brings to the table*. What the operator does with those primitives, and which set of primitives matters most for their engagement, is the operator's call.
-
----
-
 ## Error Handling & Resilience
 
 This chapter describes *how the platform stays alive when individual components fail*. Three categories of failure dominate any LLM-driven system: the LLM emits malformed output that fails schema validation; an external tool returns garbage or hangs; the database (Neo4j or Postgres) becomes momentarily unreachable. Each category has its own recovery strategy, and getting them right is what separates an agent that runs reliably for hours from one that crashes after every transient hiccup.
 
-For **LLM response parsing**, the platform uses a multi-layered fallback ladder. The LLM is instructed to emit JSON that conforms to the `LLMDecision` Pydantic schema; if the JSON is malformed, the parser tries to extract whatever fields it can; if validation still fails, a preprocessing step removes the most common error sources (empty optional objects, malformed nested structures); if validation still fails after preprocessing, a fallback `LLMDecision(action=complete, error=<details>)` is constructed so the graph terminates cleanly rather than crashing. The retry budget for parse failures is `LLM_PARSE_MAX_RETRIES` (default 3).
+For **LLM response parsing**, the platform uses a multi-layered fallback ladder. The LLM is instructed to emit JSON that conforms to the `LLMDecision` Pydantic schema; when only more data follows a first JSON object (a second object, a note), that first object is the decision if it is complete for its own action (`_ACTION_NEEDS` in `orchestrator_helpers/parsing.py`: a tool for `use_tool`, a plan with a tool for `plan_tools`, the action's own object for the others), and only the trailing length is logged; if the JSON is malformed, the parser tries to extract whatever fields it can; if validation still fails, a preprocessing step removes the most common error sources (empty optional objects, malformed nested structures); if validation still fails after preprocessing, a fallback `LLMDecision(action=complete, error=<details>)` is constructed so the graph terminates cleanly rather than crashing. The retry budget for parse failures is `LLM_PARSE_MAX_RETRIES` (default 3).
 
-For **Metasploit output cleaning**, the persistent msfconsole process emits ANSI escape sequences, control characters, and garbled echo lines that confuse the agent if passed through raw. A dedicated cleaning pipeline strips ANSI codes, normalises carriage returns, removes control characters, filters echo lines, and uses timing-based output detection (waiting for a quiet period) to determine when a command is truly complete rather than just paused. For **Neo4j query failures**, the text-to-Cypher pipeline retries up to `CYPHER_MAX_RETRIES` (default 3) times, attaching the previous error message as additional context so the LLM can correct its query. For **MCP server connection issues**, the `MCPToolsManager.get_tools()` method uses exponential backoff to handle the case where the Kali sandbox container is still starting up when the agent comes online. The sections below detail each of these mechanisms.
+For **Metasploit output cleaning**, the persistent msfconsole process emits ANSI escape sequences, control characters, and garbled echo lines that confuse the agent if passed through raw. A dedicated cleaning pipeline strips ANSI codes, normalises carriage returns, removes control characters, filters echo lines, and uses timing-based output detection (waiting for a quiet period) to determine when a command is truly complete rather than just paused. For **Neo4j query failures**, the text-to-Cypher pipeline retries up to `CYPHER_MAX_RETRIES` (default 3) times, attaching the previous error message as additional context so the LLM can correct its query. For **MCP server connection issues**, the `MCPToolsManager.get_tools()` method uses exponential backoff to handle the case where the Kali sandbox container is still starting up when the agent comes online. For **model provider errors**, every chat-run model call waits out a provider's rate limit (HTTP 429) for up to `LLM_RATE_LIMIT_MAX_WAIT_S` and fails at once on a 429 that waiting cannot fix. The sections below detail each of these mechanisms.
 
 ### LLM Response Parsing
 
@@ -4774,6 +4494,9 @@ flowchart TB
     EXTRACT --> PARSE{Parse JSON?}
 
     PARSE -->|Success| VALIDATE[Pydantic validation]
+    PARSE -->|Extra data after a first object| FIRST{First object complete<br/>for its own action?}
+    FIRST -->|Yes| VALIDATE
+    FIRST -->|No| ASK_AGAIN[Parse error: the think node<br/>asks again, up to LLM_PARSE_MAX_RETRIES]
     PARSE -->|Fail| FALLBACK_JSON[Try extract partial fields]
 
     VALIDATE -->|Success| DECISION[LLMDecision object]
@@ -4823,6 +4546,82 @@ flowchart TB
     style RETRY_CHECK fill:#5a5a5a,color:#fff,stroke:#2d2d2d
 ```
 
+### Model Provider Errors and Rate Limits
+
+Every model call of a chat run goes through `orchestrator_helpers/llm_retry.py`, for every provider: think, Deep Think, the final summary, Fireteam members, LATS and text-to-Cypher through `retry_llm_call`; the scope guardrail and the attack-path classifier through `ainvoke_through_rate_limits`, inside their own loops. CypherFix triage and codefix and the report narratives use `retry_llm_call` too.
+
+A provider's HTTP 429 is classified by `llm_builder.provider_error_kind`, from the status the error carries (so Bedrock's `ThrottlingException`, whose text names no status, counts too), its class, or its text:
+
+| Kind | Meaning | What happens |
+|------|---------|--------------|
+| `rate_limited` | The account's per-minute window is full | Waited out: the provider's own hint (`Retry-After`, `retry-after-ms`, OpenAI's `x-ratelimit-reset-*`, "try again in 6s", Gemini's `retryDelay`), else 4, 8, 16, 32, 32 s with jitter, up to `LLM_RATE_LIMIT_MAX_WAIT_S` (default 120 s) per call, counted in wall-clock time from the call's start, so the time the provider SDK spends on its own retries counts too. These waits do not count against `max_attempts`. |
+| `quota_exhausted` | No credit (`insufficient_quota`), a daily quota, Moonshot's account quota, Zhipu's "Insufficient balance", and any HTTP 402 (DeepSeek's "Insufficient Balance", OpenRouter's credits) | Not retried: no wait clears it |
+| `request_too_large` | One request bigger than the per-minute token limit | Not retried |
+
+Other transient errors (connection, timeout, 5xx, also read from the error's status) keep 3 attempts with 1 s and 2 s waits. An Agent in the Loop error is never retried (`no_retry`). The SDKs' own quick retries (OpenAI 2, Anthropic 5) run inside each attempt.
+
+While a call waits, the drawer replaces its loading word with a countdown ("Provider rate limit: retrying the summary in 16 s"). It is a `rate_limit_wait` WebSocket frame, sent and never saved; the orchestrator installs the listener (`agent_context.current_llm_wait_listener`) around the graph. The drawer's other frame of that kind is `sandbox_status` (the run's Kali sandbox is `starting`, `ready` or `unavailable`, with the reason and, for a memory refusal, the governor's figures behind the "Not enough memory" dialog): `deliver_sandbox_status` in `agentic/websocket_api.py` sends it only for the run's own lease, to that person's socket of the same session, project and view. When a call gives up, its error carries `provider_error_kind` and `rate_limit_waited_s` next to the class and status (`provider_error_details`), and the drawer says what to do for each kind. A summary that still fails does not fail the run: the report node writes a fixed fallback with the step counts and the cause.
+
+---
+
+## Logs
+
+Each run of the agent writes its own log file under the logs root, `./logs` mounted at
+`/redamon-logs` (`REDAMON_LOGS_DIR`), never into the image or the container's own layer.
+[README.LOGS.md](README.LOGS.md) is the full design, shared with the orchestrator's scan logs;
+this is the agent's part ([logging_config.py](../../agentic/logging_config.py)).
+
+| Run | File |
+|---|---|
+| Chat session | `projects/<pid>/agent/<key>/session.log` (rotated `session.log.1` …), `events.jsonl`, `meta.json` |
+| Triage run | `projects/<pid>/triage/<ts>_<key>.log` with `<stem>.meta.json`; the key is a `logId` made at start, and the meta gains `triage_run_id` once the webapp authorizes the run |
+| CodeFix session | `projects/<pid>/codefix/<ts>_<key>.log` with `<stem>.meta.json` naming the remediation |
+| No run (AI Navigator, Tradecraft ingestion jobs, the Neo4j read pool, websocket housekeeping) | `system/agent/agent.log` |
+
+`<key>` is `route_key(id)`: the id itself when it matches `[A-Za-z0-9_-]{1,120}` and does not start
+with `h--`, else `h--` and 40 hex of its SHA-256, so two sessions never share a folder.
+
+**Routing.** Two ContextVars in [agent_context.py](../../agentic/agent_context.py) decide every
+record: `current_log_route` = `(project_id, stream, key)`, set where each run starts
+(`create_config` for a chat turn, the start of a Triage or CodeFix run), and
+`current_log_policy` = `LogPolicy(enabled, level, max_bytes, backups)`, set with that run's own
+settings. The handler never reads `get_setting`, whose answer outside a run's task is whichever
+project loaded last: a record outside every run takes the defaults.
+
+**Levels.** Per project, in the settings' Logging tab: `LOG_AGENT_ENABLED` and `LOG_AGENT_LEVEL`
+for chats (read every turn), `logTriage*` and `logCodefix*` for Triage and CodeFix (read once per
+run by their `load_cypherfix_settings`).
+
+- `normal` (the default) keeps INFO and up: each decision, tool calls with a 4,000-character head of
+  their output, the full system prompt at the first iteration, approvals and errors.
+- `verbose` keeps DEBUG too: the classification prompt and the nodes' internals; for CodeFix every
+  tool's full input and output.
+- `debug` also sets `LOG_LLM_VERBOSE` and `LOG_TOOL_OUTPUT_MAX_CHARS=1_000_000` in that run's
+  settings only (the full prompt every iteration, the raw reply, a tool's whole output on the
+  single-tool path); Triage logs each review's prompt and reply, CodeFix each model call's. On the
+  console a debug run's record is cut to 4 KB and each route prints at most 64 KB a minute.
+- Off writes nothing for that run: no file, no events, no meta.
+
+The events stream follows the chat's switch only. A record logged before its project's first
+policy is known (since the agent started) is held, at most 500 records or 1 MB, and written or
+dropped when a run of that project loads one. `agentLogMaxMb` / `agentLogBackupCount` set each
+chat file's size and copies; Triage and CodeFix files keep the defaults (10 MB, 5).
+
+**Closing.** `/agent-session/stop` calls `close_route`, which closes the route's files and sends a
+late record of that session to `system/agent/` for 10 minutes, so a conversation delete (which
+asks the orchestrator to remove the folder next) does not see it made again. A new turn lifts it.
+
+**Safety.** Every record passes the redaction filter
+([log_redaction.py](../../agentic/log_redaction.py), byte-identical to the orchestrator's copy).
+Every folder and file is opened by descriptor without following a link, and a name derived from a
+key only when its exact spelling is listed (a case-insensitive disk); a route that fails either
+check writes to `system/agent/` instead. Files are given to the owner of `./logs`.
+
+`/app/logs` is `./agentic/mcp-data`, the MCP presets' data (`mcp_memory.json`, `sandbox/`), not
+logs; the path stays because saved MCP servers name it. When `/redamon-logs` is missing or not
+writable the agent writes no log file anywhere: console (`docker logs redamon-agent`) only, plus
+one ERROR line at start naming the fix (mount `./logs` there, make it writable, `./redamon.sh up`).
+
 ---
 
 ## Codebase Layout
@@ -4840,16 +4639,18 @@ This section is a **map of the source tree** for engineers who need to find a sp
 | `api.py` | REST API endpoints |
 | `websocket_api.py` | WebSocket streaming API |
 | `utils.py` | Utility functions |
-| `hard_guardrail.py` | Deterministic non-disableable target blocking (TLD patterns + ~200 IGO domains) |
-| `guardrail.py` | LLM-based soft guardrail (well-known commercial sites, IP-mode reverse DNS) |
-| `skill_loader.py` | Markdown skill discovery and YAML frontmatter parsing |
+| `orchestrator_helpers/hard_guardrail.py` | Deterministic non-disableable target blocking (TLD patterns + ~200 IGO domains) |
+| `orchestrator_helpers/guardrail.py` | LLM-based soft guardrail (well-known commercial sites, IP-mode reverse DNS) |
+| `orchestrator_helpers/skill_loader.py` | Markdown skill discovery and YAML frontmatter parsing |
 | `skills/` | User attack skills (markdown files, classified as `user_skill:<id>`) |
 | `community-skills/` | Chat skills (on-demand reference docs injected via `/skill`) |
-| `report_summarizer.py` | Post-engagement narrative synthesis (6 report sections) |
-| `chat_persistence.py` | Async Postgres helpers for `ChatMessage` and conversation rows |
-| `key_rotation.py` | Round-robin API key rotator for rate-limit avoidance |
-| `model_providers.py` | LLM provider factory (Anthropic / OpenAI / etc.) |
-| `logging_config.py` | Structured logging with rotation |
+| `orchestrator_helpers/report_summarizer.py` | Post-engagement narrative synthesis (6 report sections) |
+| `tradecraft/` | Tradecraft: the ingestion (`ingest/`), the job runner (`jobs.py`), the page store (`db.py`, `store.py`), the agent routes (`api.py`), the run binding and the three tools (`runtime.py`, `agent_tools.py`, `overlay.py`), search and reading (`library/`), the librarian (`librarian/`), the conversion of 1.x resources (`convert.py`) |
+| `orchestrator_helpers/chat_persistence.py` | Async Postgres helpers for `ChatMessage` and conversation rows |
+| `orchestrator_helpers/key_rotation.py` | Round-robin API key rotator for rate-limit avoidance |
+| `orchestrator_helpers/model_providers.py` | LLM provider factory (Anthropic / OpenAI / etc.) |
+| `logging_config.py` | Per-run log routing (chat, Triage, CodeFix) under the logs root, levels, rotation ([Logs](#logs)) |
+| `log_redaction.py` | The log redaction patterns; byte-identical copy in `recon_orchestrator/log_archive/redaction.py` |
 | `prompts/` | System prompts package (phase-aware, attack-path-specific) |
 | `prompts/base.py` | Core ReAct, analysis, Deep Think, and report prompts |
 | `prompts/classification.py` | Attack path classification prompt |
@@ -4879,6 +4680,7 @@ This section is a **map of the source tree** for engineers who need to find a sp
 | `orchestrator_helpers/nodes/think_node.py` | ReAct think + Deep Think pre-step + LATS hook + RoE/stealth/scope-guardrail injection |
 | `orchestrator_helpers/nodes/execute_tool_node.py` | Sequential tool execution with progress streaming |
 | `orchestrator_helpers/nodes/execute_plan_node.py` | Wave execution, parallel tool plan runner via `asyncio.gather()` |
+| `orchestrator_helpers/roe_gate.py` | `check_tool_call()`: the RoE and recon-budget gate the single-tool node, the plan wave and every fireteam member ask before dispatch |
 | `orchestrator_helpers/nodes/approval_nodes.py` | `await_approval` / `process_approval` / `await_question` / `process_answer` |
 | `orchestrator_helpers/nodes/tool_confirmation_nodes.py` | `await_tool_confirmation` / `process_tool_confirmation` |
 | `orchestrator_helpers/nodes/generate_response_node.py` | Final-report synthesis when task completes or aborts |
@@ -4886,7 +4688,7 @@ This section is a **map of the source tree** for engineers who need to find a sp
 | `orchestrator_helpers/nodes/fireteam_collect_node.py` | Fireteam fan-in, merges per-member `target_info` and findings back into parent state, auto-completes matching TODOs |
 | `orchestrator_helpers/nodes/fireteam_member_think_node.py` | Member ReAct think node + `fireteam_await_confirmation_node` (parks member on `asyncio.Event` for per-member dangerous-tool approvals) |
 | `orchestrator_helpers/nodes/process_fireteam_confirmation_node.py` | Legacy router stub kept for compile-validity (not reached in live flow) |
-| `cypherfix_triage/` | Companion orchestrator: clusters and scores findings post-engagement |
+| `cypherfix_triage/` | Companion orchestrator: scores findings in three layers (rules, review, decision), groups them by fix, writes the fix list |
 | `cypherfix_codefix/` | Companion orchestrator: edits source code to remediate findings (Claude-Code-style GitHub toolkit) |
 | `tests/` | pytest suites (fireteam, deep think, plan mutex, tool stop, token tracking, regressions) |
 
@@ -4963,7 +4765,7 @@ classDiagram
 
 This chapter is the **canonical reference for every setting that controls agent behaviour**. Configuration in RedAmon is **database-driven**: when `PROJECT_ID` and `WEBAPP_API_URL` are set, the agent fetches its settings from PostgreSQL via the webapp API at startup, so each project can have its own values without redeploying the agent container. When these env vars are not set (development, standalone use, automated tests), `DEFAULT_AGENT_SETTINGS` provides fallback values. The implication is that operators rarely edit code or environment files to change agent behaviour, they edit project settings in the webapp UI, and the changes take effect on the next session.
 
-The settings span twelve thematic groups: model and prompt selection (`OPENAI_MODEL`, custom system prompts per phase), iteration and budget caps (`MAX_ITERATIONS`, `EXECUTION_TRACE_MEMORY_STEPS`, `TOOL_OUTPUT_MAX_CHARS`), human-in-the-loop approvals (`REQUIRE_APPROVAL_FOR_*`, `REQUIRE_TOOL_CONFIRMATION`), Deep Think and stealth toggles, fireteam knobs (concurrency cap, member iteration budget, wave timeout), guardrail flags (`AGENT_GUARDRAIL_ENABLED`, `IP_MODE`, `TARGET_DOMAIN`), tool registry overrides (`TOOL_PHASE_MAP`, `KALI_INSTALL_*`), per-attack-skill toggles (XSS dalfox, SQLi sqlmap level/risk, DoS limits, Hydra threading), Knowledge Base settings (`KB_*` family), Rules of Engagement (the ~35 `ROE_*` settings encoding a customer engagement contract), session config for stateful exploitation (`LHOST`, `LPORT`, `BIND_PORT_ON_TARGET`, `PAYLOAD_USE_HTTPS`, tunnel toggles), and observability (`LOG_MAX_MB`, `LOG_BACKUP_COUNT`).
+The settings span twelve thematic groups: model and prompt selection (`OPENAI_MODEL`, custom system prompts per phase), iteration and budget caps (`MAX_ITERATIONS`, `EXECUTION_TRACE_MEMORY_STEPS`, `TOOL_OUTPUT_MAX_CHARS`), human-in-the-loop approvals (`REQUIRE_APPROVAL_FOR_*`, `REQUIRE_TOOL_CONFIRMATION`), Deep Think and stealth toggles, fireteam knobs (concurrency cap, member iteration budget, wave timeout), guardrail flags (`AGENT_GUARDRAIL_ENABLED`, `IP_MODE`, `TARGET_DOMAIN`), tool registry overrides (`TOOL_PHASE_MAP`, `KALI_INSTALL_*`), per-attack-skill toggles (XSS dalfox, SQLi sqlmap level/risk, DoS limits, Hydra threading), Knowledge Base settings (`KB_*` family), Rules of Engagement (the ~35 `ROE_*` settings encoding a customer engagement contract), session config for stateful exploitation (`LHOST`, `LPORT`, `BIND_PORT_ON_TARGET`, `PAYLOAD_USE_HTTPS`, tunnel toggles), and observability (`LOG_AGENT_ENABLED`, `LOG_AGENT_LEVEL`, `LOG_MAX_MB`, `LOG_BACKUP_COUNT`).
 
 The tables below list every setting with its default value and a one-line description. For settings whose meaning is non-obvious from the name, the relevant feature chapter (linked from the description) provides the detailed explanation. The environment variables section at the end lists the OS-level variables that must be set for the agent to start at all (LLM API keys, Neo4j credentials, MCP server URLs).
 
@@ -4995,9 +4797,9 @@ flowchart LR
 | `REQUIRE_TOOL_CONFIRMATION` | `true` | Require user confirmation before executing dangerous tools (nmap, nuclei, metasploit, hydra, kali_shell, etc.) |
 | `ACTIVATE_POST_EXPL_PHASE` | `true` | Enable post-exploitation phase |
 | `POST_EXPL_PHASE_TYPE` | `"statefull"` | `"stateless"` or `"statefull"` session mode |
-| `LHOST` | `""` | Attacker IP for reverse payloads: the **host machine's LAN IP** the target can reach (not the sandbox container's `172.x`); empty = bind mode |
-| `LPORT` | `null` | Attacker port for reverse payloads |
-| `BIND_PORT_ON_TARGET` | `4444` | Port opened on target for bind payloads |
+| `LHOST` | `""` | Attacker IP for reverse payloads: an address the target can reach (never the sandbox container's own private address). A person's sandbox publishes no port unless the operator set `KALI_SANDBOX_PORT_POOL`, so a reverse shell needs that person's tunnel or their sandbox's pool port; with a tunnel the tunnel's address is used instead |
+| `LPORT` | `null` | Never used as LPORT: with a pool port the agent uses the person's sandbox port, with a tunnel the tunnel's port, and with neither only bind payloads work. Set, it only keeps a project with a bind port from counting as bind-only. Leave it empty |
+| `BIND_PORT_ON_TARGET` | `null` | Port opened on target for bind payloads; with no LHOST and no LPORT it makes the project bind-only. Empty: the agent asks for it when no reverse path exists (no pool port, no tunnel) |
 | `PAYLOAD_USE_HTTPS` | `false` | Use HTTPS for staged payloads |
 | `HYDRA_ENABLED` | `true` | Enable/disable THC Hydra brute force tool |
 | `HYDRA_THREADS` | `16` | Parallel connections per target (-t). SSH max 4, RDP max 1 |
@@ -5011,8 +4813,8 @@ flowchart LR
 | `PRODUCTIVITY_AUDIT_WINDOW` | `6` | How many recent execution-trace steps the productivity loop detector considers |
 | `UNPRODUCTIVE_STREAK_THRESHOLD` | `3` | Count of unproductive steps (LLM verdict OR keyword failure) in the window that triggers Deep Think + pivot warning |
 | `STEALTH_MODE` | `false` | Prepend stealth-mode rules to system prompt (slow scans, low noise, IDS evasion) |
-| `AGENT_GUARDRAIL_ENABLED` | `true` | Soft LLM-based target guardrail + scope-reminder injection. Hard guardrail is non-disableable |
-| `IP_MODE` | `false` | Treat project as IP-scoped (skips domain hard-block, runs soft guardrail over IP→hostname resolution) |
+| `AGENT_GUARDRAIL_ENABLED` | `true` | Soft LLM-based target guardrail + scope-reminder injection (off, the session start also makes no IP-mode reverse-DNS lookup). Hard guardrail is non-disableable |
+| `IP_MODE` | `false` | Treat project as IP-scoped (the hard guardrail checks the hostname include entries, `guardrail_names()`, instead of a domain; the soft guardrail judges the reverse-DNS names of the public target IPs, in every hostname mode, then the include entries) |
 | `TARGET_DOMAIN` | `""` | Project's authorised target, drives the scope-guardrail prompt |
 | `PERSISTENT_CHECKPOINTER` | `true` | Use AsyncPostgresSaver for state checkpointing (prereq for `FIRETEAM_ENABLED`) |
 | `FIRETEAM_ENABLED` | `true` | Master switch for fireteam fan-out. When off, `deploy_fireteam` is stripped from the LLM action vocabulary |
@@ -5046,7 +4848,7 @@ flowchart LR
 | `CYPHER_MAX_RETRIES` | `3` | Neo4j text-to-Cypher retry limit |
 | `CREATE_GRAPH_IMAGE_ON_INIT` | `false` | Export LangGraph structure as PNG on startup |
 | `TOOL_PHASE_MAP` | *(see below)* | Per-tool phase access control (DB-driven) |
-| `ATTACK_SKILL_CONFIG` | all built-ins enabled | Per-built-in skill on/off toggle (`{builtIn: {cve_exploit: true, ...}}`) |
+| `ATTACK_SKILL_CONFIG` | SQL injection, XSS, SSRF, RCE, path traversal, access control, XXE and crypto attacks on; CVE (MSF), credential testing, social engineering, availability testing, deserialization and request smuggling off | Per-built-in skill on/off toggle (`{builtIn: {cve_exploit: false, sql_injection: true, ...}}`) |
 | `USER_ATTACK_SKILLS` | `[]` | List of user-skill ids (`vulnerabilities/ssrf`, etc.) loaded from DB |
 | `XSS_DALFOX_ENABLED` | `true` | Enable dalfox WAF evasion in the XSS skill |
 | `XSS_BLIND_CALLBACK_ENABLED` | `false` | Allow interactsh OOB blind XSS callbacks |
@@ -5058,14 +4860,16 @@ flowchart LR
 | `DOS_MAX_ATTEMPTS` | `3` | Max different vectors to try |
 | `DOS_CONCURRENT_CONNECTIONS` | `1000` | Connections for app-layer DoS (slowloris, etc.) |
 | `DOS_ASSESSMENT_ONLY` | `false` | True = only check vulnerability, don't attack |
-| `KALI_INSTALL_ENABLED` | `false` | Allow `apt install` inside the Kali sandbox |
+| `KALI_INSTALL_ENABLED` | `false` | Allow `apt install` inside the Kali sandbox (a package lasts until that sandbox stops) |
 | `KALI_INSTALL_ALLOWED_PACKAGES` | `""` | Allowlist for Kali apt installs |
 | `KALI_INSTALL_FORBIDDEN_PACKAGES` | `""` | Denylist for Kali apt installs |
 | `SHODAN_ENABLED` | `true` | Enable Shodan integration in recon tools |
 | `PHISHING_SMTP_CONFIG` | `""` | Free-text SMTP config for phishing email delivery |
 | `BRUTEFORCE_SPEED` | `5` | Brute force speed/aggressiveness preset |
-| `LOG_MAX_MB` | `10` | Max size of agent log before rotation |
-| `LOG_BACKUP_COUNT` | `5` | Number of rotated logs to keep |
+| `LOG_AGENT_ENABLED` | `true` | Save this project's chat logs at all ([Logs](#logs)) |
+| `LOG_AGENT_LEVEL` | `normal` | `normal`, `verbose` or `debug` for chat logs |
+| `LOG_MAX_MB` | `10` | Size of each chat's `session.log` before it rolls over |
+| `LOG_BACKUP_COUNT` | `5` | Rolled-over copies of each chat's log kept |
 | `KB_ENABLED` | `null` (yaml) | Knowledge base lookup master switch (null inherits `kb_config.yaml`) |
 | `KB_SCORE_THRESHOLD` | `null` (yaml) | Minimum cosine score for a KB hit |
 | `KB_TOP_K` | `null` (yaml) | KB chunks per query |
@@ -5137,10 +4941,9 @@ flowchart LR
 | `NEO4J_PASSWORD` | Yes | Neo4j password |
 | `PROJECT_ID` | For DB settings | Project ID to fetch settings for |
 | `WEBAPP_API_URL` | For DB settings | Webapp base URL (e.g., `http://localhost:3000`) |
-| `MCP_NETWORK_RECON_URL` | No | Network recon MCP server URL (default: `http://host.docker.internal:8000/sse`) |
-| `MCP_NMAP_URL` | No | Nmap MCP server URL (default: `http://host.docker.internal:8004/sse`) |
-| `MCP_METASPLOIT_URL` | No | Metasploit MCP server URL (default: `http://host.docker.internal:8003/sse`) |
-| `MCP_NUCLEI_URL` | No | Nuclei MCP server URL (default: `http://host.docker.internal:8002/sse`) |
+| `REDAMON_LOGS_DIR` | No (compose sets `/redamon-logs`) | The logs root the agent writes its run logs under |
+
+No variable names a Kali MCP server: the agent gets each person's sandbox address and token from the orchestrator through the webapp, and builds that sandbox's five servers from `_SYSTEM_SERVERS` in `agentic/tools.py` (`_build_system_mcp_servers(host, token)`, ports from the sandbox contract).
 
 ---
 

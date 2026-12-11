@@ -5,18 +5,28 @@ import asyncio
 import json
 import logging
 import os
+import re
 import socket
+import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from typing import Optional
 
 import docker
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sse_starlette.sse import EventSourceResponse
+from starlette.concurrency import run_in_threadpool
 
+import sandbox_contract as sc
+import sandbox_templates
 from auth import is_orchestrator_request_authorized
-from container_manager import ContainerManager
+from sandbox_manager import SandboxError, SandboxManager
+from recon_settings.engagement import derive_roe_enabled
+from container_manager import ContainerManager, scanner_key
+from job_credential import JobCredentialRefused, master_key_is_weak, verify_job_credential
 from admission_ledger import AdmissionError
 
 
@@ -32,6 +42,7 @@ from local_llm_manager import LocalLlmManager
 from scan_scheduler import scan_scheduler_loop
 from job_dispatcher import job_dispatcher_loop, run_one_dispatch_tick
 from webapp_client import internal_key as _webapp_internal_key, request_json as _webapp_request, webapp_base as _webapp_base
+from log_archive import service as log_service
 from models import (
     HealthResponse,
     CaptureProxyConfig,
@@ -61,6 +72,12 @@ from models import (
     AiAttackSurfaceState,
     AiAttackSurfaceStatus,
     AiAttackSurfaceListResponse,
+    SandboxEnsureRequest,
+    SandboxLeaseRequest,
+    SandboxReconcileRequest,
+    SandboxStopProjectRequest,
+    SandboxStopRequest,
+    SandboxStopUserRequest,
 )
 
 # Configure logging
@@ -151,6 +168,23 @@ except RuntimeError:
         "volumes and recreate the container (or set GRAPH_DB_PATH) so spawned scans "
         "bind the real graph_db on every platform."
     )
+# The recon settings registry, bound into every spawned scan container for the
+# same reason graph_db is: it is baked into the scan images, and a mount of the
+# host copy is what lets a registry edit reach a scan without a rebuild. Unlike
+# graph_db, a missing registry is not a silent degradation - the loader refuses
+# to start the scan - so the baked copy is the safety net and this mount is the
+# freshness one.
+try:
+    RECON_SETTINGS_PATH = _get_host_path(_host_mounts, "/app/recon_settings", "RECON_SETTINGS_PATH")
+except RuntimeError:
+    RECON_SETTINGS_PATH = ""
+    logger.warning(
+        "recon_settings is not mounted into the orchestrator, so its host path cannot be "
+        "auto-detected. Spawned scans will use the registry baked into their image, which "
+        "means a registry edit needs a rebuild to take effect. Add "
+        "'./recon_settings:/app/recon_settings:ro' to the recon-orchestrator volumes and "
+        "recreate the container (or set RECON_SETTINGS_PATH)."
+    )
 try:
     AI_ATTACK_SURFACE_PATH = _get_host_path(_host_mounts, "/app/ai_attack_surface_scan", "AI_ATTACK_SURFACE_PATH")
 except RuntimeError:
@@ -183,6 +217,194 @@ def _trusted_webapp_base() -> str:
     network with the webapp, so ``http://webapp:3000`` resolves by DNS.
     """
     return os.environ.get("WEBAPP_API_URL", "http://webapp:3000").rstrip("/")
+
+
+def _fetch_project_for_preflight(project_id: str, refusal: str = "Refusing to start.") -> dict:
+    """Fetch the project settings the guardrail / RoE pre-flight needs.
+
+    Fails CLOSED. Any fetch failure or non-200 raises 503 naming the
+    unreachable dependency, rather than logging "proceeding" and running the
+    scan with neither the hard guardrail nor the RoE window applied. Scan
+    starts became unattended and remote with the MCP surface, so "could not
+    verify scope, started anyway" is no longer an acceptable degradation
+    (mcp_plan.md P0-1). The guardrail is still applied at project creation and
+    RoE excluded hosts inside the recon container, so this remains defence in
+    depth rather than the only gate.
+    """
+    import urllib.request
+    import json as json_mod
+
+    url = f"{_trusted_webapp_base()}/api/projects/{project_id}"
+    req = urllib.request.Request(url)
+    req.add_header("X-Internal-Key", os.environ.get("INTERNAL_API_KEY", ""))
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status != 200:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        f"Cannot verify scan scope: the webapp project fetch "
+                        f"returned HTTP {resp.status}. {refusal}"
+                    ),
+                )
+            return json_mod.loads(resp.read().decode())
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Cannot verify scan scope: the webapp is unreachable "
+                f"({type(e).__name__}). {refusal}"
+            ),
+        )
+
+
+def _refuse_failed_spawn(state) -> None:
+    """A start whose container could not be created is a refusal: 500 with code
+    `spawn_failed`, never a 200 carrying `status: error`. The webapp would
+    otherwise run retention, keep the prepared version and record a running
+    ScanJob for a scan that never began. The queue treats the code as
+    permanent: a missing image or a refused mount fails every retry.
+    """
+    if state.status in (ReconStatus.ERROR, PartialReconStatus.ERROR):
+        raise HTTPException(
+            status_code=500,
+            detail={"detail": f"The scan container could not be started: {state.error}",
+                    "code": "spawn_failed"},
+        )
+
+
+def _refuse_job_credential(code: str, project_id: str) -> HTTPException:
+    logger.warning(f"[rbac] job credential refused reason={code} project={project_id}")
+    if code == "weak_master_key":
+        return HTTPException(status_code=503, detail={
+            "detail": "INTERNAL_API_KEY is not configured, so the scan's job credential cannot be "
+                      "verified. Run ./redamon.sh update to generate it.",
+            "code": "job_credential_unverifiable"})
+    detail = f"This scan start carries no valid job credential ({code})."
+    if code == "missing":
+        # A webapp from before 7.8 mints none. This code is mounted from the checkout,
+        # so after a `git pull` it is current while the webapp image is not.
+        detail += (" The webapp is older than this orchestrator: an update that did not "
+                   "finish, or a git pull without a rebuild. Run ./redamon.sh update.")
+    return HTTPException(status_code=403, detail={"detail": detail, "code": f"job_credential_{code}"})
+
+
+def _job_tenant(project_id: str, request, *, calls_back: bool) -> str:
+    """The tenant a scan start is admitted and run under: the `ten` of the job
+    credential the webapp minted for it (step 1.16, NF-08), never the body's
+    user_id, which must name the same account.
+
+    `calls_back`: the scan's container calls the webapp and the agent with the
+    scanner key and its credential. Without a scanner key it would get no key at
+    all (NF-16), so the start is refused here with the fix, not left to fail
+    inside the container.
+    """
+    if calls_back and not scanner_key():
+        logger.error("[rbac] scanner key missing: run ./redamon.sh update to generate it")
+        raise HTTPException(status_code=503, detail={
+            "detail": "SCANNER_API_KEY is not configured, so the scan could not read its settings. "
+                      "Run ./redamon.sh update to generate it.",
+            "code": "scanner_key_missing"})
+    # Before "missing": a webapp with a weak master key mints nothing, so its starts
+    # arrive bare, and the remedy (generate the key) is what the operator needs.
+    if master_key_is_weak():
+        raise _refuse_job_credential("weak_master_key", project_id)
+    if not request.job_credential:
+        raise _refuse_job_credential("missing", project_id)
+    try:
+        claims = verify_job_credential(request.job_credential, project_id)
+    except JobCredentialRefused as e:
+        raise _refuse_job_credential(e.code, project_id)
+    if request.user_id != claims["ten"]:
+        raise _refuse_job_credential("user_mismatch", project_id)
+    return claims["ten"]
+
+
+def _job_actor(kind: str, project_id: str, request, tenant: str) -> str:
+    """The person a start counts against (step 5.5, D-14): the body's actor_user_id,
+    else the tenant. It reaches admission's per-user ceiling and the run's state only;
+    the container, its graph writes and its credential stay the tenant's. The body
+    comes from the webapp alone (ORCHESTRATOR_API_KEY), which took the actor from the
+    start's own permission check."""
+    actor = request.actor_user_id or tenant
+    logger.info(f"[scan] start {kind} project={project_id} tenant={tenant} actor={actor}")
+    return actor
+
+
+def _check_roe_time_window(project: dict, _now=None) -> None:
+    """Enforce the RoE time-window. Raises 403 outside the window.
+
+    A malformed timezone is a bad *setting*, not an unknown scope, so it raises
+    400 naming the offending setting instead of silently passing (mcp_plan.md
+    P0-1). Only that narrow carve-out is tolerated; every other failure
+    propagates.
+
+    A mirror of recon/helpers/roe_scope.py ``_check_roe_time_window``, which
+    this image cannot import: a start admitted here that the scan container
+    refuses exits 1 after the orchestrator reported it started. Both run
+    recon/tests/fixtures/roe_time_window_vectors.json. Pass _now for testing.
+    """
+    # The THIRD enforcement point, after recon and the agent. It gates on the
+    # DERIVED value like the other two: gating on the column would leave this
+    # 403 keyed on something nothing writes, and the window would quietly stop
+    # blocking.
+    if not (derive_roe_enabled(project) and project.get('roeTimeWindowEnabled')):
+        return
+
+    from datetime import datetime, timedelta
+    try:
+        import zoneinfo
+    except ImportError:
+        from backports import zoneinfo
+
+    tz_name = project.get('roeTimeWindowTimezone', 'UTC')
+    try:
+        tz = zoneinfo.ZoneInfo(tz_name)
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"RoE time window: invalid timezone '{tz_name}'. "
+                f"Fix the project's RoE time-window timezone setting."
+            ),
+        )
+
+    now_local = (_now or datetime.now(tz)).astimezone(tz)
+    start_time = project.get('roeTimeWindowStartTime', '09:00')
+    end_time = project.get('roeTimeWindowEndTime', '18:00')
+    current_time = now_local.strftime('%H:%M')
+
+    # An overnight window's small hours belong to the day it opened on, as in
+    # the recon container's copy: the 02:00 after a Friday 22:00-06:00 window is
+    # Friday's, and a Monday 02:00 is Sunday's, which a Monday-only window never
+    # authorised.
+    day_of = now_local - timedelta(days=1) if start_time > end_time and current_time <= end_time else now_local
+    day_name = day_of.strftime('%A').lower()
+    allowed_days = [str(d).lower() for d in project.get('roeTimeWindowDays') or []]
+
+    if day_name not in allowed_days:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"RoE time window: testing not allowed on {day_name.capitalize()}. "
+                f"Allowed days: {', '.join(d.capitalize() for d in allowed_days)}"
+            ),
+        )
+    # Handle overnight windows (e.g. 22:00 - 06:00)
+    if start_time <= end_time:
+        outside = current_time < start_time or current_time > end_time
+    else:
+        outside = current_time < start_time and current_time > end_time
+    if outside:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"RoE time window: current time {current_time} {tz_name} is "
+                f"outside allowed window ({start_time}-{end_time})"
+            ),
+        )
 
 
 def _recon_output_files(output_dir, project_id: str) -> list:
@@ -241,6 +463,14 @@ def _spawned_webapp_url() -> str:
 container_manager: ContainerManager = None
 # On-demand local LLM (Ollama) judge/attacker for the AI Attack Surface layer
 local_llm_manager: LocalLlmManager = None
+# Per-user Kali sandboxes (group 1). Built in lifespan. The /sandboxes routes serve
+# once adoption has finished (B.7): a start made while adoption runs would be
+# removed by it, and a stop made before it would miss the sandboxes it adopts.
+sandbox_manager: Optional[SandboxManager] = None
+_sandboxes_adopted = False
+# Adoption that failed at start-up (Docker unreachable) is retried this often.
+SANDBOX_ADOPT_RETRY_S = 30
+_sandbox_retry_sleep = asyncio.sleep
 
 # How often the background reaper refreshes AI-attack states (releases orphaned
 # Ollama leases from runs whose UI disconnected before completion).
@@ -252,6 +482,48 @@ AI_ATTACK_REAP_INTERVAL_S = int(os.environ.get("AI_ATTACK_REAP_INTERVAL", "30"))
 # Fire it from the reaper on a TTL, alongside the existing sweeps.
 TRAFFIC_MAINTENANCE_INTERVAL_S = int(os.environ.get("TRAFFIC_MAINTENANCE_INTERVAL", "3600"))
 _last_traffic_maintenance = 0.0
+
+# The webapp has no scheduler of its own (no instrumentation.ts, no setInterval),
+# so its periodic jobs are driven from this loop. Daily is ample for pruning
+# tokens that have been dead for 90 days.
+MCP_TOKEN_PRUNE_INTERVAL_S = int(os.environ.get("MCP_TOKEN_PRUNE_INTERVAL", "86400"))
+_last_mcp_token_prune = 0.0
+
+
+def _interval_from_env(name: str, default: int) -> int:
+    """A positive whole number of seconds from the environment, else `default`: an empty
+    or bad value must not crash the orchestrator at import (int('') would)."""
+    raw = (os.environ.get(name) or "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else default
+
+
+# Plugin reconciliation (README.PLUGINS.md §9.7, TD-20): crash recovery, heals, revocations
+# and clean-up run in the webapp, which has no scheduler, so this loop asks for them.
+PLUGIN_RECONCILE_INTERVAL_S = _interval_from_env("PLUGIN_RECONCILE_INTERVAL", 300)
+_last_plugin_reconcile = 0.0
+_plugin_reconcile_task: Optional[asyncio.Task] = None
+# Set by a 404: the webapp has no such route (an image older than the orchestrator, or
+# the switch off in the webapp only). One log line, then quiet until a restart.
+_plugin_reconcile_gone = False
+
+
+def _reset_plugin_reconcile_state() -> None:
+    global _last_plugin_reconcile, _plugin_reconcile_task, _plugin_reconcile_gone
+    _last_plugin_reconcile = 0.0
+    _plugin_reconcile_task = None
+    _plugin_reconcile_gone = False
+
+
+# RBAC expiry sweep (step 4.15, T19): the webapp writes the .expired audit rows and removes
+# expired shares, overrides, break-glass rows and links. Expiry is already judged lazily at
+# every access check, so the interval only bounds how late those rows land.
+RBAC_SWEEP_INTERVAL_S = _interval_from_env("RBAC_SWEEP_INTERVAL", 300)
+_last_rbac_sweep = 0.0
+
+
+def _reset_rbac_sweep_state() -> None:
+    global _last_rbac_sweep
+    _last_rbac_sweep = 0.0
 
 
 async def _post_job_queue_reconcile(cm) -> None:
@@ -286,6 +558,87 @@ async def _maybe_run_traffic_maintenance() -> None:
         _webapp_request, f"{_webapp_base()}/api/traffic/maintenance", key,
         "POST", {}, 30.0, "trafficMaintenance",
     )
+
+
+async def _maybe_prune_mcp_tokens() -> None:
+    """POST /api/internal/mcp-tokens/prune at most once per TTL. Best-effort."""
+    global _last_mcp_token_prune
+    import time
+    now = time.monotonic()
+    if now - _last_mcp_token_prune < MCP_TOKEN_PRUNE_INTERVAL_S:
+        return
+    _last_mcp_token_prune = now
+    key = _webapp_internal_key()
+    if not key:
+        return
+    await asyncio.to_thread(
+        _webapp_request, f"{_webapp_base()}/api/internal/mcp-tokens/prune", key,
+        "POST", {}, 30.0, "mcpTokenPrune",
+    )
+
+
+def _post_status(url: str, key: str, timeout: float) -> Optional[int]:
+    """Blocking POST with the internal key; the HTTP status, or None when unreachable.
+    request_json cannot tell a 404 from an outage, which the reconcile tick must."""
+    req = urllib.request.Request(url, data=b"{}", method="POST",
+                                 headers={"x-internal-key": key, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+            return getattr(r, "status", 200)
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:  # noqa: BLE001 - a worker must never die on I/O
+        return None
+
+
+async def _post_plugin_reconcile(key: str) -> None:
+    global _plugin_reconcile_gone
+    url = f"{_webapp_base()}/api/internal/plugins/reconcile"
+    status = await asyncio.to_thread(_post_status, url, key, 60.0)
+    if status == 404:
+        if not _plugin_reconcile_gone:
+            logger.warning("[plugins] reconcile: the webapp has no reconcile route (an older image); "
+                           "not asking again until the orchestrator restarts")
+        _plugin_reconcile_gone = True
+    elif status is None or status >= 300 and status != 202:
+        logger.debug("[plugins] reconcile: the webapp answered %s; retried at the next interval", status)
+
+
+async def _maybe_rbac_sweep() -> None:
+    """POST /api/internal/rbac/sweep at most once per interval. Best-effort; never raises on I/O.
+    Posted through _post_status because request_json returns no status, and a refused sweep
+    must log the code it got. The webapp answers 200 with every RBAC switch off."""
+    global _last_rbac_sweep
+    now = time.monotonic()
+    if _last_rbac_sweep and now - _last_rbac_sweep < RBAC_SWEEP_INTERVAL_S:
+        return
+    _last_rbac_sweep = now
+    key = _webapp_internal_key()
+    if not key:
+        return
+    status = await asyncio.to_thread(_post_status, f"{_webapp_base()}/api/internal/rbac/sweep", key, 30.0)
+    if status is None or not 200 <= status < 300:
+        logger.warning("[rbac] sweep failed status=%s", "unreachable" if status is None else status)
+
+
+async def _maybe_reconcile_plugins() -> None:
+    """Starts POST /api/internal/plugins/reconcile at most once per interval, as a background
+    task never awaited here: the reaper awaits each step, and the same loop releases governor
+    reservations and dispatches scans (RV-16)."""
+    global _last_plugin_reconcile, _plugin_reconcile_task
+    if _plugin_reconcile_gone:
+        return
+    if _plugin_reconcile_task is not None and not _plugin_reconcile_task.done():
+        return
+    now = time.monotonic()
+    if _last_plugin_reconcile and now - _last_plugin_reconcile < PLUGIN_RECONCILE_INTERVAL_S:
+        return
+    _last_plugin_reconcile = now
+    key = _webapp_internal_key()
+    if not key:
+        return
+    _plugin_reconcile_task = asyncio.create_task(_post_plugin_reconcile(key))
 
 
 async def _ai_attack_reaper():
@@ -327,6 +680,20 @@ async def _ai_attack_reaper():
                     await _maybe_run_traffic_maintenance()
                 except Exception as e:
                     logger.warning(f"traffic maintenance failed: {e}")
+                try:
+                    await _maybe_prune_mcp_tokens()
+                except Exception as e:
+                    logger.warning(f"mcp token prune failed: {e}")
+                # Here and not in the scan scheduler, which exits at start when
+                # SCAN_SCHEDULER_ENABLED=false.
+                try:
+                    await _maybe_rbac_sweep()
+                except Exception as e:
+                    logger.warning(f"[rbac] sweep tick failed: {e}")
+                try:
+                    await _maybe_reconcile_plugins()
+                except Exception as e:
+                    logger.warning(f"[plugins] reconcile tick failed: {e}")
     except asyncio.CancelledError:
         pass
 
@@ -429,10 +796,66 @@ async def _capture_config_reconcile():
         await asyncio.sleep(interval)
 
 
+def _own_compose_project(client) -> Optional[str]:
+    """This orchestrator's compose project, read from its own container's labels.
+    The sandbox manager finds the agent within it and labels its sandboxes with
+    it, so another RedAmon stack on the same daemon keeps its own. Blocking."""
+    try:
+        labels = client.containers.get(socket.gethostname()).labels or {}
+    except Exception as e:  # noqa: BLE001 - not under compose, or Docker unreachable
+        logger.warning(f"[sandbox] could not read this orchestrator's compose project: {type(e).__name__}")
+        return None
+    project = labels.get(sc.COMPOSE_PROJECT_LABEL)
+    return project if isinstance(project, str) and project else None
+
+
+def _build_sandbox_manager(cm: ContainerManager, own_project: Optional[str]) -> SandboxManager:
+    """The host folders come from the orchestrator's own mounts only (no environment
+    fallback): a kind left out is reported by the manager, at the first start, with
+    the compose mount it needs."""
+    host_bases = {
+        sc.MOUNT_WORKSPACE: _host_mounts.get(sc.MOUNT_HOST_BASES[sc.MOUNT_WORKSPACE], ""),
+        sc.MOUNT_OUTPUT: _host_mounts.get(sc.MOUNT_HOST_BASES[sc.MOUNT_OUTPUT], ""),
+        sc.MOUNT_SERVERS: _host_mounts.get(sc.MOUNT_HOST_BASES[sc.MOUNT_SERVERS], ""),
+        sc.MOUNT_GRAPH_DB: GRAPH_DB_PATH,
+        sc.MOUNT_CUSTOM_TEMPLATES: CUSTOM_TEMPLATES_PATH,
+    }
+    return SandboxManager(cm.client, cm.ledger, host_bases, cm.supply_chain_osv_db_volume, own_project)
+
+
+def _wire_sandbox_manager(cm: ContainerManager, manager: SandboxManager) -> None:
+    """Before adoption: an adopted sandbox's reservation must never be freed by the
+    30 s reaper, and a recreated capture proxy is attached to every live network."""
+    cm.extra_reservation_keys = manager.reservation_keys
+    cm.on_capture_proxy_started = manager.attach_capture_proxy_everywhere
+
+
+async def _adopt_sandboxes(manager: SandboxManager) -> bool:
+    """One adoption attempt; True once the routes may serve."""
+    global _sandboxes_adopted
+    try:
+        summary = await manager.adopt()
+    except Exception as e:  # noqa: BLE001 - Docker unreachable: retried in the background
+        logger.warning(f"[sandbox] adoption failed ({type(e).__name__}); the sandbox routes answer 503 "
+                       f"until it succeeds, retried every {SANDBOX_ADOPT_RETRY_S} s")
+        return False
+    logger.info(f"[sandbox] adoption done: {summary}")
+    _sandboxes_adopted = True
+    return True
+
+
+async def _run_sandboxes(manager: SandboxManager, adopted: bool) -> None:
+    """Retry a failed adoption until it succeeds, then run the idle loop."""
+    while not adopted:
+        await _sandbox_retry_sleep(SANDBOX_ADOPT_RETRY_S)
+        adopted = await _adopt_sandboxes(manager)
+    await manager.run_idle_loop()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize and cleanup resources"""
-    global container_manager, local_llm_manager
+    global container_manager, local_llm_manager, sandbox_manager
     logger.info("Starting Recon Orchestrator...")
     container_manager = ContainerManager(recon_image=RECON_IMAGE, gvm_image=GVM_IMAGE, github_hunt_image=GITHUB_HUNT_IMAGE, trufflehog_image=TRUFFLEHOG_IMAGE, ai_attack_image=AI_ATTACK_SURFACE_IMAGE, supply_chain_image=SUPPLY_CHAIN_IMAGE)
     # Share the orchestrator's docker client so the LLM lifecycle uses the same daemon.
@@ -445,6 +868,10 @@ async def lifespan(app: FastAPI):
     # /app/graph_db bind. Empty => container_manager falls back to the legacy
     # sibling-derivation guess (and refuses to shadow a baked-in copy with it).
     container_manager.graph_db_host_path = GRAPH_DB_PATH
+    # Auto-detected recon_settings host path. Empty => the spawned scan uses the
+    # registry baked into its image rather than the host's, which is stale rather
+    # than absent, so the scan still starts.
+    container_manager.recon_settings_host_path = RECON_SETTINGS_PATH
     # Host path of the recon dir, used by the sca-intel refresh sidecar to derive
     # supply_chain_common's host path (it runs off the scan-spawn path and so has
     # no recon_path argument of its own).
@@ -455,6 +882,41 @@ async def lifespan(app: FastAPI):
     # so Docker reports its host source. Unresolvable => not mounted, and the
     # local-fixture sources find an empty directory rather than a guessed one.
     container_manager.trufflehog_scan_targets = _host_mounts.get("/app/scan_targets", "")
+    # Copies of target JS a JS Recon run left behind (its container was killed
+    # or crashed). A scan outlives an orchestrator restart without being
+    # adopted, so a run the daemon still lists as live keeps its own.
+    await container_manager._run_blocking(container_manager.sweep_trufflehog_stages)
+    # Per-user Kali sandboxes: wired, then adopted once, before the app serves a
+    # request (uvicorn accepts none until this function yields).
+    own_project = await asyncio.to_thread(_own_compose_project, container_manager.client)
+    # Before anything starts the capture proxy: it joins this stack's pentest-net.
+    container_manager.compose_project = own_project
+    sandbox_manager = _build_sandbox_manager(container_manager, own_project)
+    _wire_sandbox_manager(container_manager, sandbox_manager)
+    templates = asyncio.create_task(sandbox_templates.refresh_loop(sandbox_manager))
+    sandboxes = asyncio.create_task(
+        _run_sandboxes(sandbox_manager, await _adopt_sandboxes(sandbox_manager)))
+    # ---- Log archive: start ---------------------------------------------------
+    # Before the reaper's first tick and the first request: both can remove a
+    # finished scan container, and a scan that outlived the restart must be
+    # adopted first or its last lines are lost. The /redamon-logs mount is
+    # optional: without it the archive stays off.
+    from log_archive import archiver as log_archive_archiver, layout as log_archive_layout
+    try:
+        logs_host_path = _get_host_path(_host_mounts, log_archive_layout.LOGS_MOUNT, "LOGS_PATH")
+    except RuntimeError:
+        logs_host_path = ""
+    log_archiver = await log_archive_archiver.start(container_manager.client, host_root=logs_host_path)
+    # ---- Log archive: end of start ---------------------------------------------
+    # ---- Log service: sweeper -------------------------------------------------
+    # Only beside a running archive: without the root there is nothing to sweep,
+    # and with more than one worker each would sweep the same files. It runs in
+    # the background and never delays the first request.
+    from log_archive import retention as log_archive_retention
+    log_sweeper = None
+    if log_archiver is not None:
+        log_sweeper = log_archive_retention.start(log_archive_layout.LOGS_ROOT)
+    # ---- Log service: end of start ----------------------------------------------
     reaper = asyncio.create_task(_ai_attack_reaper())
     capture_reconciler = asyncio.create_task(_capture_config_reconcile())
     # Scan Timeline (Section 7.2): the scheduler worker lives here because the
@@ -467,6 +929,14 @@ async def lifespan(app: FastAPI):
     job_dispatcher = asyncio.create_task(job_dispatcher_loop(lambda: container_manager))
     yield
     logger.info("Shutting down Recon Orchestrator...")
+    # Sandboxes keep running: the next start adopts them. A stop already under
+    # way is given a moment to finish, and a templates refresh finishes on its own.
+    sandboxes.cancel()
+    templates.cancel()
+    try:
+        await asyncio.wait_for(sandbox_manager.join_background(), 5)
+    except Exception:  # noqa: BLE001 - shutting down
+        pass
     reaper.cancel()
     capture_reconciler.cancel()
     scan_scheduler.cancel()
@@ -474,6 +944,16 @@ async def lifespan(app: FastAPI):
     if local_llm_manager:
         local_llm_manager.shutdown()
     await container_manager.cleanup()
+    # ---- Log service: shutdown ------------------------------------------------
+    if log_sweeper is not None:
+        await log_sweeper.stop()
+    # ---- Log service: end of shutdown --------------------------------------------
+    # ---- Log archive: shutdown ------------------------------------------------
+    # After cleanup(), whose stops finalize the scans they end; whatever is still
+    # tracked gets one last read and stays `running` for the next start to adopt.
+    if log_archiver is not None:
+        await log_archiver.stop()
+    # ---- Log archive: end of shutdown --------------------------------------------
 
 
 app = FastAPI(
@@ -540,6 +1020,7 @@ async def health_check():
         running_trufflehog_scans=container_manager.get_trufflehog_running_count() if container_manager else 0,
         running_ai_attack_scans=container_manager.get_ai_attack_running_count() if container_manager else 0,
         gvm_available=container_manager.is_gvm_available() if container_manager else False,
+        trufflehog_available=container_manager.is_trufflehog_available() if container_manager else False,
     )
 
 
@@ -620,6 +1101,7 @@ async def system_active_scans():
             "group_number": getattr(state, "group_number", None),
             "total_groups": getattr(state, "total_groups", None),
             "started_at": started.isoformat() if started else None,
+            "actor_user_id": getattr(state, "actor_user_id", None),
         })
 
     # One state per project.
@@ -647,6 +1129,113 @@ async def system_active_scans():
             add("ai_attack", state, run_id=run_id, tool_id=getattr(state, "tool", ""))
 
     return {"scans": out}
+
+
+# --------------------------------------------------------------------------
+# Per-user Kali sandboxes (group 1, B.9 of docs/readmes/README.KALI_SANDBOX.md).
+# The key middleware above guards every route. An error answers
+# {"detail": {"code", "detail"}} with the contract's code and a fixed sentence
+# (never a path, a token or Docker's text); a governor refusal adds its payload.
+# --------------------------------------------------------------------------
+_ERR_INVALID_STOP_REASON = "invalid_stop_reason"
+
+
+def _sandbox_unavailable() -> HTTPException:
+    return HTTPException(status_code=503, detail={
+        "code": sc.ERR_START_FAILED, "detail": "the sandbox manager is not ready yet"})
+
+
+def _adopted_sandbox_manager() -> SandboxManager:
+    if sandbox_manager is None or not _sandboxes_adopted:
+        raise _sandbox_unavailable()
+    return sandbox_manager
+
+
+async def _sandbox_call(awaitable):
+    try:
+        return await awaitable
+    except SandboxError as e:
+        raise HTTPException(status_code=e.status, detail=e.payload()) from None
+    except ValueError as e:
+        if str(e) != _ERR_INVALID_STOP_REASON:
+            raise
+        raise HTTPException(status_code=400, detail={
+            "code": _ERR_INVALID_STOP_REASON, "detail": "not a stop reason"}) from None
+
+
+@app.get(sc.ROUTE_LIST)
+async def sandbox_list():
+    """Every running and draining instance WITH its host and token: the agent's
+    fan-out list, reached through the webapp only."""
+    mgr = _adopted_sandbox_manager()
+    return {"sandboxes": mgr.list_running()}
+
+
+@app.post(sc.ROUTE_ENSURE)
+async def sandbox_ensure(req: SandboxEnsureRequest):
+    mgr = _adopted_sandbox_manager()
+    answer = await _sandbox_call(mgr.ensure(req.user_id, req.projects, view=req.view,
+                                            need_project=req.need_project, wait=req.wait,
+                                            touch=req.touch, custom_templates=req.custom_templates))
+    return JSONResponse(status_code=200 if answer.get("state") == "running" else 202, content=answer)
+
+
+@app.post(sc.ROUTE_STOP_PROJECT)
+async def sandbox_stop_project(req: SandboxStopProjectRequest):
+    mgr = _adopted_sandbox_manager()
+    return {"stopped": await _sandbox_call(mgr.stop_project(req.project_id, req.reason))}
+
+
+@app.post(sc.ROUTE_STOP_ALL)
+async def sandbox_stop_all(req: SandboxStopRequest):
+    mgr = _adopted_sandbox_manager()
+    return {"stopped": await _sandbox_call(mgr.stop_all(req.reason))}
+
+
+@app.get(sc.ROUTE_STATUS)
+async def sandbox_status(user_id: str):
+    """Both views of a person, never a token."""
+    mgr = _adopted_sandbox_manager()
+    if not sc.valid_user_id(user_id):
+        raise HTTPException(status_code=400, detail={
+            "code": sc.ERR_INVALID_USER_ID, "detail": "not a valid user id"})
+    return mgr.status(user_id)
+
+
+@app.post(sc.ROUTE_LEASES)
+async def sandbox_lease(user_id: str, req: SandboxLeaseRequest):
+    mgr = _adopted_sandbox_manager()
+    return await _sandbox_call(mgr.lease(user_id, req.instance, req.lease_id, req.kind))
+
+
+@app.delete(sc.ROUTE_LEASE, status_code=204)
+async def sandbox_release(user_id: str, lease_id: str):
+    mgr = _adopted_sandbox_manager()
+    await _sandbox_call(mgr.release_lease(user_id, lease_id))
+    return Response(status_code=204)
+
+
+@app.post(sc.ROUTE_RECONCILE)
+async def sandbox_reconcile(user_id: str, req: SandboxReconcileRequest):
+    mgr = _adopted_sandbox_manager()
+    return {"stopped": await _sandbox_call(mgr.reconcile(user_id, req.projects, req.act_as_projects))}
+
+
+@app.post(sc.ROUTE_STOP_USER)
+async def sandbox_stop_user(user_id: str, req: SandboxStopUserRequest):
+    mgr = _adopted_sandbox_manager()
+    return {"stopped": await _sandbox_call(mgr.stop_user(user_id, req.reason, view=req.view))}
+
+
+# Last of the /sandboxes routes. The webapp reads a 404 without a code as an
+# orchestrator that has no sandbox routes (and a stop then as "nothing to stop"),
+# so a path no route above matches (an id holding a slash, an unknown action)
+# answers the contract's 404 code instead of FastAPI's bare one.
+@app.api_route("/sandboxes/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+               include_in_schema=False)
+async def sandbox_no_route(rest: str):
+    raise HTTPException(status_code=404, detail={
+        "code": sc.ERR_UNKNOWN_INSTANCE, "detail": "no such sandbox route or instance"})
 
 
 @app.get("/local-llm/status")
@@ -784,50 +1373,88 @@ async def get_defaults():
         # Import DEFAULT_SETTINGS from project_settings.py
         from project_settings import DEFAULT_SETTINGS
 
-        # Runtime-only settings that should NOT be sent to frontend/database
-        # These are used by recon module at runtime, not stored in PostgreSQL
-        RUNTIME_ONLY_KEYS = {
-            'PROJECT_ID',
-            'USER_ID',
-            'TARGET_DOMAIN',   # Provided by user, not a default
-            # Same reasoning: a per-project target list, never a global default.
-            'DOMAIN_BATCH_MODE',
-            'DOMAIN_BATCH_GROUPS',
-            # API keys fetched at runtime from user's global settings (not stored per-project)
-            'SHODAN_API_KEY',
-            'URLSCAN_API_KEY',
-            'CENSYS_API_TOKEN',
-            'CENSYS_ORG_ID',
-            'OTX_API_KEY',
-            'NETLAS_API_KEY',
-            'VIRUSTOTAL_API_KEY',
-            'ZOOMEYE_API_KEY',
-            'CRIMINALIP_API_KEY',
-            'FOFA_EMAIL',
-            'FOFA_API_KEY',
-            'UNCOVER_QUAKE_API_KEY',
-            'UNCOVER_HUNTER_API_KEY',
-            'UNCOVER_PUBLICWWW_API_KEY',
-            'UNCOVER_HUNTERHOW_API_KEY',
-            'UNCOVER_GOOGLE_API_KEY',
-            'UNCOVER_GOOGLE_API_CX',
-            'UNCOVER_ONYPHE_API_KEY',
-            'UNCOVER_DRIFTNET_API_KEY',
-            # Origin-IP Discovery passive-DNS credentials (per-user, never a default)
-            'SECURITYTRAILS_API_KEY',
-            'VIEWDNS_API_KEY',
-        }
+        # Runtime-only settings that must NOT reach the frontend or the database.
+        #
+        # DERIVED from the recon settings registry rather than hand-listed. The
+        # list this replaced had drifted in both directions: it named FOFA_EMAIL,
+        # which no longer exists, while a key added to DEFAULT_SETTINGS without
+        # being added here would be sent to the browser as a project default and
+        # then rejected by Prisma as an unknown column on save.
+        #
+        # Three classes, all of which the registry already records:
+        #   source: user_account   an API credential fetched per scan
+        #   source: internal       a value the pipeline computes, not a setting
+        #   source: project_relation  the authenticated session, deliberately a
+        #                          relation so it never reaches the browser
+        #
+        # Deriving it also fixes a documented workaround: the ProjectForm's
+        # preset-apply path skips any /defaults key that is not already in the
+        # form, because this payload carried settings that are NOT Project
+        # columns (takeoverCnameValidationEnabled among them) and writing one
+        # back made the save fail with a Prisma "Unknown argument" error. Those
+        # keys are exactly `source: internal`, so they are gone from the payload
+        # now rather than filtered out downstream.
+        try:
+            from settings_registry import runtime_only as _registry_runtime_only
+        except ImportError:  # pragma: no cover - the repo layout
+            from recon.settings_registry import runtime_only as _registry_runtime_only
 
-        # Convert snake_case keys to camelCase for frontend
+        RUNTIME_ONLY_KEYS = set(_registry_runtime_only())
+        # Plus the five the registry cannot infer. Each is a Project COLUMN, so
+        # it is not runtime-only in the registry's sense; it is simply not a
+        # global default. The rest of the targeting block legitimately has one:
+        # an empty subdomain list, and the shipped `_redamon-verify` TXT prefix.
+        RUNTIME_ONLY_KEYS.update({
+            "USER_ID",          # the owner, set by the loader from the API response
+            "TARGET_DOMAIN",    # per-project, provided by the operator
+            "DOMAIN_BATCH_MODE",
+            "DOMAIN_BATCH_GROUPS",
+            # Generated per project at creation. The form POSTs back what this
+            # payload seeds, so a value here became every new project's token.
+            "OWNERSHIP_TOKEN",
+        })
+
+
+        # The column name for each runtime key, from the registry rather than
+        # from a snake-to-camel conversion.
+        #
+        # The conversion cannot recover an intercap, and nine settings have one:
+        # CRIMINALIP_ENABLED is the column `criminalIpEnabled`, not
+        # `criminalipEnabled`. Those nine have therefore NEVER reached a new
+        # project form, because the ProjectForm only applies a /defaults key it
+        # already has - which is also why nobody noticed. The registry knows the
+        # real mapping, so it answers.
+        try:
+            from settings_registry import by_runtime_key as _registry_by_runtime_key
+        except ImportError:  # pragma: no cover - the repo layout
+            from recon.settings_registry import by_runtime_key as _registry_by_runtime_key
+
+        _column_for = {k: v["column"] for k, v in _registry_by_runtime_key().items()}
+
         def to_camel_case(snake_str: str) -> str:
+            """Fallback for a key the registry has never heard of."""
             components = snake_str.lower().split('_')
             return components[0] + ''.join(x.title() for x in components[1:])
 
         camel_case_defaults = {
-            to_camel_case(k): v
+            _column_for.get(k) or to_camel_case(k): v
             for k, v in DEFAULT_SETTINGS.items()
             if k not in RUNTIME_ONLY_KEYS
         }
+
+        # An engagement LIMIT has no global default: it is a property of one
+        # engagement, not of the installation. Emitting one is worse than
+        # useless, because the ProjectForm's preset-apply path resets every form
+        # field that appears in this payload BEFORE applying the preset - so a
+        # roeGlobalMaxRps: 0 here silently zeroes a configured rate ceiling and
+        # empties the exclusion list on every preset apply.
+        #
+        # Filtered by COLUMN and derived from the registry group, so a newly
+        # classified limit is excluded the day it is classified. One helper,
+        # shared with the agent's own /defaults, so the two cannot disagree.
+        from recon_settings.engagement import strip_engagement_limits
+
+        strip_engagement_limits(camel_case_defaults)
 
         # Also import GVM scan defaults (use importlib to avoid module name collision
         # with recon's project_settings already cached above)
@@ -889,102 +1516,77 @@ async def start_recon(project_id: str, request: ReconStartRequest):
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
 
-    # RoE time window check: fetch project settings and verify
-    if request.webapp_api_url:
-        try:
-            import urllib.request
-            import json as json_mod
-            from datetime import datetime
-            try:
-                import zoneinfo
-            except ImportError:
-                from backports import zoneinfo
+    # Guardrail / RoE pre-flight: fetch project settings and verify. Fails
+    # CLOSED — a fetch failure refuses the start (503) rather than proceeding
+    # unverified (mcp_plan.md P0-1). Unconditional: the fetch goes to the trusted
+    # webapp base, never to the client's webapp_api_url, so an empty value in the
+    # request is no reason to skip the one check that cannot be switched off.
+    project = _fetch_project_for_preflight(project_id)
 
-            url = f"{_trusted_webapp_base()}/api/projects/{project_id}"
-            req = urllib.request.Request(url)
-            req.add_header("X-Internal-Key", os.environ.get("INTERNAL_API_KEY", ""))
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status == 200:
-                    project = json_mod.loads(resp.read().decode())
+    # Hard guardrail: deterministic, non-disableable — always blocks
+    # government/public domains.
+    if not project.get('ipMode', False):
+        from hard_guardrail import first_hard_blocked
+        from batch_scope import guardrail_targets
+        # Domain batch has NO targetDomain: its targets are the listed hosts and
+        # the derived group roots. Checking targetDomain alone would hand every
+        # batch a free pass through the one control that cannot be switched off,
+        # so check whatever this project actually scans.
+        targets = guardrail_targets(project)
+        from batch_scope import scope_groups
+        if 'scopeGroups' in project and not scope_groups(project):
+            # The webapp derived no valid group: the stored scope is refused by
+            # the current rules (a public suffix, a malformed entry).
+            raise HTTPException(
+                status_code=400,
+                detail="This project's saved scope is not valid under the current rules. "
+                       "Edit the target and save it before scanning.",
+            )
+        if project.get('domainBatchMode', False) and not targets:
+            # Fail CLOSED: batch mode with nothing to check means the
+            # groups are missing or malformed, not that there is
+            # nothing to guard.
+            raise HTTPException(
+                status_code=400,
+                detail="Domain batch project has no valid domain groups. "
+                       "Re-save the project's hostname list before scanning.",
+            )
 
-                    # Hard guardrail: deterministic, non-disableable — always blocks government/public domains
-                    if not project.get('ipMode', False):
-                        from hard_guardrail import is_hard_blocked
-                        from batch_scope import guardrail_targets
-                        # Domain batch has NO targetDomain: its targets are the derived
-                        # group roots. Checking targetDomain alone would hand every batch
-                        # a free pass through the one control that cannot be switched off,
-                        # so check whatever this project actually scans.
-                        targets = guardrail_targets(project)
-                        if project.get('domainBatchMode', False) and not targets:
-                            # Fail CLOSED: batch mode with nothing to check means the
-                            # groups are missing or malformed, not that there is
-                            # nothing to guard.
-                            raise HTTPException(
-                                status_code=400,
-                                detail="Domain batch project has no valid domain groups. "
-                                       "Re-save the project's hostname list before scanning.",
-                            )
+        hit = first_hard_blocked(targets)
+        if hit:
+            raise HTTPException(status_code=403, detail=f"Hard guardrail: {hit[1]}")
+    else:
+        # IP mode: the addresses are not hard-blocked, but a record_filter run
+        # scans names under the hostname include entries, so their base names are.
+        from hard_guardrail import first_hard_blocked
+        from batch_scope import guardrail_targets
+        hit = first_hard_blocked(guardrail_targets(project))
+        if hit:
+            raise HTTPException(status_code=403, detail=f"Hard guardrail: {hit[1]}")
 
-                        for target in targets:
-                            blocked, reason = is_hard_blocked(target)
-                            if blocked:
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=f"Hard guardrail: {reason}"
-                                )
-
-                    if project.get('roeEnabled') and project.get('roeTimeWindowEnabled'):
-                        tz_name = project.get('roeTimeWindowTimezone', 'UTC')
-                        try:
-                            tz = zoneinfo.ZoneInfo(tz_name)
-                            now_local = datetime.now(tz)
-                            day_name = now_local.strftime('%A').lower()
-                            allowed_days = project.get('roeTimeWindowDays', [])
-                            start_time = project.get('roeTimeWindowStartTime', '09:00')
-                            end_time = project.get('roeTimeWindowEndTime', '18:00')
-                            current_time = now_local.strftime('%H:%M')
-
-                            if day_name not in allowed_days:
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=f"RoE time window: testing not allowed on {day_name.capitalize()}. Allowed days: {', '.join(d.capitalize() for d in allowed_days)}"
-                                )
-                            # Handle overnight windows (e.g. 22:00 - 06:00)
-                            if start_time <= end_time:
-                                outside = current_time < start_time or current_time > end_time
-                            else:
-                                # Overnight: allowed if AFTER start OR BEFORE end
-                                outside = current_time < start_time and current_time > end_time
-                            if outside:
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=f"RoE time window: current time {current_time} {tz_name} is outside allowed window ({start_time}-{end_time})"
-                                )
-                        except HTTPException:
-                            raise
-                        except Exception as e:
-                            logger.warning(f"RoE time window check failed (proceeding): {e}")
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.warning(f"Could not check RoE time window (proceeding): {e}")
+    _check_roe_time_window(project)
+    tenant = _job_tenant(project_id, request, calls_back=True)
+    actor = _job_actor("full_recon", project_id, request, tenant)
 
     try:
         state = await container_manager.start_recon(
             project_id=project_id,
-            user_id=request.user_id,
+            user_id=tenant,
+            actor_user_id=actor,
+            actor_max_concurrent=request.actor_max_concurrent,
             webapp_api_url=_spawned_webapp_url(),
             recon_path=RECON_PATH,
             custom_templates_path=CUSTOM_TEMPLATES_PATH,
             scan_mode=request.mode,
+            job_credential=request.job_credential,
         )
-        return state
     except ValueError as e:
         raise _value_error_http(e)
     except Exception as e:
         logger.error(f"Error starting recon: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    _refuse_failed_spawn(state)
+    return state
 
 
 @app.get("/recon/{project_id}/status", response_model=ReconState)
@@ -997,12 +1599,18 @@ async def get_recon_status(project_id: str):
 
 
 @app.post("/recon/{project_id}/stop", response_model=ReconState)
-async def stop_recon(project_id: str):
-    """Stop a running recon process"""
+async def stop_recon(project_id: str, graceful: bool = True):
+    """Stop a running recon process.
+
+    Answers `stopping` at once: the run lands its queued graph writes and
+    applies the mute rules within RECON_STOP_GRACE_S, then reads `idle`.
+    `?graceful=false` kills it at once and answers when it is gone; the project
+    delete passes it, so a draining run never writes into a deleted project.
+    """
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
 
-    state = await container_manager.stop_recon(project_id)
+    state = await container_manager.stop_recon(project_id, graceful=graceful)
     return state
 
 
@@ -1018,9 +1626,21 @@ async def pause_recon(project_id: str):
 
 @app.post("/recon/{project_id}/resume", response_model=ReconState)
 async def resume_recon(project_id: str):
-    """Resume a paused recon process"""
+    """Resume a paused recon process, inside the RoE time window only.
+
+    A scan paused before the window closed would otherwise carry on outside
+    it, where a new start is refused. The check fails closed like a start's
+    (503 when the webapp cannot be reached), and a refused resume leaves the
+    scan paused.
+    """
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
+
+    state = await container_manager.get_status(project_id)
+    if state.status != ReconStatus.PAUSED:
+        return state
+    project = _fetch_project_for_preflight(project_id, refusal="The scan stays paused.")
+    _check_roe_time_window(project)
 
     state = await container_manager.resume_recon(project_id)
     return state
@@ -1106,79 +1726,76 @@ async def start_partial_recon(project_id: str, request: PartialReconStartRequest
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
 
-    # RoE time window + hard guardrail checks (same as full recon)
-    if request.webapp_api_url:
-        try:
-            import urllib.request
-            import json as json_mod
-            from datetime import datetime
-            try:
-                import zoneinfo
-            except ImportError:
-                from backports import zoneinfo
+    from batch_scope import (
+        PartialScopeError,
+        filter_partial_user_input,
+        narrow_partial_roots,
+        partial_project_roots,
+        validate_partial_overrides,
+    )
 
-            url = f"{_trusted_webapp_base()}/api/projects/{project_id}"
-            req = urllib.request.Request(url)
-            req.add_header("X-Internal-Key", os.environ.get("INTERNAL_API_KEY", ""))
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status == 200:
-                    project = json_mod.loads(resp.read().decode())
+    # The pre-flight is unconditional: the roots come from the project, so a
+    # start that cannot fetch it cannot know what it may scan.
+    if not request.webapp_api_url:
+        raise HTTPException(status_code=400, detail="webapp_api_url is required.")
+    try:
+        overrides = validate_partial_overrides(request.settings_overrides)
+        project = _fetch_project_for_preflight(project_id)
+        roots = narrow_partial_roots(
+            partial_project_roots(project, project_id), request.graph_inputs)
+    except PartialScopeError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
 
-                    # Hard guardrail check
-                    domain = request.graph_inputs.get("domain", "")
-                    if domain:
-                        from hard_guardrail import is_hard_blocked
-                        blocked, reason = is_hard_blocked(domain)
-                        if blocked:
-                            raise HTTPException(status_code=403, detail=f"Hard guardrail: {reason}")
+    # Hard guardrail on every host and root of the project, as for a full recon:
+    # a partial run reaches hosts beyond the roots it is narrowed to. IPs are not
+    # hard-blocked (hard_guardrail.is_hard_blocked), and IP mode's root is a
+    # synthetic name.
+    if not project.get('ipMode', False):
+        from hard_guardrail import first_hard_blocked
+        from batch_scope import guardrail_targets
+        names = guardrail_targets(project)
+        hit = first_hard_blocked(names + [r for r in roots if r not in names])
+        if hit:
+            raise HTTPException(status_code=403, detail=f"Hard guardrail: {hit[1]}")
+    else:
+        # IP mode: only the hostname include entries' base names, never the
+        # synthetic root, as for a full recon.
+        from hard_guardrail import first_hard_blocked
+        from batch_scope import guardrail_targets
+        hit = first_hard_blocked(guardrail_targets(project))
+        if hit:
+            raise HTTPException(status_code=403, detail=f"Hard guardrail: {hit[1]}")
 
-                    # RoE time window check
-                    if project.get('roeEnabled') and project.get('roeTimeWindowEnabled'):
-                        tz_name = project.get('roeTimeWindowTimezone', 'UTC')
-                        try:
-                            tz = zoneinfo.ZoneInfo(tz_name)
-                            now_local = datetime.now(tz)
-                            day_name = now_local.strftime('%A').lower()
-                            allowed_days = project.get('roeTimeWindowDays', [])
-                            start_time = project.get('roeTimeWindowStartTime', '09:00')
-                            end_time = project.get('roeTimeWindowEndTime', '18:00')
-                            current_time = now_local.strftime('%H:%M')
+    _check_roe_time_window(project)
 
-                            if day_name not in allowed_days:
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=f"RoE time window: testing not allowed on {day_name.capitalize()}"
-                                )
-                            if start_time <= end_time:
-                                outside = current_time < start_time or current_time > end_time
-                            else:
-                                outside = current_time < start_time and current_time > end_time
-                            if outside:
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=f"RoE time window: current time {current_time} {tz_name} outside allowed ({start_time}-{end_time})"
-                                )
-                        except HTTPException:
-                            raise
-                        except Exception as e:
-                            logger.warning(f"RoE check failed (proceeding): {e}")
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.warning(f"Could not check RoE (proceeding): {e}")
+    # What the operator typed passes the same scope rule and guardrail the modal
+    # applies, because a queued job or a direct API call never saw the modal.
+    user_inputs, user_targets, refused = filter_partial_user_input(
+        project, roots, request.user_inputs, request.user_targets)
+    if refused:
+        logger.warning(f"[{project_id}] partial {request.tool_id}: dropped out-of-scope input: {refused[:20]}")
+    typed = bool(request.user_inputs) or any(
+        (request.user_targets or {}).get(k) for k in ('subdomains', 'urls', 'ips'))
+    kept = bool(user_inputs) or any((user_targets or {}).get(k) for k in ('subdomains', 'urls', 'ips'))
+    if typed and not kept and not request.include_graph_targets:
+        raise HTTPException(status_code=400, detail=f"No typed target is in this project's scope: {refused[:10]}")
+    tenant = _job_tenant(project_id, request, calls_back=True)
+    actor = _job_actor("partial_recon", project_id, request, tenant)
 
-    # Note: settings are fetched by the recon container itself via get_settings()
-    # (uses PROJECT_ID + WEBAPP_API_URL env vars, same as main.py)
-
-    # Build the config dict for the partial recon container
+    # Settings, and with them each root's group scope, are fetched by the recon
+    # container itself via get_settings() (PROJECT_ID + WEBAPP_API_URL env vars,
+    # same as main.py). It rebuilds the groups from that validated copy rather
+    # than from anything written here, so the two can never disagree.
     config = {
         "tool_id": request.tool_id,
-        "domain": request.graph_inputs.get("domain", ""),
-        "user_inputs": request.user_inputs,
-        "user_targets": request.user_targets,
+        "domains": roots,
+        # Read by the tools not yet migrated to scope_roots().
+        "domain": roots[0],
+        "user_inputs": user_inputs,
+        "user_targets": user_targets,
         "include_graph_targets": request.include_graph_targets,
-        "settings_overrides": request.settings_overrides,
-        "user_id": request.user_id,
+        "settings_overrides": overrides,
+        "user_id": tenant,
         "webapp_api_url": _spawned_webapp_url(),
     }
 
@@ -1189,13 +1806,20 @@ async def start_partial_recon(project_id: str, request: PartialReconStartRequest
             config=config,
             recon_path=RECON_PATH,
             custom_templates_path=CUSTOM_TEMPLATES_PATH,
+            job_credential=request.job_credential,
+            actor_user_id=actor,
+            actor_max_concurrent=request.actor_max_concurrent,
         )
-        return state
+        logger.info(
+            f"Partial recon run {state.run_id}: project {project_id}, "
+            f"tool {request.tool_id}, roots {', '.join(roots)}")
     except ValueError as e:
         raise _value_error_http(e)
     except Exception as e:
         logger.error(f"Error starting partial recon: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    _refuse_failed_spawn(state)
+    return state
 
 
 @app.get("/recon/{project_id}/partial/all", response_model=PartialReconListResponse)
@@ -1216,11 +1840,11 @@ async def get_partial_recon_status(project_id: str, run_id: str):
 
 
 @app.post("/recon/{project_id}/partial/{run_id}/stop", response_model=PartialReconState)
-async def stop_partial_recon(project_id: str, run_id: str):
-    """Stop a specific partial recon run"""
+async def stop_partial_recon(project_id: str, run_id: str, graceful: bool = True):
+    """Stop a specific partial recon run; `stopping` at once, as for /recon/{id}/stop."""
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
-    return await container_manager.stop_partial_recon(project_id, run_id)
+    return await container_manager.stop_partial_recon(project_id, run_id, graceful=graceful)
 
 
 @app.get("/recon/{project_id}/partial/{run_id}/logs")
@@ -1266,68 +1890,6 @@ async def stream_partial_logs(project_id: str, run_id: str):
         }
 
     return EventSourceResponse(event_generator())
-
-
-@app.get("/recon/{project_id}/graph-inputs/{tool_id}")
-async def get_graph_inputs(project_id: str, tool_id: str, user_id: str = ""):
-    """
-    Get existing graph inputs for a partial recon tool.
-
-    Queries Neo4j for relevant data (e.g., Domain node for SubdomainDiscovery).
-    Note: The neo4j Python driver is not installed in the orchestrator image.
-    This endpoint uses a raw Bolt connection via the neo4j library in graph_db
-    (which is volume-mounted read-only). If that fails, it falls back to
-    project settings from the webapp API.
-    """
-    if not container_manager:
-        raise HTTPException(status_code=503, detail="Service not initialized")
-
-    result = {"domain": None, "existing_subdomains_count": 0, "source": "settings"}
-
-    # Try querying Neo4j directly using the graph_db module (volume-mounted)
-    # This may fail if the neo4j Python package is not installed in the orchestrator
-    try:
-        import sys
-        from pathlib import Path
-        graph_parent = Path("/app")
-        if str(graph_parent) not in sys.path:
-            sys.path.insert(0, str(graph_parent))
-
-        from graph_db import Neo4jClient
-        with Neo4jClient() as client:
-            if client.verify_connection():
-                graph_result = client.get_graph_inputs_for_tool(tool_id, user_id, project_id)
-                # A Domain-batch project has SEVERAL Domain nodes. `domain` is
-                # populated only when there is exactly one, so returning on
-                # `domains` here hands the caller the full list to choose from
-                # instead of silently scanning an arbitrary one.
-                if graph_result.get("domain") or graph_result.get("domains"):
-                    return graph_result
-    except ImportError:
-        logger.info("neo4j package not available in orchestrator, falling back to webapp API")
-    except Exception as e:
-        logger.warning(f"Neo4j query failed for graph-inputs: {e}")
-
-    # Fallback: get domain from project settings via webapp API
-    webapp_url = os.environ.get("WEBAPP_API_URL", "")
-    if not webapp_url:
-        webapp_url = "http://localhost:3000"
-
-    try:
-        import urllib.request
-        import json as json_mod
-        url = f"{webapp_url}/api/projects/{project_id}"
-        req = urllib.request.Request(url)
-        req.add_header("X-Internal-Key", os.environ.get("INTERNAL_API_KEY", ""))
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            if resp.status == 200:
-                project = json_mod.loads(resp.read().decode())
-                result["domain"] = project.get("targetDomain", "")
-                result["source"] = "settings"
-    except Exception as e:
-        logger.warning(f"Could not fetch project settings for graph-inputs: {e}")
-
-    return result
 
 
 @app.get("/recon/running")
@@ -1384,26 +1946,137 @@ async def delete_recon_data(project_id: str):
     }
 
 
-@app.delete("/project/{project_id}/files")
-async def delete_project_files(project_id: str):
+# Compose mounts both rw into the orchestrator (the scan containers write them).
+_TRUFFLEHOG_OUTPUT_DIR = "/app/trufflehog_scan/output"
+_SUPPLY_CHAIN_OUTPUT_DIR = "/app/supply_chain_scan/output"
+# One folder per AI attack run id, written by the scan container.
+_AI_ATTACK_OUTPUT_DIR = "/app/ai_attack_surface_scan/output"
+# A run id names a folder, so only the canonical form of the uuid4 the spawn
+# makes is accepted: no dot, separator or upper case to tell apart.
+_AI_ATTACK_RUN_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_MAX_AI_ATTACK_RUN_IDS = 10000
+
+
+async def _ai_attack_run_ids(request: Optional[Request]) -> list:
+    """The optional body's `ai_attack_run_ids`. Anything but a list of canonical
+    uuids refuses the whole request, before anything is deleted."""
+    raw = await request.body() if request is not None else b""
+    if not raw.strip():
+        return []
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    ids = body.get("ai_attack_run_ids", []) if isinstance(body, dict) else None
+    if not isinstance(ids, list) or len(ids) > _MAX_AI_ATTACK_RUN_IDS \
+            or not all(isinstance(i, str) and _AI_ATTACK_RUN_ID.fullmatch(i) for i in ids):
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_run_id", "detail": "ai_attack_run_ids must be a list of lowercase uuids"})
+    return list(dict.fromkeys(ids))
+
+
+def _delete_ai_attack_outputs(run_ids: list) -> tuple:
+    """(deleted paths, errors) for each run's output folder. The scan container
+    writes that folder, so it is removed by descriptor and a link in a run's
+    place is unlinked, never followed. An absent folder is fine; a folder the
+    disk refuses (a read-only mount) is reported and the rest go on. Blocking."""
+    deleted, errors = [], []
+    if not run_ids:
+        return deleted, errors
+    try:
+        dir_fd = os.open(_AI_ATTACK_OUTPUT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        errors.append(f"AI attack outputs unreachable at {_AI_ATTACK_OUTPUT_DIR} ({e.strerror}): "
+                      f"{len(run_ids)} run folder(s) kept")
+        return deleted, errors
+    try:
+        for run_id in run_ids:
+            path = f"{_AI_ATTACK_OUTPUT_DIR}/{run_id}"
+            try:
+                if log_service.remove_tree(dir_fd, run_id):
+                    deleted.append(path)
+                    logger.info(f"Deleted project folder: {path}")
+            except OSError as e:
+                errors.append(f"Failed to delete {path}: {e}")
+                logger.error(f"Failed to delete project folder {path}: {e}")
+    finally:
+        os.close(dir_fd)
+    return deleted, errors
+
+
+def _trufflehog_output_files(output_dir, project_id: str, source_ids) -> list:
+    """The paths a project's TruffleHog findings may have: the old one-file name
+    `trufflehog_<pid>.json` and one `trufflehog_<pid>_<source>.json` per KNOWN
+    source id.
+
+    Names are built whole and compared whole, never matched by prefix or glob. The
+    separator is an underscore, which a project id may hold too, so the prefix
+    `trufflehog_abc_` also starts project `abc_def`'s `trufflehog_abc_def_git.json`.
+
+    Two projects' per-source names never meet while no source id ends in
+    `_<another source id>` (tests/test_project_files_delete.py pins it). The one
+    collision left is between the two shapes: the old name of a project whose id
+    ends in `_<source id>` is another project's per-source name
+    (`trufflehog_P_github.json` is project `P`'s GitHub file). The scan writes only
+    per-source names now, so that reading wins: such an id never claims its old
+    name, and deleting `P` removes the file, an old one of `P_github` included.
     """
-    Delete all output files for a project (recon, GVM, GitHub hunt).
+    from pathlib import Path
+    output_dir = Path(output_dir)
+    per_source = [
+        output_dir / ContainerManager._trufflehog_output_name(project_id, source)
+        for source in source_ids
+    ]
+    if any(project_id.endswith(f"_{source}") for source in source_ids):
+        return per_source
+    return [output_dir / f"trufflehog_{project_id}.json"] + per_source
+
+
+@app.delete("/project/{project_id}/files")
+async def delete_project_files(project_id: str, request: Request = None):
+    """
+    Delete all output files for a project (recon, GVM, GitHub hunt, TruffleHog,
+    supply chain), and the output folder of each AI attack run named in the
+    optional JSON body `{"ai_attack_run_ids": [...]}` (the teardown reads them
+    from the project's ScanJob rows, which only the webapp holds).
 
     Called when a project is deleted to clean up all associated JSON files.
     The orchestrator has write access to all output directories.
     """
     import os
     from pathlib import Path
+    from container_manager import th_sources
+
+    # Before any path is built: the id is interpolated into every filename below,
+    # and this rule admits no dot, separator or glob character.
+    if not sc.valid_project_id(project_id):
+        raise HTTPException(status_code=400, detail={
+            "code": sc.ERR_INVALID_PROJECT_ID, "detail": "not a valid project id"})
+    ai_attack_run_ids = await _ai_attack_run_ids(request)
+
+    deleted_files = []
+    errors = []
+
+    # Without the source ids no TruffleHog name can be told apart from another
+    # project's (see _trufflehog_output_files), so all of them stay. The teardown
+    # ignores this answer's body, hence the warning in the log as well.
+    if th_sources is not None:
+        trufflehog_files = _trufflehog_output_files(
+            _TRUFFLEHOG_OUTPUT_DIR, project_id, th_sources.SOURCE_IDS)
+    else:
+        trufflehog_files = []
+        kept = "TruffleHog source registry unavailable: the project's TruffleHog files were kept"
+        errors.append(kept)
+        logger.warning(f"Project {project_id} files: {kept}")
 
     files_to_delete = [
         # Canonical recon file plus every Domain-batch per-group file.
         *_recon_output_files(Path("/app/recon/output"), project_id),
         Path("/app/gvm_scan/output") / f"gvm_{project_id}.json",
         Path("/app/github_secret_hunt/output") / f"github_hunt_{project_id}.json",
+        *trufflehog_files,
+        Path(_SUPPLY_CHAIN_OUTPUT_DIR) / f"supply_chain_{project_id}.json",
     ]
-
-    deleted_files = []
-    errors = []
 
     for file_path in files_to_delete:
         if file_path.exists():
@@ -1414,6 +2087,10 @@ async def delete_project_files(project_id: str):
             except Exception as e:
                 errors.append(f"Failed to delete {file_path}: {e}")
                 logger.error(f"Failed to delete project file {file_path}: {e}")
+
+    run_deleted, run_errors = await run_in_threadpool(_delete_ai_attack_outputs, ai_attack_run_ids)
+    deleted_files += run_deleted
+    errors += run_errors
 
     # Clean up any running state for this project
     if container_manager:
@@ -1471,6 +2148,131 @@ async def upload_artifact(project_id: str, artifact_type: str, file: UploadFile)
 
 
 # =============================================================================
+# Log file service (LOGS_MANAGEMENT §6)
+# =============================================================================
+# The webapp authorizes, then names entries by project, group and stem; only
+# log_service turns those into files. Every walk, read, decompression, zip and
+# delete runs in the threadpool, never on the event loop. Errors answer
+# {"detail": "invalid_id" | "not_found" | "logs_unavailable"} (400, 404, 503).
+
+
+async def _logs_call(fn, *args, **kwargs):
+    try:
+        return await run_in_threadpool(fn, *args, **kwargs)
+    except log_service.LogServiceError as e:
+        raise HTTPException(status_code=e.status, detail=e.code) from None
+
+
+async def _logs_body_ids(request: Request) -> list:
+    """The body's `ids`: a list of at most MAX_IDS strings, else 400."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or len(ids) > log_service.MAX_IDS \
+            or not all(isinstance(i, str) for i in ids):
+        raise HTTPException(status_code=400, detail="invalid_request")
+    return ids
+
+
+def _logs_query_int(raw: Optional[str], minimum: int) -> Optional[int]:
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = minimum - 1
+    if value < minimum:
+        raise HTTPException(status_code=400, detail="invalid_request")
+    return value
+
+
+def _attachment(filename: str) -> dict:
+    # Stems hold only [A-Za-z0-9_-], so the name needs no escaping.
+    return {"Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+
+
+@app.get("/logs/usage")
+async def logs_usage():
+    """{"total_bytes", "quota_bytes", "projects": {pid: bytes}}."""
+    from log_archive.retention import quota_bytes
+    return await _logs_call(log_service.usage, quota_bytes())
+
+
+@app.get("/logs/projects/{project_id}")
+async def logs_list(project_id: str):
+    """{"project_id", "available", "usage_bytes", "entries": [{"id", "group",
+    "stem", "bytes", "in_use", "compressed", "detail", "meta"}]}."""
+    return await _logs_call(log_service.list_project, project_id)
+
+
+@app.get("/logs/projects/{project_id}/{group}/{stem}/content")
+async def logs_content(project_id: str, group: str, stem: str, offset: Optional[str] = None,
+                       limit: Optional[str] = None, tail: Optional[str] = None):
+    """The log's text: `tail=N` its last N lines (N capped at 5000), otherwise
+    the byte range `offset`/`limit` (limit capped at 2 MB) of the decompressed
+    text. `X-Log-Next-Offset` is where the text served ends."""
+    text, next_offset = await _logs_call(
+        log_service.read_content, project_id, group, stem,
+        offset=_logs_query_int(offset, 0), limit=_logs_query_int(limit, 1),
+        tail=_logs_query_int(tail, 1))
+    return Response(content=text, media_type="text/plain; charset=utf-8",
+                    headers={"X-Log-Next-Offset": str(next_offset),
+                             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+
+@app.get("/logs/projects/{project_id}/{group}/{stem}/download")
+async def logs_download(project_id: str, group: str, stem: str, bundle: Optional[str] = None):
+    """`bundle=0` (the default) the stored `.log` / `.log.gz` (agent:
+    session.log); `bundle=1` a zip of the entry's files, its redacted detail
+    and its artifacts."""
+    if bundle in (None, "", "0"):
+        filename, media, size, chunks = await _logs_call(log_service.open_download,
+                                                         project_id, group, stem)
+        return StreamingResponse(chunks, media_type=media,
+                                 headers={**_attachment(filename), "Content-Length": str(size)})
+    if bundle == "1":
+        filename, chunks = await _logs_call(log_service.open_bundle, project_id, group, stem)
+        return StreamingResponse(chunks, media_type="application/zip", headers=_attachment(filename))
+    raise HTTPException(status_code=400, detail="invalid_request")
+
+
+@app.post("/logs/projects/{project_id}/zip")
+async def logs_zip(project_id: str, request: Request):
+    """One zip of up to 500 entries `{"ids": ["<group>/<stem>", ...]}`, streamed;
+    an id that does not exist fails the whole request before any byte is sent."""
+    ids = await _logs_body_ids(request)
+    entries = await _logs_call(log_service.plan_zip, project_id, ids)
+    return StreamingResponse(log_service.stream_zip(project_id, entries), media_type="application/zip",
+                             headers=_attachment(f"logs_{project_id}.zip"))
+
+
+@app.delete("/logs/projects/{project_id}/entries")
+async def logs_delete_entries(project_id: str, request: Request):
+    """{"deleted": [id], "refused": [{"id", "reason"}]}, reasons `log_in_use`,
+    `not_found`, `invalid_id` and `io_error`; 200 for any valid body."""
+    ids = await _logs_body_ids(request)
+    return await _logs_call(log_service.delete_entries, project_id, ids)
+
+
+@app.delete("/logs/projects/{project_id}/agent/{session:path}")
+async def logs_delete_session(project_id: str, session: str):
+    """{"success": true, "removed": bool}. `session` is the RAW session id (a
+    `path` parameter, since an encoded `/` arrives decoded); it is mapped to a
+    folder by route_key, exactly as the agent maps it, and never used as a path."""
+    return await _logs_call(log_service.delete_agent_session, project_id, session)
+
+
+@app.delete("/logs/projects/{project_id}")
+async def logs_delete_project(project_id: str):
+    """{"success": true, "removed": bool, "bytes": int}: the project's
+    containers untracked first, then its whole tree removed."""
+    return await _logs_call(log_service.delete_project, project_id)
+
+
+# =============================================================================
 # AI Attack Surface Endpoints
 # =============================================================================
 
@@ -1486,10 +2288,17 @@ async def start_ai_attack_surface(project_id: str, request: AiAttackSurfaceStart
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
     if not AI_ATTACK_SURFACE_PATH:
+        # A configuration error, not a passing outage: the queue must not
+        # retry it as transient, so it carries a code.
         raise HTTPException(
             status_code=503,
-            detail="AI Attack Surface source not mounted into the orchestrator",
+            detail={"detail": "AI Attack Surface source not mounted into the orchestrator",
+                     "code": "not_configured"},
         )
+    # Its container calls nothing back, so it gets neither the credential nor a
+    # need for the scanner key; the credential still decides its admission.
+    tenant = _job_tenant(project_id, request, calls_back=False)
+    actor = _job_actor("ai_attack", project_id, request, tenant)
 
     run_config = {
         "tool": request.tool,
@@ -1505,14 +2314,20 @@ async def start_ai_attack_surface(project_id: str, request: AiAttackSurfaceStart
         "api_key": request.api_key,
         "auth_header": request.auth_header,
         "auth_scheme": request.auth_scheme,
-        "user_id": request.user_id,
+        "ip_mode": request.ip_mode,
+        "target_ips": request.target_ips,
+        "roe_excluded_hosts": request.roe_excluded_hosts,
+        "ip_hostname_policy": request.ip_hostname_policy,
+        "user_id": tenant,
         "webapp_api_url": _spawned_webapp_url(),
     }
 
     try:
         state = await container_manager.start_ai_attack_surface(
             project_id=project_id,
-            user_id=request.user_id,
+            user_id=tenant,
+            actor_user_id=actor,
+            actor_max_concurrent=request.actor_max_concurrent,
             webapp_api_url=_spawned_webapp_url(),
             run_config=run_config,
             ai_attack_path=AI_ATTACK_SURFACE_PATH,
@@ -1602,13 +2417,19 @@ async def start_gvm_scan(project_id: str, request: GvmStartRequest):
             detail="Recon data required. Run reconnaissance first.",
         )
 
+    tenant = _job_tenant(project_id, request, calls_back=True)
+    actor = _job_actor("gvm", project_id, request, tenant)
+
     try:
         state = await container_manager.start_gvm_scan(
             project_id=project_id,
-            user_id=request.user_id,
+            user_id=tenant,
+            actor_user_id=actor,
+            actor_max_concurrent=request.actor_max_concurrent,
             webapp_api_url=_spawned_webapp_url(),
             recon_path=RECON_PATH,
             gvm_scan_path=GVM_SCAN_PATH,
+            job_credential=request.job_credential,
         )
         return state
     except ValueError as e:
@@ -1628,12 +2449,16 @@ async def get_gvm_status(project_id: str):
 
 
 @app.post("/gvm/{project_id}/stop", response_model=GvmState)
-async def stop_gvm_scan(project_id: str):
-    """Stop a running GVM scan process"""
+async def stop_gvm_scan(project_id: str, ingest: bool = True):
+    """Stop a running GVM scan process.
+
+    `?ingest=false` skips writing the stopped run's saved results to the graph;
+    the project delete passes it because it clears the graph next.
+    """
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
 
-    state = await container_manager.stop_gvm_scan(project_id)
+    state = await container_manager.stop_gvm_scan(project_id, ingest=ingest)
     return state
 
 
@@ -1727,12 +2552,18 @@ async def start_github_hunt(project_id: str, request: GithubHuntStartRequest):
             detail="Recon data required. Run reconnaissance first.",
         )
 
+    tenant = _job_tenant(project_id, request, calls_back=True)
+    actor = _job_actor("github_hunt", project_id, request, tenant)
+
     try:
         state = await container_manager.start_github_hunt(
             project_id=project_id,
-            user_id=request.user_id,
+            user_id=tenant,
+            actor_user_id=actor,
+            actor_max_concurrent=request.actor_max_concurrent,
             webapp_api_url=_spawned_webapp_url(),
             github_hunt_path=GITHUB_HUNT_PATH,
+            job_credential=request.job_credential,
         )
         return state
     except ValueError as e:
@@ -1752,12 +2583,15 @@ async def get_github_hunt_status(project_id: str):
 
 
 @app.post("/github-hunt/{project_id}/stop", response_model=GithubHuntState)
-async def stop_github_hunt(project_id: str):
-    """Stop a running GitHub Secret Hunt process"""
+async def stop_github_hunt(project_id: str, ingest: bool = True):
+    """Stop a running GitHub Secret Hunt process.
+
+    `?ingest=false` skips the backstop graph write, as for the GVM stop.
+    """
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
 
-    state = await container_manager.stop_github_hunt(project_id)
+    state = await container_manager.stop_github_hunt(project_id, ingest=ingest)
     return state
 
 
@@ -1846,11 +2680,17 @@ async def start_trufflehog(project_id: str, request: TrufflehogStartRequest):
     """
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
+    # The TruffleHog container is the dirty half of a dirty/clean split and calls
+    # nothing back: no key, no credential; the credential decides its admission.
+    tenant = _job_tenant(project_id, request, calls_back=False)
+    actor = _job_actor("trufflehog", project_id, request, tenant)
 
     try:
         state = await container_manager.start_trufflehog(
             project_id=project_id,
-            user_id=request.user_id,
+            user_id=tenant,
+            actor_user_id=actor,
+            actor_max_concurrent=request.actor_max_concurrent,
             trufflehog_path=TRUFFLEHOG_PATH,
             source=request.source,
             config=request.config,
@@ -1962,10 +2802,14 @@ async def start_supply_chain(project_id: str, request: SupplyChainStartRequest):
     """Start a Supply-Chain scan (offline OSV audit of an uploaded SBOM/lockfile)."""
     if not container_manager:
         raise HTTPException(status_code=503, detail="Service not initialized")
+    tenant = _job_tenant(project_id, request, calls_back=True)
+    actor = _job_actor("supply_chain", project_id, request, tenant)
     try:
         return await container_manager.start_supply_chain(
             project_id=project_id,
-            user_id=request.user_id,
+            user_id=tenant,
+            actor_user_id=actor,
+            actor_max_concurrent=request.actor_max_concurrent,
             webapp_api_url=_spawned_webapp_url(),
             supply_chain_path=SUPPLY_CHAIN_PATH,
             repo_override_url=request.repo_override_url,
@@ -1973,6 +2817,7 @@ async def start_supply_chain(project_id: str, request: SupplyChainStartRequest):
             repo_override_ref=request.repo_override_ref,
             repo_override_scope=request.repo_override_scope,
             repo_override_deep=request.repo_override_deep,
+            job_credential=request.job_credential,
         )
     except ValueError as e:
         raise _value_error_http(e)

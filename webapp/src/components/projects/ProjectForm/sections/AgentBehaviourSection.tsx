@@ -1,15 +1,71 @@
 'use client'
 
 import { useState } from 'react'
-import { ChevronDown, Bot, AlertTriangle } from 'lucide-react'
+import { ChevronDown, Bot, AlertTriangle, Info } from 'lucide-react'
 import { Toggle, WikiInfoButton } from '@/components/ui'
 import { useProject } from '@/providers/ProjectProvider'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { ModelPicker } from '@/components/shared/ModelPicker'
 import { REGEX_IPV4 } from '@/lib/validation'
+import { RegistryFields } from '../RegistryFields'
+import { field } from '@/lib/reconSettings/registry'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
+
+/**
+ * Both vocabularies come from the registry, which is also what the save
+ * validates against and what the RoE parse prompt teaches the model. Hard-coding
+ * them here is how the UI drifts into offering a token the gate cannot enforce:
+ * `roeForbiddenCategories` is matched EXACTLY against CATEGORY_TOOL_MAP, so a
+ * value this list invents is recorded, shown as a rule, and never refuses
+ * anything.
+ */
+const CATEGORY_LABELS: Record<string, string> = {
+  brute_force: 'Credential testing',
+  dos: 'Availability testing',
+  social_engineering: 'Social engineering',
+  physical: 'Physical access',
+  exploitation: 'Exploitation',
+}
+
+const FORBIDDEN_CATEGORIES = (field('roeForbiddenCategories')?.values ?? []).map(value => ({
+  value,
+  label: CATEGORY_LABELS[value] ?? value,
+}))
+
+/** The agent's real tool names. A near-miss never matches the gate. */
+const FORBIDDEN_TOOLS = field('roeForbiddenTools')?.values ?? []
+
+/**
+ * The agent's runtime default, `FIRETEAM_TIMEOUT_SEC` in
+ * agentic/project_settings.py. The form shows it for a project without a value
+ * and writes it back when an entry is not a number, so a different number here
+ * would silently change the ceiling of a project the user never touched.
+ */
+export const FIRETEAM_TIMEOUT_SEC_DEFAULT = 7200
+
+/** `agentVulnPromotion`'s Prisma default and AGENT_VULN_PROMOTION's in agentic/project_settings.py. */
+export const AGENT_VULN_PROMOTION_DEFAULT = true
+export const AGENT_VULN_PROMOTION_LABEL = 'Add Agent Findings to the Priority Board'
+
+// Payload Direction (FU-26). Each person's reverse shells land in their own Kali sandbox: with no
+// tunnel, only a port of the operator's pool reaches it from outside, and that port is the LPORT.
+export const OWN_TUNNEL_NEEDED =
+  'Needs your own tunnel turned on in Global Settings → Tunneling, with your own credentials, as well as this project setting.'
+export const NO_TUNNEL_HINT =
+  'No tunnel: a reverse shell reaches your Kali sandbox only through a port of the port pool your operator ' +
+  'configured (KALI_SANDBOX_PORT_POOL), and the agent then uses your sandbox\'s own port as LPORT. Without a ' +
+  'pool, use a tunnel or a bind payload.'
+export const LHOST_HINT =
+  'The address of the RedAmon host that the target can reach (its LAN or public IP). Never your Kali ' +
+  'sandbox\'s own 10.214.x address: no target reaches it. Leave empty for bind mode.'
+// The project's LPORT is never the agent's LPORT (D-F): without a pool nothing of a sandbox is
+// published, so the only use left is marking a bind-only project (a bind port, no LHOST or LPORT).
+export const LPORT_HINT =
+  'Not used as LPORT: with a port pool the agent uses your sandbox\'s own port; with a tunnel, the ' +
+  'tunnel\'s; with neither, only bind payloads work. Leave it empty.'
 
 interface AgentBehaviourSectionProps {
   data: FormData
@@ -21,9 +77,28 @@ interface AgentBehaviourSectionProps {
 export function AgentBehaviourSection({ data, updateField, detectedHostIp }: AgentBehaviourSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
   const { userId } = useProject()
+  // A cleared number input holds '' in the form until blur clamps it, so typing "15" is not
+  // clamped at "1". The form state admits that draft; the Project column types do not.
+  const updateNumberDraft = updateField as <K extends keyof FormData>(field: K, value: FormData[K] | '') => void
+
+  const toggleForbiddenTool = (tool: string) => {
+    const tools = data.roeForbiddenTools || []
+    updateField(
+      'roeForbiddenTools',
+      tools.includes(tool) ? tools.filter(t => t !== tool) : [...tools, tool]
+    )
+  }
+
+  const toggleForbiddenCategory = (cat: string) => {
+    const cats = data.roeForbiddenCategories || []
+    updateField(
+      'roeForbiddenCategories',
+      cats.includes(cat) ? cats.filter(c => c !== cat) : [...cats, cat]
+    )
+  }
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Bot size={16} />
@@ -68,7 +143,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                 onChange={(checked) => updateField('agentActivatePostExplPhase', checked)}
               />
             </div>
-            <div className={styles.fieldRow}>
+            <div className={`${styles.fieldRow} ${styles.fieldRowHalf}`}>
               <div className={styles.fieldGroup}>
                 <label className={styles.fieldLabel}>Post-Exploitation Type</label>
                 <select
@@ -85,7 +160,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
             <div className={styles.fieldGroup}>
               <label className={styles.fieldLabel}>Informational Phase System Prompt</label>
               <textarea
-                className="textInput"
+                className="textarea"
                 value={data.agentInformationalSystemPrompt}
                 onChange={(e) => updateField('agentInformationalSystemPrompt', e.target.value)}
                 placeholder="Custom system prompt for the informational/recon phase..."
@@ -96,7 +171,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
             <div className={styles.fieldGroup}>
               <label className={styles.fieldLabel}>Exploitation Phase System Prompt</label>
               <textarea
-                className="textInput"
+                className="textarea"
                 value={data.agentExplSystemPrompt}
                 onChange={(e) => updateField('agentExplSystemPrompt', e.target.value)}
                 placeholder="Custom system prompt for the exploitation phase..."
@@ -107,7 +182,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
             <div className={styles.fieldGroup}>
               <label className={styles.fieldLabel}>Post-Exploitation Phase System Prompt</label>
               <textarea
-                className="textInput"
+                className="textarea"
                 value={data.agentPostExplSystemPrompt}
                 onChange={(e) => updateField('agentPostExplSystemPrompt', e.target.value)}
                 placeholder="Custom system prompt for the post-exploitation phase..."
@@ -120,13 +195,13 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
           {/* Payload Direction */}
           <div className={styles.subSection}>
             <h3 className={styles.subSectionTitle}>Payload Direction</h3>
-            <p className={styles.toggleDescription} style={{ marginBottom: 'var(--space-2)' }}>
-              <strong>Reverse</strong>: target connects back to you (LHOST + LPORT). <strong>Bind</strong>: you connect to the target (leave LPORT empty).
+            <p className={styles.sectionDescription}>
+              <strong>Reverse</strong>: the target connects back to your own Kali sandbox (LHOST + LPORT). <strong>Bind</strong>: your sandbox connects to the target (leave LPORT empty).
             </p>
             <div className={styles.fieldGroup}>
               <label className={styles.fieldLabel}>Tunnel Provider</label>
               <select
-                className="textInput"
+                className="select"
                 value={data.agentNgrokTunnelEnabled ? 'ngrok' : data.agentChiselTunnelEnabled ? 'chisel' : 'none'}
                 onChange={(e) => {
                   const val = e.target.value;
@@ -134,21 +209,25 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                   updateField('agentChiselTunnelEnabled', val === 'chisel');
                 }}
               >
-                <option value="none">None (manual LHOST/LPORT)</option>
-                <option value="ngrok">ngrok (single port - free, no VPS needed)</option>
-                <option value="chisel">chisel (multi-port - requires VPS)</option>
+                <option value="none">None (port pool or bind)</option>
+                <option value="ngrok">ngrok (port 4444 - free, no VPS needed)</option>
+                <option value="chisel">chisel (port 4444 - requires a VPS)</option>
               </select>
               <span className={styles.fieldHint}>
-                {data.agentNgrokTunnelEnabled && 'Configure ngrok auth token in Global Settings → Tunneling. Tunnels port 4444 only (handler). Stageless payloads required. Web delivery / HTA not supported.'}
-                {data.agentChiselTunnelEnabled && 'Configure chisel server URL in Global Settings → Tunneling. Requires a chisel server running on your VPS. Tunnels ports 4444 (handler) + 8080 (web delivery). Stageless payloads required.'}
-                {!data.agentNgrokTunnelEnabled && !data.agentChiselTunnelEnabled && 'No tunnel - configure LHOST/LPORT manually below.'}
+                {data.agentNgrokTunnelEnabled && `${OWN_TUNNEL_NEEDED} Tunnels port 4444 of your sandbox only (the handler). Stageless payloads required. Web delivery / HTA not supported.`}
+                {data.agentChiselTunnelEnabled && `${OWN_TUNNEL_NEEDED} Requires a chisel server running on your VPS. Tunnels port 4444 of your sandbox only (the handler): no web delivery or HTA. Stageless payloads required.`}
+                {!data.agentNgrokTunnelEnabled && !data.agentChiselTunnelEnabled && NO_TUNNEL_HINT}
               </span>
             </div>
             {(data.agentNgrokTunnelEnabled || data.agentChiselTunnelEnabled) ? (
-              <p className={styles.toggleDescription} style={{ marginTop: 'var(--space-2)', padding: 'var(--space-2)', background: 'var(--bg-secondary)', borderRadius: 'var(--radius-1)' }}>
-                {data.agentNgrokTunnelEnabled && 'LHOST and LPORT are auto-detected from the ngrok tunnel. No manual configuration needed.'}
-                {data.agentChiselTunnelEnabled && 'LHOST is derived from the VPS hostname. Both handler (4444) and web delivery (8080) ports are tunneled. No manual configuration needed.'}
-              </p>
+              <div className={`${styles.callout} ${styles.calloutInfo}`}>
+                <Info size={14} />
+                <span>
+                  <strong>No manual configuration needed.</strong>{' '}
+                  {data.agentNgrokTunnelEnabled && 'LHOST and LPORT are auto-detected from the ngrok tunnel.'}
+                  {data.agentChiselTunnelEnabled && 'LHOST is derived from the VPS hostname. Only the handler port (4444) is tunneled.'}
+                </span>
+              </div>
             ) : (
               <div className={styles.fieldRow}>
                 <div className={styles.fieldGroup}>
@@ -160,7 +239,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                     onChange={(e) => updateField('agentLhost', e.target.value)}
                     placeholder="e.g. 192.168.1.50"
                   />
-                  <span className={styles.fieldHint}>Your host machine&apos;s LAN IP that the target can reach (not the container&apos;s 172.x address). Leave empty for bind mode.</span>
+                  <span className={styles.fieldHint}>{LHOST_HINT}</span>
                   {detectedHostIp && REGEX_IPV4.test(detectedHostIp) && detectedHostIp !== data.agentLhost && (
                     <span className={styles.suggestionRow}>
                       Detected (default route): {detectedHostIp}
@@ -185,7 +264,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                     max={65535}
                     placeholder="Empty = bind mode"
                   />
-                  <span className={styles.fieldHint}>Leave empty for bind mode</span>
+                  <span className={styles.fieldHint}>{LPORT_HINT}</span>
                 </div>
                 <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>Bind Port on Target</label>
@@ -216,13 +295,13 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
 
           {/* Fireteam (multi-agent) */}
           {(() => {
-            const fireteamEnabled = (data as any).fireteamEnabled ?? true
-            const maxConcurrent = (data as any).fireteamMaxConcurrent ?? 5
-            const maxMembers = (data as any).fireteamMaxMembers ?? 5
-            const memberMaxIter = (data as any).fireteamMemberMaxIterations ?? 10
-            const timeoutSec = (data as any).fireteamTimeoutSec ?? 3600
-            const propensity = (data as any).fireteamPropensity ?? 3
-            const allowedPhasesRaw = (data as any).fireteamAllowedPhases ?? ['informational', 'exploitation', 'post_exploitation']
+            const fireteamEnabled = data.fireteamEnabled ?? true
+            const maxConcurrent = data.fireteamMaxConcurrent ?? 5
+            const maxMembers = data.fireteamMaxMembers ?? 5
+            const memberMaxIter = data.fireteamMemberMaxIterations ?? 10
+            const timeoutSec = data.fireteamTimeoutSec ?? FIRETEAM_TIMEOUT_SEC_DEFAULT
+            const propensity = data.fireteamPropensity ?? 3
+            const allowedPhasesRaw = data.fireteamAllowedPhases ?? ['informational', 'exploitation', 'post_exploitation']
             const allowedPhases: string[] = Array.isArray(allowedPhasesRaw)
               ? allowedPhasesRaw
               : String(allowedPhasesRaw || '').split(',').map(s => s.trim()).filter(Boolean)
@@ -231,7 +310,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                 ? allowedPhases.filter(p => p !== phase)
                 : [...allowedPhases, phase]
               if (next.length === 0) return // at least one phase required
-              updateField('fireteamAllowedPhases' as any, next as any)
+              updateField('fireteamAllowedPhases', next)
             }
             const crossError =
               fireteamEnabled && maxConcurrent > maxMembers
@@ -240,16 +319,18 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
             return (
               <div className={styles.subSection}>
                 <h3 className={styles.subSectionTitle}>Fireteam (multi-agent)</h3>
-                <div className={styles.fieldHint} style={{ marginBottom: 8 }}>
-                  When on, the agent can deploy up to N specialist sub-agents in parallel on independent attack surfaces.
-                  Parent stays in charge of safety approvals and phase transitions.
-                </div>
                 <div className={styles.toggleRow}>
+                  <div>
+                    <span className={styles.toggleLabel}>Enable Fireteam</span>
+                    <p className={styles.toggleDescription}>
+                      When on, the agent can deploy up to N specialist sub-agents in parallel on independent attack surfaces.
+                      Parent stays in charge of safety approvals and phase transitions.
+                    </p>
+                  </div>
                   <Toggle
                     checked={fireteamEnabled}
-                    onChange={(v) => updateField('fireteamEnabled' as any, v as any)}
-                    labelOn="Fireteam enabled"
-                    labelOff="Fireteam disabled"
+                    onChange={(v) => updateField('fireteamEnabled', v)}
+                    aria-label="Enable Fireteam"
                   />
                 </div>
                 {fireteamEnabled && (
@@ -269,12 +350,12 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                             // multi-digit numbers - e.g. typing `15` clamps `1` to `2`
                             // before the user can finish.
                             const raw = e.target.value
-                            updateField('fireteamMaxConcurrent' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('fireteamMaxConcurrent', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
                             const v = Number.isFinite(n) ? Math.max(1, Math.min(8, n)) : 5
-                            updateField('fireteamMaxConcurrent' as any, v as any)
+                            updateField('fireteamMaxConcurrent', v)
                           }}
                         />
                         <span className={styles.fieldHint}>1-8. Upper limit on members in-flight at once.</span>
@@ -289,12 +370,12 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                           max={8}
                           onChange={(e) => {
                             const raw = e.target.value
-                            updateField('fireteamMaxMembers' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('fireteamMaxMembers', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
                             const v = Number.isFinite(n) ? Math.max(2, Math.min(8, n)) : 5
-                            updateField('fireteamMaxMembers' as any, v as any)
+                            updateField('fireteamMaxMembers', v)
                           }}
                         />
                         <span className={styles.fieldHint}>2-8. Hard cap on fireteam size the LLM can request.</span>
@@ -311,15 +392,15 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                           max={50}
                           onChange={(e) => {
                             const raw = e.target.value
-                            updateField('fireteamMemberMaxIterations' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('fireteamMemberMaxIterations', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
                             const v = Number.isFinite(n) ? Math.max(5, Math.min(50, n)) : 10
-                            updateField('fireteamMemberMaxIterations' as any, v as any)
+                            updateField('fireteamMemberMaxIterations', v)
                           }}
                         />
-                        <span className={styles.fieldHint}>5-50. Each member's ReAct budget before it exits.</span>
+                        <span className={styles.fieldHint}>5-50. Each member&apos;s ReAct budget before it exits.</span>
                       </div>
                       <div className={styles.fieldGroup}>
                         <label className={styles.fieldLabel}>Wave timeout (seconds)</label>
@@ -331,12 +412,12 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                           max={7200}
                           onChange={(e) => {
                             const raw = e.target.value
-                            updateField('fireteamTimeoutSec' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('fireteamTimeoutSec', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
-                            const v = Number.isFinite(n) ? Math.max(60, Math.min(7200, n)) : 1800
-                            updateField('fireteamTimeoutSec' as any, v as any)
+                            const v = Number.isFinite(n) ? Math.max(60, Math.min(7200, n)) : FIRETEAM_TIMEOUT_SEC_DEFAULT
+                            updateField('fireteamTimeoutSec', v)
                           }}
                         />
                         <span className={styles.fieldHint}>60-7200. Hard wall-clock ceiling for the whole fireteam.</span>
@@ -344,15 +425,16 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                     </div>
                     <div className={styles.fieldGroup}>
                       <label className={styles.fieldLabel}>Allowed phases</label>
-                      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                      <div className={styles.checkboxGroup}>
                         {(['informational', 'exploitation', 'post_exploitation'] as const).map(p => (
-                          <label key={p} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <label key={p} className="checkboxLabel">
                             <input
                               type="checkbox"
+                              className="checkbox"
                               checked={allowedPhases.includes(p)}
                               onChange={() => togglePhase(p)}
                             />
-                            <span style={{ fontSize: '0.85rem' }}>{p}</span>
+                            {p}
                           </label>
                         ))}
                       </div>
@@ -372,11 +454,11 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                         value={propensity}
                         onChange={(e) => {
                           const v = Math.max(1, Math.min(5, parseInt(e.target.value) || 3))
-                          updateField('fireteamPropensity' as any, v as any)
+                          updateField('fireteamPropensity', v)
                         }}
                         style={{ width: '100%' }}
                       />
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', color: 'var(--text-muted, #888)', marginTop: 2 }}>
+                      <div className={styles.fieldHint} style={{ display: 'flex', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
                         <span>1 - only very complex tasks</span>
                         <span>3 - balanced (default)</span>
                         <span>5 - deploy aggressively</span>
@@ -386,8 +468,8 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                       </span>
                     </div>
                     {crossError && (
-                      <div className={styles.shodanWarning} style={{ borderColor: 'rgba(239, 68, 68, 0.4)', background: 'rgba(239, 68, 68, 0.08)' }}>
-                        <AlertTriangle size={14} style={{ color: '#ef4444' }} />
+                      <div className={`${styles.callout} ${styles.calloutDanger}`} role="alert">
+                        <AlertTriangle size={14} />
                         <span>{crossError}</span>
                       </div>
                     )}
@@ -399,17 +481,17 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
 
           {/* Exploit-Path Search (LATS) */}
           {(() => {
-            const latsEnabled = (data as any).agentLatsEnabled ?? false
-            const shadowMode = (data as any).agentLatsShadowMode ?? false
-            const phaseExpl = (data as any).agentLatsPhaseExploitation ?? true
-            const phasePostExpl = (data as any).agentLatsPhasePostExpl ?? false
-            const maxRollouts = (data as any).agentLatsMaxRollouts ?? 50
-            const maxDepth = (data as any).agentLatsMaxDepth ?? 6
-            const branching = (data as any).agentLatsBranching ?? 6
-            const minHypotheses = (data as any).agentLatsMinHypotheses ?? 2
-            const maxTreeNodes = (data as any).agentLatsMaxTreeNodes ?? 120
-            const uctC = (data as any).agentLatsUctC ?? 1.4
-            const pruneFloor = (data as any).agentLatsPruneFloor ?? 0.15
+            const latsEnabled = data.agentLatsEnabled ?? false
+            const shadowMode = data.agentLatsShadowMode ?? false
+            const phaseExpl = data.agentLatsPhaseExploitation ?? true
+            const phasePostExpl = data.agentLatsPhasePostExpl ?? false
+            const maxRollouts = data.agentLatsMaxRollouts ?? 50
+            const maxDepth = data.agentLatsMaxDepth ?? 6
+            const branching = data.agentLatsBranching ?? 6
+            const minHypotheses = data.agentLatsMinHypotheses ?? 2
+            const maxTreeNodes = data.agentLatsMaxTreeNodes ?? 120
+            const uctC = data.agentLatsUctC ?? 1.4
+            const pruneFloor = data.agentLatsPruneFloor ?? 0.15
             const noPhase = latsEnabled && !phaseExpl && !phasePostExpl
             return (
               <div className={styles.subSection}>
@@ -417,52 +499,62 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                   Exploit-Path Search (LATS)
                   <WikiInfoButton target="Lats" />
                 </h3>
-                <div className={styles.fieldHint} style={{ marginBottom: 8 }}>
-                  Systematic tree search over exploit probes. Turns on only when the agent finds &gt;= 2 credible
-                  attack paths on a discovered surface, then concentrates the budget on the highest-value line and
-                  backs out of WAF/403 dead ends.
-                </div>
                 <div className={styles.toggleRow}>
+                  <div>
+                    <span className={styles.toggleLabel}>Enable Exploit-Path Search</span>
+                    <p className={styles.toggleDescription}>
+                      Systematic tree search over exploit probes. Turns on only when the agent finds &gt;= 2 credible
+                      attack paths on a discovered surface, then concentrates the budget on the highest-value line and
+                      backs out of WAF/403 dead ends.
+                    </p>
+                  </div>
                   <Toggle
                     checked={latsEnabled}
-                    onChange={(v) => updateField('agentLatsEnabled' as any, v as any)}
-                    labelOn="Exploit-Path Search enabled"
-                    labelOff="Exploit-Path Search disabled"
+                    onChange={(v) => updateField('agentLatsEnabled', v)}
+                    aria-label="Enable Exploit-Path Search"
                   />
                 </div>
                 {latsEnabled && (
                   <>
                     {shadowMode && (
-                      <div className={styles.shodanWarning} style={{ borderColor: 'rgba(59, 130, 246, 0.4)', background: 'rgba(59, 130, 246, 0.08)' }}>
-                        <span>Observe-only mode: the search tree is built and visualized but the normal agent drives the actual probes.</span>
+                      <div className={`${styles.callout} ${styles.calloutInfo}`}>
+                        <Info size={14} />
+                        <span>
+                          <strong>Observe-only mode:</strong> the search tree is built and visualized but the normal agent drives the actual probes.
+                        </span>
                       </div>
                     )}
                     <div className={styles.toggleRow}>
+                      <div>
+                        <span className={styles.toggleLabel}>Shadow mode (observe only)</span>
+                        <p className={styles.toggleDescription}>When off, the search drives the probes.</p>
+                      </div>
                       <Toggle
                         checked={shadowMode}
-                        onChange={(v) => updateField('agentLatsShadowMode' as any, v as any)}
-                        labelOn="Shadow mode (observe only)"
-                        labelOff="Shadow mode off (search drives)"
+                        onChange={(v) => updateField('agentLatsShadowMode', v)}
+                        aria-label="Shadow mode (observe only)"
                       />
                     </div>
                     <div className={styles.fieldGroup}>
                       <label className={styles.fieldLabel}>Search in phases</label>
-                      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div className={styles.checkboxGroup}>
+                        <label className="checkboxLabel">
                           <input
                             type="checkbox"
+                            className="checkbox"
                             checked={phaseExpl}
-                            onChange={(e) => updateField('agentLatsPhaseExploitation' as any, e.target.checked as any)}
+                            onChange={(e) => updateField('agentLatsPhaseExploitation', e.target.checked)}
                           />
-                          <span style={{ fontSize: '0.85rem' }}>exploitation</span>
+                          exploitation
                         </label>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <label className="checkboxLabel">
                           <input
                             type="checkbox"
+                            className="checkbox"
                             checked={phasePostExpl}
-                            onChange={(e) => updateField('agentLatsPhasePostExpl' as any, e.target.checked as any)}
+                            onChange={(e) => updateField('agentLatsPhasePostExpl', e.target.checked)}
                           />
-                          <span style={{ fontSize: '0.85rem' }}>post-exploitation <em>(experimental)</em></span>
+                          <span>post-exploitation <em>(experimental)</em></span>
                         </label>
                       </div>
                       <span className={styles.fieldHint}>At least one phase required. Post-exploitation scoring is experimental (§6.1).</span>
@@ -478,12 +570,12 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                           max={300}
                           onChange={(e) => {
                             const raw = e.target.value
-                            updateField('agentLatsMaxRollouts' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('agentLatsMaxRollouts', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
                             const v = Number.isFinite(n) ? Math.max(4, Math.min(300, n)) : 50
-                            updateField('agentLatsMaxRollouts' as any, v as any)
+                            updateField('agentLatsMaxRollouts', v)
                           }}
                         />
                         <span className={styles.fieldHint}>
@@ -500,12 +592,12 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                           max={10}
                           onChange={(e) => {
                             const raw = e.target.value
-                            updateField('agentLatsMaxDepth' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('agentLatsMaxDepth', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
                             const v = Number.isFinite(n) ? Math.max(2, Math.min(10, n)) : 6
-                            updateField('agentLatsMaxDepth' as any, v as any)
+                            updateField('agentLatsMaxDepth', v)
                           }}
                         />
                         <span className={styles.fieldHint}>2-10. Longest attack chain from the entry point (a ceiling, not the typical depth).</span>
@@ -522,12 +614,12 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                           max={10}
                           onChange={(e) => {
                             const raw = e.target.value
-                            updateField('agentLatsBranching' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('agentLatsBranching', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
                             const v = Number.isFinite(n) ? Math.max(2, Math.min(10, n)) : 6
-                            updateField('agentLatsBranching' as any, v as any)
+                            updateField('agentLatsBranching', v)
                           }}
                         />
                         <span className={styles.fieldHint}>2-10. Candidate probes weighed at each node.</span>
@@ -542,69 +634,73 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                           max={4}
                           onChange={(e) => {
                             const raw = e.target.value
-                            updateField('agentLatsMinHypotheses' as any, (raw === '' ? '' : parseInt(raw)) as any)
+                            updateNumberDraft('agentLatsMinHypotheses', raw === '' ? '' : parseInt(raw))
                           }}
                           onBlur={(e) => {
                             const n = parseInt(e.target.value)
                             const v = Number.isFinite(n) ? Math.max(2, Math.min(4, n)) : 2
-                            updateField('agentLatsMinHypotheses' as any, v as any)
+                            updateField('agentLatsMinHypotheses', v)
                           }}
                         />
                         <span className={styles.fieldHint}>2-4. Competing hypotheses needed before the search turns on. Higher = more selective.</span>
                       </div>
                     </div>
-                    <details className={styles.fieldGroup}>
-                      <summary style={{ cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600 }}>Advanced</summary>
-                      <div className={styles.fieldGroup} style={{ marginTop: 8 }}>
-                        <label className={styles.fieldLabel}>Exploration vs focus: <strong>{Number(uctC).toFixed(1)}</strong></label>
-                        <input
-                          type="range"
-                          min={0.5}
-                          max={2.5}
-                          step={0.1}
-                          value={uctC}
-                          onChange={(e) => updateField('agentLatsUctC' as any, parseFloat(e.target.value) as any)}
-                          style={{ width: '100%' }}
-                        />
-                        <span className={styles.fieldHint}>Low = laser-focus the single best line. High = also develop secondary footholds.</span>
-                      </div>
-                      <div className={styles.fieldGroup}>
-                        <label className={styles.fieldLabel}>Prune aggressiveness: <strong>{Number(pruneFloor).toFixed(2)}</strong></label>
-                        <input
-                          type="range"
-                          min={0.0}
-                          max={0.5}
-                          step={0.05}
-                          value={pruneFloor}
-                          onChange={(e) => updateField('agentLatsPruneFloor' as any, parseFloat(e.target.value) as any)}
-                          style={{ width: '100%' }}
-                        />
-                        <span className={styles.fieldHint}>Value below which a branch is abandoned. Higher = give up on weak branches sooner.</span>
-                      </div>
-                      <div className={styles.fieldGroup}>
-                        <label className={styles.fieldLabel}>Hard node cap</label>
-                        <input
-                          type="number"
-                          className="textInput"
-                          value={maxTreeNodes}
-                          min={10}
-                          max={1000}
-                          onChange={(e) => {
-                            const raw = e.target.value
-                            updateField('agentLatsMaxTreeNodes' as any, (raw === '' ? '' : parseInt(raw)) as any)
-                          }}
-                          onBlur={(e) => {
-                            const n = parseInt(e.target.value)
-                            const v = Number.isFinite(n) ? Math.max(10, Math.min(1000, n)) : 120
-                            updateField('agentLatsMaxTreeNodes' as any, v as any)
-                          }}
-                        />
-                        <span className={styles.fieldHint}>10-1000. Hard tree-size cap.</span>
+                    <details>
+                      <summary className={styles.disclosureSummary}>Advanced</summary>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+                        <div className={styles.fieldGroup}>
+                          <label className={styles.fieldLabel}>Exploration vs focus: <strong>{Number(uctC).toFixed(1)}</strong></label>
+                          <input
+                            type="range"
+                            min={0.5}
+                            max={2.5}
+                            step={0.1}
+                            value={uctC}
+                            onChange={(e) => updateField('agentLatsUctC', parseFloat(e.target.value))}
+                            style={{ width: '100%' }}
+                          />
+                          <span className={styles.fieldHint}>Low = laser-focus the single best line. High = also develop secondary footholds.</span>
+                        </div>
+                        <div className={styles.fieldGroup}>
+                          <label className={styles.fieldLabel}>Prune aggressiveness: <strong>{Number(pruneFloor).toFixed(2)}</strong></label>
+                          <input
+                            type="range"
+                            min={0.0}
+                            max={0.5}
+                            step={0.05}
+                            value={pruneFloor}
+                            onChange={(e) => updateField('agentLatsPruneFloor', parseFloat(e.target.value))}
+                            style={{ width: '100%' }}
+                          />
+                          <span className={styles.fieldHint}>Value below which a branch is abandoned. Higher = give up on weak branches sooner.</span>
+                        </div>
+                        <div className={`${styles.fieldRow} ${styles.fieldRowHalf}`}>
+                          <div className={styles.fieldGroup}>
+                            <label className={styles.fieldLabel}>Hard node cap</label>
+                            <input
+                              type="number"
+                              className="textInput"
+                              value={maxTreeNodes}
+                              min={10}
+                              max={1000}
+                              onChange={(e) => {
+                                const raw = e.target.value
+                                updateNumberDraft('agentLatsMaxTreeNodes', raw === '' ? '' : parseInt(raw))
+                              }}
+                              onBlur={(e) => {
+                                const n = parseInt(e.target.value)
+                                const v = Number.isFinite(n) ? Math.max(10, Math.min(1000, n)) : 120
+                                updateField('agentLatsMaxTreeNodes', v)
+                              }}
+                            />
+                            <span className={styles.fieldHint}>10-1000. Hard tree-size cap.</span>
+                          </div>
+                        </div>
                       </div>
                     </details>
                     {noPhase && (
-                      <div className={styles.shodanWarning} style={{ borderColor: 'rgba(239, 68, 68, 0.4)', background: 'rgba(239, 68, 68, 0.08)' }}>
-                        <AlertTriangle size={14} style={{ color: '#ef4444' }} />
+                      <div className={`${styles.callout} ${styles.calloutDanger}`} role="alert">
+                        <AlertTriangle size={14} />
                         <span>Select at least one phase for the search to run.</span>
                       </div>
                     )}
@@ -646,7 +742,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                   type="number"
                   className="textInput"
                   value={data.agentToolOutputMaxChars}
-                  onChange={(e) => updateField('agentToolOutputMaxChars', parseInt(e.target.value) || 20000)}
+                  onChange={(e) => updateField('agentToolOutputMaxChars', parseInt(e.target.value) || numericDefault('agentToolOutputMaxChars'))}
                   min={1000}
                 />
                 <span className={styles.fieldHint}>Truncation limit for tool output</span>
@@ -666,19 +762,41 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
             </div>
           </div>
 
+          {/* The agent's own findings. Defaults to on, as the column does, so a
+              project saved before the column existed shows what the agent does. */}
+          <div className={styles.subSection}>
+            <h3 className={styles.subSectionTitle}>Agent Findings</h3>
+            <div className={styles.toggleRow}>
+              <div>
+                <span className={styles.toggleLabel}>{AGENT_VULN_PROMOTION_LABEL}</span>
+                <p className={styles.toggleDescription}>
+                  A weakness the agent confirms or exploits in a chat, on a host recon already has,
+                  also becomes a finding on the Priority Board, ranked and reported beside the
+                  scanners&apos; findings and marked as found by the agent. Off keeps chat findings in
+                  the session only; the ones already on the board stay.
+                </p>
+              </div>
+              <Toggle
+                aria-label={AGENT_VULN_PROMOTION_LABEL}
+                checked={data.agentVulnPromotion ?? AGENT_VULN_PROMOTION_DEFAULT}
+                onChange={(checked) => updateField('agentVulnPromotion', checked)}
+              />
+            </div>
+          </div>
+
           {/* Approval Gates */}
           <div className={styles.subSection}>
             <h3 className={styles.subSectionTitle}>Approval Gates</h3>
 
             {(!data.agentRequireApprovalForExploitation || !data.agentRequireApprovalForPostExploitation || !(data.agentGuardrailEnabled ?? true) || !(data.agentRequireToolConfirmation ?? true)) && (
-              <div className={styles.shodanWarning} style={{ borderColor: 'rgba(239, 68, 68, 0.4)', background: 'rgba(239, 68, 68, 0.08)' }}>
-                <AlertTriangle size={14} style={{ color: '#ef4444' }} />
+              <div className={`${styles.callout} ${styles.calloutDanger}`}>
+                <AlertTriangle size={14} />
                 <span>
                   <strong>Autonomous operation risk:</strong> One or more safety gates are disabled.
                   The AI agent may perform exploitation, post-exploitation, dangerous tool executions, or out-of-scope actions without human approval.
                   This significantly increases the risk of unintended damage to target systems.
                   You assume full responsibility for all autonomous agent actions.
-                  See <a href="https://github.com/samugit83/redamon/blob/master/DISCLAIMER.md" target="_blank" rel="noopener noreferrer" style={{ color: 'inherit', textDecoration: 'underline' }}>DISCLAIMER.md</a> for details.
+                  See <a href="https://github.com/samugit83/redamon/blob/master/DISCLAIMER.md" target="_blank" rel="noopener noreferrer">DISCLAIMER.md</a> for details.
                 </span>
               </div>
             )}
@@ -752,7 +870,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                 <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>Authorized Packages</label>
                   <textarea
-                    className="textInput"
+                    className="textarea"
                     value={data.agentKaliInstallAllowedPackages}
                     onChange={(e) => updateField('agentKaliInstallAllowedPackages', e.target.value)}
                     rows={2}
@@ -763,7 +881,7 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                 <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>Forbidden Packages</label>
                   <textarea
-                    className="textInput"
+                    className="textarea"
                     value={data.agentKaliInstallForbiddenPackages}
                     onChange={(e) => updateField('agentKaliInstallForbiddenPackages', e.target.value)}
                     rows={2}
@@ -773,11 +891,33 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                 </div>
               </div>
             )}
+            <div className={styles.toggleRow}>
+              <div>
+                <span className={styles.toggleLabel}>Allow MCP Sandbox Commands</span>
+                <p className={styles.toggleDescription}>
+                  Give an external agent connected over the MCP Server a SHELL in RedAmon&apos;s
+                  Kali sandbox: <code>bash -c</code> with the full toolset, the same access the
+                  in-app agent has. There is no allowlist and, unlike a scan, <strong>no check
+                  on what it is aimed at</strong> &mdash; it can reach any host the sandbox can,
+                  not only this project&apos;s target, and no human confirms each command.
+                  The token also needs the &quot;Shell access to the Kali sandbox&quot; permission,
+                  and an access token can never turn this on by itself. Enable it only for an
+                  agent you would trust with a terminal on that box.
+                </p>
+              </div>
+              <Toggle
+                checked={data.mcpKaliExecEnabled ?? true}
+                onChange={(checked) => updateField('mcpKaliExecEnabled', checked)}
+              />
+            </div>
           </div>
 
-          {/* Retries, Logging & Debug */}
+          {/* Retries & Debug */}
           <div className={styles.subSection}>
-            <h3 className={styles.subSectionTitle}>Retries, Logging & Debug</h3>
+            <h3 className={styles.subSectionTitle}>Retries & Debug</h3>
+            <p className={styles.sectionDescription}>
+              What the agent&apos;s chats save to the logs folder, and each chat log&apos;s size and copies, are in the Logging tab.
+            </p>
             <div className={styles.fieldRow}>
               <div className={styles.fieldGroup}>
                 <label className={styles.fieldLabel}>Cypher Max Retries</label>
@@ -790,28 +930,6 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
                   max={10}
                 />
                 <span className={styles.fieldHint}>Neo4j query retries</span>
-              </div>
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Log Max MB</label>
-                <input
-                  type="number"
-                  className="textInput"
-                  value={data.agentLogMaxMb}
-                  onChange={(e) => updateField('agentLogMaxMb', parseInt(e.target.value) || 10)}
-                  min={1}
-                />
-                <span className={styles.fieldHint}>Max log file size</span>
-              </div>
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Log Backups</label>
-                <input
-                  type="number"
-                  className="textInput"
-                  value={data.agentLogBackupCount}
-                  onChange={(e) => updateField('agentLogBackupCount', parseInt(e.target.value) || 5)}
-                  min={0}
-                />
-                <span className={styles.fieldHint}>Rotated backups to keep</span>
               </div>
             </div>
             <div className={styles.toggleRow}>
@@ -826,6 +944,131 @@ export function AgentBehaviourSection({ data, updateField, detectedHostIp }: Age
             </div>
           </div>
 
+          {/* --- Engagement limits the AGENT enforces -------------------------------
+              Six columns the agent checks in code before a tool runs, as opposed
+              to the engagement RECORD, which it only reads as prompt context.
+              They sit here rather than with the engagement record because a
+              field belongs beside the thing that enforces it: these decide what
+              the agent may do, and their sibling limits - the rate ceiling, the
+              excluded hosts, the scanning window - decide what the pipeline may
+              reach and live in Target & Modules.
+
+              Editable at any time and writable over MCP, in either direction.
+              What makes that safe is not a write-time direction rule but that
+              each one is CHECKED before the tool executes, whatever the setting
+              said when it was written. */}
+          <div className={styles.subSection}>
+            <h3 className={styles.subSectionTitle}>Engagement limits</h3>
+            <p className={styles.sectionDescription}>
+              Refused before a tool runs, not merely described to the model. The engagement&apos;s
+              other limits - the request-rate ceiling, the never-touch hosts and the scanning
+              window - are in Target &amp; Modules.
+            </p>
+
+            <div className={`${styles.fieldRow} ${styles.fieldRowHalf}`}>
+              <div className={styles.fieldGroup}>
+                <label className={styles.fieldLabel}>Max allowed phase</label>
+                <select
+                  className="select"
+                  value={data.roeMaxSeverityPhase}
+                  onChange={(e) => updateField('roeMaxSeverityPhase', e.target.value)}
+                >
+                  <option value="informational">Informational only (recon/scanning)</option>
+                  <option value="exploitation">Up to exploitation</option>
+                  <option value="post_exploitation">All phases (no restriction)</option>
+                </select>
+                <span className={styles.fieldHint}>
+                  Bounds how far an attack chain may be taken. A step past it is refused before
+                  it runs.
+                </span>
+              </div>
+            </div>
+
+            <div className={styles.fieldGroup}>
+              <label className={styles.fieldLabel}>Forbidden tools</label>
+              <div className={styles.checkboxGroup}>
+                {FORBIDDEN_TOOLS.map(tool => (
+                  <label key={tool} className="checkboxLabel">
+                    <input
+                      type="checkbox"
+                      className="checkbox"
+                      checked={(data.roeForbiddenTools || []).includes(tool)}
+                      onChange={() => toggleForbiddenTool(tool)}
+                    />
+                    <code>{tool}</code>
+                  </label>
+                ))}
+              </div>
+              <span className={styles.fieldHint}>
+                Whatever that tool&apos;s own enable flag says. Refused before the tool
+                executes, by exact name: these are the agent&apos;s real tool names, so a
+                ban can never be recorded against something that will not match.
+              </span>
+            </div>
+            <div className={styles.fieldGroup}>
+              <label className={styles.fieldLabel}>Forbidden categories</label>
+              <div className={styles.checkboxGroup}>
+                {FORBIDDEN_CATEGORIES.map(cat => (
+                  <label key={cat.value} className="checkboxLabel">
+                    <input
+                      type="checkbox"
+                      className="checkbox"
+                      checked={(data.roeForbiddenCategories || []).includes(cat.value)}
+                      onChange={() => toggleForbiddenCategory(cat.value)}
+                    />
+                    {cat.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className={styles.toggleRow}>
+              <div>
+                <span className={styles.toggleLabel}>Allow availability testing (DoS)</span>
+                <p className={styles.toggleDescription}>
+                  Off refuses the DoS path before it runs and withholds the DoS skill from the
+                  agent&apos;s options, whatever their own toggles say.
+                </p>
+              </div>
+              <Toggle
+                checked={data.roeAllowDos}
+                onChange={(checked) => updateField('roeAllowDos', checked)}
+              />
+            </div>
+            <div className={styles.toggleRow}>
+              <div>
+                <span className={styles.toggleLabel}>Allow account lockout</span>
+                <p className={styles.toggleDescription}>
+                  Off keeps credential attacks to a single attempt per account.
+                </p>
+              </div>
+              <Toggle
+                checked={data.roeAllowAccountLockout}
+                onChange={(checked) => updateField('roeAllowAccountLockout', checked)}
+              />
+            </div>
+            <div className={styles.toggleRow}>
+              <div>
+                <span className={styles.toggleLabel}>Allow social engineering</span>
+                <p className={styles.toggleDescription}>
+                  Off withholds the social-engineering skills from the agent&apos;s options.
+                </p>
+              </div>
+              <Toggle
+                checked={data.roeAllowSocialEngineering}
+                onChange={(checked) => updateField('roeAllowSocialEngineering', checked)}
+              />
+            </div>
+          </div>
+
+
+          <RegistryFields
+            keys={['agentBruteForceMaxWordlistAttempts', 'agentBruteforceSpeed', 'agentLlmParseMaxRetries', 'fireteamConfirmationTimeoutSec']}
+            data={data}
+            updateField={updateField}
+            title="Advanced"
+            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
+          />
         </div>
       )}
     </div>

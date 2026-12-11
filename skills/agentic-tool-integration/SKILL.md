@@ -47,10 +47,25 @@ new attack *skill* (not a tool), use `builtin-agent-skill`.
   100-char minimum in [agentic/tests/test_tool_registry_completeness.py](../../agentic/tests/test_tool_registry_completeness.py),
   which fails on any unregistered or stub entry.
 - **NEVER forget the dispatch branch for a non-MCP / API tool.**
-  `PhaseAwareToolExecutor.execute()` at [agentic/tools.py:2070](../../agentic/tools.py#L2070)
+  `PhaseAwareToolExecutor.execute()` in [agentic/tools.py](../../agentic/tools.py)
   has hardcoded `if`/`elif` dispatch. A Type D (API) tool or an MCP tool needing
   key injection MUST add an `elif`; without it the tool is registered but never
   dispatched. MCP tools with no key injection go through the `else` branch automatically.
+- **NEVER store a tool's API key on a manager or on `PhaseAwareToolExecutor`.** Both
+  are built once and shared by every run of every owner, so a stored key is spent by
+  the next run of anyone (RBAC T17). Read it per call from the run's own settings:
+  `_call_key('<tool>')` / `run_key_rotator()` over `run_user_settings()` in
+  [agentic/tools.py](../../agentic/tools.py); `_apply_project_settings()` writes no
+  credential. [test_run_credentials_isolation.py](../../agentic/tests/test_run_credentials_isolation.py)
+  fails a manager that takes or holds a key.
+- **NEVER reach a Kali tool except through the person's sandbox.** Each person has their
+  own Kali sandbox, and `PhaseAwareToolExecutor.execute()` routes a tool to it only when
+  its name is in `SYSTEM_MCP_TOOL_NAMES` ([agentic/tools.py](../../agentic/tools.py)): the
+  person is the run's actor (`sandbox_router.sandbox_user()`), never the project's owner,
+  and the call goes to that person's instance through
+  [agentic/sandbox_router.py](../../agentic/sandbox_router.py). A system tool missing from
+  the set falls to the shared tool table, which holds user MCP servers only, and is "not
+  found". Never dial a fixed `kali-sandbox` address: none exists.
 - **NEVER edit `execute_tool_node.py` without mirroring it in `execute_plan_node.py`.**
   [execute_tool_node.py](../../agentic/orchestrator_helpers/nodes/execute_tool_node.py)
   (single tool) and [execute_plan_node.py](../../agentic/orchestrator_helpers/nodes/execute_plan_node.py)
@@ -62,11 +77,20 @@ new attack *skill* (not a tool), use `builtin-agent-skill`.
   need a jsonb `UPDATE` or the agent never sees the tool there. See
   `project-settings-cascade`.
 - **ALWAYS add the tool to `TOOL_PHASE_MAP`** in [agentic/project_settings.py](../../agentic/project_settings.py).
-  If it sends attack traffic: also add it to `DANGEROUS_TOOLS` (frozenset,
-  [project_settings.py:22](../../agentic/project_settings.py#L22)), a per-tool
-  section in [agentic/prompts/stealth_rules.py](../../agentic/prompts/stealth_rules.py),
-  and the right list in `CATEGORY_TOOL_MAP` (`_check_roe_blocked`,
-  [execute_plan_node.py:47](../../agentic/orchestrator_helpers/nodes/execute_plan_node.py#L47)).
+  If it sends attack traffic: also add it to `DANGEROUS_TOOLS` (a frozenset in
+  the same file), a per-tool section in
+  [agentic/prompts/stealth_rules.py](../../agentic/prompts/stealth_rules.py), and
+  the right list in `CATEGORY_TOOL_MAP` in
+  [agentic/orchestrator_helpers/roe_gate.py](../../agentic/orchestrator_helpers/roe_gate.py);
+  a discovery/scanning tool also goes in `RECON_DISCOVERY_TOOLS` there, so the
+  recon budget can refuse it.
+- **NEVER add a RoE or budget check to one executor node.** `roe_gate.check_tool_call`
+  is the one pre-dispatch gate (the Rules of Engagement, then the recon budget),
+  and every executor path asks it: the single tool, the plan wave, and every
+  fireteam member, which reuses those two nodes. A rule on one path only is no
+  rule. [agentic/tests/test_roe_gate.py](../../agentic/tests/test_roe_gate.py)
+  fails when a path stops asking, or when a name in either list is not a
+  `TOOL_REGISTRY` key (a misspelt name refuses nothing).
 
 ---
 
@@ -75,9 +99,9 @@ new attack *skill* (not a tool), use `builtin-agent-skill`.
 | Type | Use when | Core files beyond the registry |
 | --- | --- | --- |
 | **A** kali_shell | tool is in Kali, 300s timeout OK, no parsing | Dockerfile + `kali_shell` description only (no registry entry) |
-| **B** MCP tool on existing server | CLI tool, custom timeout/parsing, fire-and-forget | `@mcp.tool()` in an existing `mcp/servers/*.py` (auto-discovered) |
-| **C** new MCP server | stateful/interactive, own port | new `mcp/servers/*_server.py` + `SERVERS` in [run_servers.py](../../mcp/servers/run_servers.py) + URL in `MCPToolsManager` |
-| **D** API/HTTP tool | external API, key-gated | `ToolManager` class + `elif` dispatch in `tools.py` + orchestrator key hot-reload |
+| **B** MCP tool on existing server | CLI tool, custom timeout/parsing, fire-and-forget | `@mcp.tool()` in an existing `mcp/servers/*.py` (auto-discovered) + its name in `SYSTEM_MCP_TOOL_NAMES` in `tools.py` |
+| **C** new MCP server | stateful/interactive, own port | new `mcp/servers/*_server.py` + `SERVERS` in [run_servers.py](../../mcp/servers/run_servers.py) + a `_SYSTEM_SERVERS` row (id, name, description, read timeout) in [tools.py](../../agentic/tools.py), which `_build_system_mcp_servers(host, token)` turns into that person's server on each sandbox instance + its `id` and port in `PORTS` (the port also in `CONTAINER_ENV_FIXED` and, to gate readiness, `HEALTH_PROBE_PORTS` and that tuple's pin in `tests/test_sandbox_contract.py`) in the two Python contract copies ([agentic/sandbox_contract.py](../../agentic/sandbox_contract.py) and its byte-identical twin in `recon_orchestrator/`), plus the `id` in `SandboxPorts` in [contract.ts](../../webapp/src/lib/sandbox/contract.ts), which no test compares: the URL is `http://<instance host>:<PORTS[id]>/sse`. A variable added to `CONTAINER_ENV_FIXED` drains running sandboxes at the next orchestrator start; changing or renaming one removes them, ending live sessions |
+| **D** API/HTTP tool | external API, key-gated | keyless `ToolManager` class built in `_setup_tools()` ([orchestrator.py](../../agentic/orchestrator.py)) + `_SEARCH_KEY_FIELDS` entry + `elif` dispatch in `tools.py`; the key is read per call |
 
 Naming is uniform across every layer: MCP fn / registry key / phase-map key =
 `execute_<tool>`; Prisma field `camelCase`; Python setting `SCREAMING_SNAKE`; DB

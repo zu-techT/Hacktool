@@ -11,6 +11,8 @@ _STREAMING_TRANSIENT_FIELDS = (
     "_decision",
     "_completed_step",
     "_current_step",
+    "_skill_workflow",
+    "_report_generated",
 )
 
 
@@ -30,15 +32,34 @@ def clear_stale_streaming_state(update: dict) -> dict:
     }
 
 
-def detect_generated_file(step: dict) -> dict | None:
-    """Detect if a tool execution created a downloadable file in /tmp/.
+# An absolute path as a shell command or a tool's output names it: up to the next
+# blank, quote, shell operator or `$` (an unexpanded variable names no file).
+_ABS_PATH = r'(/[^\s;"\'|&<>`$]+)'
 
-    Checks both tool_args (for explicit -o /tmp/... flags) and
-    tool_output (for file listing output confirming creation).
 
-    Returns:
-        dict with file metadata or None if no file detected.
+def _project_files(pattern: str, text: str, project_id: str):
+    """The paths `pattern` finds in `text` that name a file of the run's project
+    workspace, in order; a path elsewhere (the sandbox's /tmp, another
+    project's workspace, a `..` segment, a directory) is skipped."""
+    from workspace_fs import sandbox_workspace_relative
+
+    for m in re.finditer(pattern, text):
+        path = m.group(1).rstrip(".,)")
+        if sandbox_workspace_relative(project_id, path) is not None:
+            yield path
+
+
+def detect_generated_file(step: dict, project_id: str | None) -> dict | None:
+    """The download card for a file this step wrote into the run's project
+    workspace (`/workspace/<projectId>/...`), or None.
+
+    The webapp downloads a card's file from that project's workspace only, for a
+    person who may read the project, so a file anywhere else (the sandbox's /tmp,
+    shared by every member) gets no card. Checks the command (an explicit `-o` or
+    `cp` target, confirmed by the output) and the output ("Saved as/to <path>").
     """
+    if not project_id:
+        return None
     tool_args = step.get("tool_args", {})
     output = (step.get("tool_output") or "") + (step.get("output_analysis") or "")
     command = ""
@@ -48,44 +69,25 @@ def detect_generated_file(step: dict) -> dict | None:
     elif isinstance(tool_args, str):
         command = tool_args
 
-    # Pattern 1: msfvenom -o /tmp/filename
-    m = re.search(r'-o\s+(/tmp/[^\s;"\']+)', command)
-    if m:
-        filepath = m.group(1)
-        filename = os.path.basename(filepath)
-        # Verify file mentioned in output (success indicator)
-        if filename in output and "[ERROR]" not in output[:200]:
-            return {
-                "filepath": filepath,
-                "filename": filename,
-                "source": "msfvenom",
-                "description": f"Generated payload: {filename}",
-            }
-
-    # Pattern 2: cp ... /tmp/filename (from fileformat module copy)
-    m = re.search(r'cp\s+\S+\s+(/tmp/[^\s;"\']+)', command)
-    if m:
-        filepath = m.group(1)
-        filename = os.path.basename(filepath)
-        if filename in output and "[ERROR]" not in output[:200]:
-            return {
-                "filepath": filepath,
-                "filename": filename,
-                "source": "fileformat",
-                "description": f"Generated document: {filename}",
-            }
-
-    # Pattern 3: Output mentions a file was saved to /tmp/
-    m = re.search(r'[Ss]aved\s+(?:as\s+|to\s+)?(/tmp/[^\s"\']+)', output)
-    if m:
-        filepath = m.group(1)
+    def card(filepath: str, source: str, what: str) -> dict:
         filename = os.path.basename(filepath)
         return {
             "filepath": filepath,
             "filename": filename,
-            "source": "tool_output",
-            "description": f"Generated file: {filename}",
+            "source": source,
+            "description": f"{what}: {filename}",
+            "projectId": project_id,
         }
+
+    succeeded = "[ERROR]" not in output[:200]
+    for pattern, source, what in ((r'-o\s+' + _ABS_PATH, "msfvenom", "Generated payload"),
+                                  (r'cp\s+\S+\s+' + _ABS_PATH, "fileformat", "Generated document")):
+        for filepath in _project_files(pattern, command, project_id):
+            if succeeded and os.path.basename(filepath) in output:
+                return card(filepath, source, what)
+
+    for filepath in _project_files(r'[Ss]aved\s+(?:(?:as|to):?\s+)?' + _ABS_PATH, output, project_id):
+        return card(filepath, "tool_output", "Generated file")
 
     return None
 
@@ -112,12 +114,14 @@ async def emit_streaming_events(state: dict, callback) -> None:
     is re-created from checkpoint on resume and loses in-memory markers).
     """
     try:
-        # Phase update (includes attack_path_type for dynamic routing display)
+        # Phase update (includes attack_path_type for dynamic routing display, and
+        # which built-in playbook version the last think turn actually rendered)
         if "current_phase" in state:
             await callback.on_phase_update(
                 state.get("current_phase", "informational"),
                 state.get("current_iteration", 0),
-                state.get("attack_path_type", "")
+                state.get("attack_path_type", ""),
+                skill_workflow=state.get("_skill_workflow"),
             )
 
         # Todo list update
@@ -214,9 +218,10 @@ async def emit_streaming_events(state: dict, callback) -> None:
                     "recommended_next_steps": cstep.get("recommended_next_steps", []),
                 })
 
-                # Detect file creation in tool output and notify frontend
                 if cstep.get("tool_name") in ("kali_shell", "execute_code", "metasploit_console"):
-                    file_info = detect_generated_file(cstep)
+                    from agent_context import current_project_id
+                    file_info = detect_generated_file(
+                        cstep, state.get("project_id") or current_project_id.get())
                     if file_info:
                         await callback.on_file_ready(file_info)
 
@@ -288,12 +293,32 @@ async def emit_streaming_events(state: dict, callback) -> None:
                 await callback.on_tool_output_chunk(
                     step.get("tool_name", "unknown"),
                     step["tool_output"],
-                    is_final=True
+                    is_final=True,
+                    step_id=step.get("step_id"),
                 )
                 callback._emitted_tool_output_ids.add(output_id)
 
-            # NOTE: tool_complete for current step will be emitted via _completed_step
-            # in the NEXT think iteration
+            # tool_complete for the current step is emitted via _completed_step
+            # in the NEXT think iteration, after the LLM has analysed the output.
+            # Say now that the tool itself returned (tool_output is None until
+            # execute_tool_node fills it, "" for an empty result), so the card
+            # stops counting at the real duration instead of looking hung for
+            # the whole next turn. Callbacks without the event skip it; the set
+            # check also skips auto-attribute mocks that would not be awaitable.
+            on_finished = getattr(callback, "on_tool_finished", None)
+            finished_ids = getattr(callback, "_emitted_tool_finished_ids", None)
+            if (on_finished is not None and isinstance(finished_ids, set)
+                    and step.get("tool_name") and step.get("tool_name") != "tool_rejection"
+                    and step.get("tool_output") is not None):
+                finished_id = f"tf|{step.get('step_id') or output_id}"
+                if finished_id not in finished_ids:
+                    await on_finished(
+                        step["tool_name"],
+                        bool(step.get("success")),
+                        duration_ms=step.get("duration_ms"),
+                        step_id=step.get("step_id"),
+                    )
+                    finished_ids.add(finished_id)
 
         # 4. Tool confirmation request — AFTER tool_complete and thinking
         #    Dedup via callback. Skip when tool_confirmation_response is already set

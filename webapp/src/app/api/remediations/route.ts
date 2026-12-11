@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { internalError } from '@/lib/routeErrors'
 import prisma from '@/lib/prisma'
 import { isInternalRequest } from '@/lib/session'
-import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
+
+const SORTABLE_FIELDS = new Set(['priority', 'severity', 'createdAt', 'updatedAt'])
 
 // GET /api/remediations?projectId=X - List remediations for project.
-// Cypherfix reads/writes remediations with X-Internal-Key (carve-out); browser
-// callers may only reach a project they (effectively) own.
+// Cypherfix reads/writes remediations with X-Internal-Key (carve-out); a browser
+// caller needs remediation:read on the project, which a share at Read reaches.
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url)
@@ -19,16 +22,23 @@ export async function GET(request: NextRequest) {
     }
 
     if (!isInternalRequest(request)) {
-      const eff = await requireEffectiveUser()
-      if (eff instanceof NextResponse) return eff
-      const access = await requireProjectAccess(eff, projectId)
-      if (access instanceof NextResponse) return access
+      const auth = await requirePermission(request, 'remediation:read', { projectId })
+      if (auth instanceof NextResponse) return auth
     }
 
     const status = searchParams.get('status')
     const severity = searchParams.get('severity')
-    const sort = searchParams.get('sort') || 'priority'
-    const order = (searchParams.get('order') || 'asc') as 'asc' | 'desc'
+    // `sort` went straight into orderBy, so any column name in the query string
+    // became an ordering key - including ones a caller can use to probe values.
+    const requestedSort = searchParams.get('sort') || 'priority'
+    if (!SORTABLE_FIELDS.has(requestedSort)) {
+      return NextResponse.json(
+        { error: `Cannot sort by: ${requestedSort}` },
+        { status: 400 }
+      )
+    }
+    const sort = requestedSort
+    const order = (searchParams.get('order') === 'desc' ? 'desc' : 'asc') as 'asc' | 'desc'
 
     const where: Record<string, unknown> = { projectId }
     if (status) where.status = status
@@ -41,11 +51,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(remediations)
   } catch (error) {
-    console.error('Failed to fetch remediations:', error)
-    return NextResponse.json(
-      { error: 'Failed to fetch remediations' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to fetch remediations')
   }
 }
 
@@ -63,10 +69,8 @@ export async function POST(request: NextRequest) {
     }
 
     if (!isInternalRequest(request)) {
-      const eff = await requireEffectiveUser()
-      if (eff instanceof NextResponse) return eff
-      const access = await requireProjectAccess(eff, projectId)
-      if (access instanceof NextResponse) return access
+      const auth = await requirePermission(request, 'remediation:write', { projectId })
+      if (auth instanceof NextResponse) return auth
     }
 
     const remediation = await prisma.remediation.create({
@@ -75,10 +79,6 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(remediation, { status: 201 })
   } catch (error) {
-    console.error('Failed to create remediation:', error)
-    return NextResponse.json(
-      { error: 'Failed to create remediation' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to create remediation')
   }
 }

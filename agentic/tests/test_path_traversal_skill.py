@@ -651,11 +651,15 @@ class TestToolRegistry(unittest.TestCase):
         kali_desc = TOOL_REGISTRY["kali_shell"]["description"]
         self.assertIn("interactsh", kali_desc.lower())
 
-    def test_seclists_path_in_kali_shell_description(self):
-        """Step 7 references the SecLists raft-medium-directories wordlist."""
+    def test_wordlist_catalog_named_in_kali_shell_description(self):
+        """The skill's ffuf steps name catalog lists; kali_shell points to the catalog tool
+        instead of hardcoding paths (plan 10.2), and the skill names the list's catalog link."""
         from prompts.tool_registry import TOOL_REGISTRY
+        from prompts import path_traversal_prompts
         kali_desc = TOOL_REGISTRY["kali_shell"]["description"]
-        self.assertIn("seclists", kali_desc.lower())
+        self.assertIn("`wordlists` tool", kali_desc)
+        self.assertIn("/opt/wordlists/web/dirs/sl-raft-medium-directories.txt",
+                      path_traversal_prompts.PATH_TRAVERSAL_TOOLS)
 
 
 # ===========================================================================
@@ -816,21 +820,21 @@ class TestCrossFileNamingConsistency(unittest.TestCase):
         parts = s.replace('PATH_TRAVERSAL_', '').lower().split('_')
         return 'pathTraversal' + ''.join(w.capitalize() for w in parts)
 
-    def test_six_prisma_columns(self):
+    def test_eight_prisma_columns(self):
+        # Six tunables plus the two route exposure switches.
         prisma_fields = re.findall(
             r'(pathTraversal[A-Za-z]+)\s+\S+.*?@map\("(path_traversal_[a-z_]+)"\)',
             self.prisma)
-        self.assertEqual(len(prisma_fields), 6,
-                          f'expected 6 prisma columns, got {len(prisma_fields)}')
+        self.assertEqual(len(prisma_fields), 8,
+                          f'expected 8 prisma columns, got {len(prisma_fields)}')
 
     def test_python_settings_camel_round_trip(self):
-        """Every fetch_agent_settings mapping turns SCREAMING_SNAKE -> camelCase
+        """Every AGENT_SETTING_COLUMNS entry turns SCREAMING_SNAKE -> camelCase
         in the conventional way. A typo here would silently fall back to the
         default and the operator's saved value would never reach the agent."""
         mappings = re.findall(
-            r"settings\['(PATH_TRAVERSAL_[A-Z_]+)'\]\s*=\s*project\.get\('([a-zA-Z]+)'",
-            self.py)
-        self.assertEqual(len(mappings), 6, f'expected 6 mappings, got {len(mappings)}')
+            r"'(PATH_TRAVERSAL_[A-Z_]+)':\s*'([a-zA-Z]+)',", self.py)
+        self.assertEqual(len(mappings), 8, f'expected 8 mappings, got {len(mappings)}')
         for snake, camel in mappings:
             self.assertEqual(camel, self._snake_to_camel(snake),
                               f'{snake} maps to {camel} (expected {self._snake_to_camel(snake)})')
@@ -840,7 +844,7 @@ class TestCrossFileNamingConsistency(unittest.TestCase):
             r'(pathTraversal[A-Za-z]+)\s+\S+.*?@map\("path_traversal_[a-z_]+"\)',
             self.prisma))
         py_camels = set(re.findall(
-            r"project\.get\('(pathTraversal[A-Za-z]+)'", self.py))
+            r"'PATH_TRAVERSAL_[A-Z_]+':\s*'(pathTraversal[A-Za-z]+)',", self.py))
         self.assertEqual(prisma_camels, py_camels,
                           f'prisma-only={prisma_camels - py_camels}, '
                           f'python-only={py_camels - prisma_camels}')

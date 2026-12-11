@@ -1,7 +1,8 @@
 'use client'
 
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { RedZoneTableShell } from './RedZoneTableShell'
+import { useRedZoneRoute } from './useRedZoneTable'
 import { useRedZoneFilters } from './useRedZoneFilters'
 import type { RedZoneExportConfig } from './exportCsv'
 import {
@@ -15,9 +16,11 @@ import {
   UpdatedAtTh,
   useUpdatedAtSort,
 } from './updatedAt'
+import { NODE_ID_HEADER, NODE_ID_KEY, NodeIdCell, NodeIdTh } from './nodeId'
+import { MuteNodeButton } from '../MuteNode'
 import rowStyles from './RedZoneTableRow.module.css'
 
-type CellKind = 'url' | 'mono' | 'text' | 'bool' | 'num' | 'list' | 'sev' | 'date'
+type CellKind = 'url' | 'mono' | 'text' | 'bool' | 'num' | 'list' | 'sev' | 'date' | 'nodeId' | 'declared'
 
 /**
  * Appended to every sheet at render time rather than written into each of the
@@ -26,8 +29,25 @@ type CellKind = 'url' | 'mono' | 'text' | 'bool' | 'num' | 'list' | 'sev' | 'dat
  */
 const UPDATED_AT_CELL: ColumnDef = { key: UPDATED_AT_KEY, header: UPDATED_AT_HEADER, kind: 'date' }
 
+/** Prepended the same way, so it is the leftmost column on every sheet. */
+const NODE_ID_CELL: ColumnDef = { key: NODE_ID_KEY, header: NODE_ID_HEADER, kind: 'nodeId' }
+
 interface ColumnDef { key: string; header: string; kind: CellKind; max?: number }
-interface SheetDef { key: string; label: string; columns: ColumnDef[]; empty: string }
+/**
+ * The one graph node each of a sheet's rows stands for, for the Mute column.
+ * Absent on a sheet whose rows aggregate several nodes: there is no one node to
+ * mute there.
+ */
+interface SheetNode {
+  label: string
+  /** Row field naming the node in the mute confirm. */
+  nameKey: string
+  /** Row field carrying the finding's stored id, when the route projects it. */
+  idKey?: string
+}
+interface SheetDef {
+  key: string; label: string; columns: ColumnDef[]; empty: string; node?: SheetNode
+}
 
 interface MultiSheetProps {
   projectId: string | null
@@ -47,38 +67,24 @@ function renderCell(kind: CellKind, value: unknown, max?: number) {
     case 'list': return <ListCell items={(value as string[]) || []} max={max ?? 4} />
     case 'sev': return <SeverityBadge severity={normalizeSeverity(value as string)} />
     case 'date': return <UpdatedAtCell value={value} />
+    case 'nodeId': return <NodeIdCell value={value} />
+    // Known only from an API specification: documented, not observed.
+    case 'declared': return value === true
+      ? <span className={rowStyles.declaredBadge} title="Known only from an API specification: documented, not observed">Declared</span>
+      : <span>-</span>
     default: return <Truncated text={value == null ? '' : String(value)} max={max ?? 200} />
   }
 }
 
 const MultiSheetTable = memo(function MultiSheetTable({ projectId, slug, title, sheets, initialSheet }: MultiSheetProps) {
-  const [data, setData] = useState<{ sheets: Record<string, unknown[]> } | null>(null)
-  const [isLoading, setIsLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const { data, isLoading, error, refetch } = useRedZoneRoute<{ sheets: Record<string, unknown[]> }>(slug, projectId)
   const [active, setActive] = useState(
     sheets.some(s => s.key === initialSheet) ? (initialSheet as string) : sheets[0].key,
   )
   const [search, setSearch] = useState('')
 
-  const fetchData = useMemo(() => async () => {
-    if (!projectId) { setData(null); return }
-    setIsLoading(true); setError(null)
-    try {
-      const res = await fetch(`/api/analytics/redzone/${slug}?projectId=${encodeURIComponent(projectId)}`)
-      if (!res.ok) {
-        const b = await res.json().catch(() => ({ error: `HTTP ${res.status}` }))
-        throw new Error(b.error || `HTTP ${res.status}`)
-      }
-      setData(await res.json())
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load')
-    } finally { setIsLoading(false) }
-  }, [projectId, slug])
-
-  useEffect(() => { fetchData() }, [fetchData])
-
   const sheet = sheets.find(s => s.key === active) ?? sheets[0]
-  const columns = useMemo(() => [...sheet.columns, UPDATED_AT_CELL], [sheet])
+  const columns = useMemo(() => [NODE_ID_CELL, ...sheet.columns, UPDATED_AT_CELL], [sheet])
   const allRows = useMemo(() => (data?.sheets?.[sheet.key] as Record<string, unknown>[]) ?? [], [data, sheet.key])
   const searched = useMemo(() => filterRowsByText(allRows, search), [allRows, search])
   // Each sheet has its own columns, so it filters - and remembers its filters -
@@ -111,7 +117,7 @@ const MultiSheetTable = memo(function MultiSheetTable({ projectId, slug, title, 
       searchPlaceholder={`Search ${sheet.label.toLowerCase()}...`}
       exportConfig={exportConfig}
       filterUi={filterUi}
-      onRefresh={fetchData}
+      onRefresh={refetch}
       isLoading={isLoading}
       error={error}
       rowCount={allRows.length}
@@ -146,14 +152,27 @@ const MultiSheetTable = memo(function MultiSheetTable({ projectId, slug, title, 
             {columns.map(c => (
               c.key === UPDATED_AT_KEY
                 ? <UpdatedAtTh key={c.key} dir={sortDir} onToggle={toggleSort} />
-                : <th key={c.key}>{c.header}</th>
+                : c.key === NODE_ID_KEY
+                  ? <NodeIdTh key={c.key} />
+                  : <th key={c.key}>{c.header}</th>
             ))}
+            <th />
           </tr>
         </thead>
         <tbody>
           {sortedRows.map((r, i) => (
             <tr key={i}>
               {columns.map(c => <td key={c.key}>{renderCell(c.kind, r[c.key], c.max)}</td>)}
+              <td>
+                {sheet.node && (
+                  <MuteNodeButton
+                    name={String(r[sheet.node.nameKey] ?? '')}
+                    graphId={r[NODE_ID_KEY]}
+                    nodeId={sheet.node.idKey ? (r[sheet.node.idKey] as string | null) : null}
+                    label={sheet.node.label}
+                  />
+                )}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -165,6 +184,7 @@ const MultiSheetTable = memo(function MultiSheetTable({ projectId, slug, title, 
 // --------------------------------------------------------------------------- //
 const AI_SURFACE_SHEETS: SheetDef[] = [
   { key: 'llmEndpoints', label: 'LLM Endpoints',
+    node: { label: 'Endpoint', nameKey: 'path' },
     empty: 'No AI/LLM endpoints detected. Run a scan with AI Surface Recon enabled.',
     columns: [
       { key: 'baseUrl', header: 'Base URL', kind: 'url' },
@@ -178,8 +198,10 @@ const AI_SURFACE_SHEETS: SheetDef[] = [
       { key: 'ragIngest', header: 'RAG', kind: 'bool' },
       { key: 'framework', header: 'Framework', kind: 'text' },
       { key: 'source', header: 'Source', kind: 'text' },
+      { key: 'declaredOnly', header: 'Declared', kind: 'declared' },
     ] },
   { key: 'mcpServers', label: 'MCP Servers',
+    node: { label: 'Endpoint', nameKey: 'path' },
     empty: 'No MCP servers detected.',
     columns: [
       { key: 'baseUrl', header: 'Base URL', kind: 'url' },
@@ -195,6 +217,7 @@ const AI_SURFACE_SHEETS: SheetDef[] = [
       { key: 'toolsHash', header: 'Tools Hash', kind: 'mono', max: 16 },
     ] },
   { key: 'technologies', label: 'AI Technologies',
+    node: { label: 'Technology', nameKey: 'name' },
     empty: 'No AI technologies fingerprinted.',
     columns: [
       { key: 'name', header: 'Name', kind: 'text' },
@@ -204,6 +227,7 @@ const AI_SURFACE_SHEETS: SheetDef[] = [
       { key: 'attachedTo', header: 'Attached', kind: 'num' },
     ] },
   { key: 'vectorDbs', label: 'Vector DBs',
+    node: { label: 'Technology', nameKey: 'name' },
     empty: 'No vector databases confirmed.',
     columns: [
       { key: 'name', header: 'Name', kind: 'text' },
@@ -223,6 +247,7 @@ const AI_SURFACE_SHEETS: SheetDef[] = [
 
 const AI_RISK_SHEETS: SheetDef[] = [
   { key: 'findings', label: 'MCP Tool Poisoning',
+    node: { label: 'Vulnerability', nameKey: 'name', idKey: 'findingId' },
     empty: 'No MCP tool-poisoning findings. Good - or MCP analysis was disabled.',
     columns: [
       { key: 'severity', header: 'Severity', kind: 'sev' },
@@ -235,6 +260,7 @@ const AI_RISK_SHEETS: SheetDef[] = [
       { key: 'endpointPath', header: 'Path', kind: 'mono' },
     ] },
   { key: 'injectableParams', label: 'Injectable Params',
+    node: { label: 'Parameter', nameKey: 'name' },
     empty: 'No prompt-injectable parameters flagged.',
     columns: [
       { key: 'name', header: 'Parameter', kind: 'text' },
@@ -242,16 +268,20 @@ const AI_RISK_SHEETS: SheetDef[] = [
       { key: 'baseUrl', header: 'Base URL', kind: 'url' },
       { key: 'toolArgPath', header: 'Tool Arg Path', kind: 'mono' },
       { key: 'position', header: 'Position', kind: 'text' },
+      { key: 'declaredOnly', header: 'Declared', kind: 'declared' },
     ] },
   { key: 'ragPoints', label: 'RAG Ingestion',
+    node: { label: 'Endpoint', nameKey: 'path' },
     empty: 'No RAG ingestion endpoints flagged.',
     columns: [
       { key: 'baseUrl', header: 'Base URL', kind: 'url' },
       { key: 'path', header: 'Path', kind: 'mono' },
       { key: 'method', header: 'Method', kind: 'text' },
       { key: 'interfaceType', header: 'Interface', kind: 'text' },
+      { key: 'declaredOnly', header: 'Declared', kind: 'declared' },
     ] },
   { key: 'exposedRuntimes', label: 'Exposed Runtimes',
+    node: { label: 'Technology', nameKey: 'name' },
     empty: 'No exposed AI runtimes or gateways.',
     columns: [
       { key: 'name', header: 'Name', kind: 'text' },
@@ -260,6 +290,7 @@ const AI_RISK_SHEETS: SheetDef[] = [
       { key: 'exposedOn', header: 'Exposed On', kind: 'list' },
     ] },
   { key: 'unauthenticatedMcp', label: 'Unauthenticated MCP',
+    node: { label: 'Endpoint', nameKey: 'path' },
     empty: 'No unauthenticated MCP servers.',
     columns: [
       { key: 'baseUrl', header: 'Base URL', kind: 'url' },

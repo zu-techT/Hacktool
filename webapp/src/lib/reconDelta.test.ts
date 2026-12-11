@@ -16,6 +16,7 @@ import {
   IDENTITY_KEYS,
   VOLATILE_PROPERTIES,
 } from './reconDelta'
+import { COVERAGE_STAMP_PROPERTIES } from './coverageStamps'
 import type { FormattedGraphData, FormattedNode } from '@/app/api/graph/format'
 
 const node = (
@@ -173,6 +174,64 @@ describe('computeReconDelta', () => {
     expect(VOLATILE_PROPERTIES.has('last_seen')).toBe(true)
   })
 
+  test("an IP's ownership tag tracks target state, so a real change shows (plan 11.3)", () => {
+    // The lists are written sorted by recon, so the same state compares equal.
+    const props = { address: '198.51.100.20', ownership: 'unknown', current_dns_names: 1,
+      ownership_reasons: ['default certificate covers no target domain', 'no CDN or edge signal'],
+      default_cert_names: ['a.example.com', 'b.example.com'] }
+    for (const p of ['ownership', 'ownership_reasons', 'default_cert_names', 'current_dns_names']) {
+      expect(VOLATILE_PROPERTIES.has(p)).toBe(false)
+    }
+    const a = graph([node('1', 'IP', props)])
+    expect(computeReconDelta(a, graph([node('2', 'IP', { ...props })])).totals)
+      .toMatchObject({ changed: 0, stable: 1 })
+    const moved = graph([node('3', 'IP', { ...props, ownership: 'shared_edge', current_dns_names: 0 })])
+    expect(computeReconDelta(a, moved).totals).toMatchObject({ changed: 1 })
+  })
+
+  test('a BaseURL coverage stamp never registers as a change (plan 09.1)', () => {
+    // Every run restamps every host it looked at; the target did not change.
+    for (const p of COVERAGE_STAMP_PROPERTIES) expect(VOLATILE_PROPERTIES.has(p)).toBe(true)
+    const a = graph([node('1', 'BaseURL', { url: 'https://app.example.com', js_recon_status: 'complete',
+      js_recon_inputs: 4, js_recon_outputs: 0, js_recon_at: 'monday' })])
+    const b = graph([node('2', 'BaseURL', { url: 'https://app.example.com', js_recon_status: 'partial',
+      js_recon_inputs: 2, js_recon_outputs: 1, js_recon_reason: 'file cap', js_recon_at: 'tuesday',
+      nuclei_status: 'complete' })])
+    expect(computeReconDelta(a, b).totals).toMatchObject({ changed: 0, stable: 1 })
+  })
+
+  test("Jev's assessment of a serialized candidate never registers as a change", () => {
+    // Switching Jev off between scans drops the fields; a score drifts between
+    // scans of an unchanged blob. The candidate's own format still counts.
+    const base = { source: 'serialized_scan', matched_at: 'https://x.tld/api', deser_location: 'data',
+                   deser_format: 'native_java' }
+    const jev = { deser_jev_format: 'native_java', deser_jev_format_confidence: 99,
+                  deser_jev_exploitability: 80, deser_jev_source: 'jev_classifier' }
+    const withJev = graph([node('1', 'Vulnerability', { ...base, ...jev })])
+    const withoutJev = graph([node('2', 'Vulnerability', base)])
+    const drifted = graph([node('3', 'Vulnerability', { ...base, ...jev, deser_jev_exploitability: 64 })])
+    expect(computeReconDelta(withJev, withoutJev).totals).toMatchObject({ changed: 0, stable: 1 })
+    expect(computeReconDelta(withJev, drifted).totals).toMatchObject({ changed: 0, stable: 1 })
+    const reformatted = graph([node('4', 'Vulnerability', { ...base, deser_format: 'jackson_json' })])
+    expect(computeReconDelta(withoutJev, reformatted).totals.stable).toBe(0)
+  })
+
+  test('a hostname recorded on a target IP changes only when its evidence does', () => {
+    // Every IP-mode run re-evaluates every recorded name and stamps the time;
+    // the same names with the same reasons are no change, a new reason is one.
+    const recorded = { domain: 'web.example.com', sources: ['ptr'], ips_seen: ['203.0.113.10'],
+                       ip_hostname_reason: 'record_only', ip_hostname_org: 'example.com' }
+    const run1 = graph([node('1', 'ExternalDomain', { ...recorded, ip_hostname_evaluated_at: 'monday' })])
+    const run2 = graph([node('2', 'ExternalDomain', { ...recorded, ip_hostname_evaluated_at: 'tuesday' })])
+    expect(VOLATILE_PROPERTIES.has('ip_hostname_evaluated_at')).toBe(true)
+    expect(computeReconDelta(run1, run2).totals).toMatchObject({ changed: 0, stable: 1 })
+    const refused = graph([node('3', 'ExternalDomain', {
+      ...recorded, ip_hostname_reason: 'roe_excluded', ip_hostname_evaluated_at: 'wednesday' })])
+    const d = computeReconDelta(run2, refused)
+    expect(d.totals).toMatchObject({ changed: 1, stable: 0 })
+    expect(VOLATILE_PROPERTIES.has('ip_hostname_reason')).toBe(false)
+  })
+
   test('an empty base means everything is new (first comparison)', () => {
     const d = computeReconDelta(graph([]), after)
     expect(d.totals.added).toBe(7)
@@ -192,6 +251,48 @@ describe('computeReconDelta', () => {
     ])
     const d = computeReconDelta(dup, dup)
     expect(d.totals).toMatchObject({ fromNodes: 1, toNodes: 1, added: 0, removed: 0 })
+  })
+})
+
+describe('the Node ID a delta row carries', () => {
+  // A stored version keeps no internal ids, and its nodes may have been deleted
+  // or recreated since. Only a node on the side read from the LIVE graph has an
+  // id worth showing; everything else must be null, never a guess.
+  const past = graph([
+    node('x1', 'Port', { ip_address: '10.0.0.1', number: 22, protocol: 'tcp' }),
+    node('x2', 'Technology', { name: 'nginx', version: '1.20' }),
+  ])
+  const live = graph([
+    node('y1', 'Port', { ip_address: '10.0.0.1', number: 6379, protocol: 'tcp' }),
+    node('y2', 'Technology', { name: 'nginx', version: '1.25' }),
+  ])
+  const liveIds = new Map([['y1', '101'], ['y2', '102']])
+
+  test('past -> live: added and changed rows name the live node; removed rows cannot', () => {
+    const d = computeReconDelta(past, live, { to: liveIds })
+    expect(d.addedNodes.map(n => n.nodeId)).toEqual(['101'])
+    expect(d.changedNodes.map(n => n.nodeId)).toEqual(['102'])
+    expect(d.removedNodes.map(n => n.nodeId)).toEqual([null])
+  })
+
+  test('live -> past: a removed row is still in the live graph, an added one is not', () => {
+    const d = computeReconDelta(live, past, { from: liveIds })
+    expect(d.removedNodes.map(n => n.nodeId)).toEqual(['101'])
+    // Changed exists on both sides, so the live side names it.
+    expect(d.changedNodes.map(n => n.nodeId)).toEqual(['102'])
+    expect(d.addedNodes.map(n => n.nodeId)).toEqual([null])
+  })
+
+  test('two stored versions name nothing', () => {
+    const d = computeReconDelta(past, live)
+    for (const n of [...d.addedNodes, ...d.removedNodes, ...d.changedNodes]) {
+      expect(n.nodeId).toBeNull()
+    }
+  })
+
+  test('a live node the capture has no id for is null, not undefined', () => {
+    const d = computeReconDelta(past, live, { to: new Map() })
+    expect(d.addedNodes[0].nodeId).toBeNull()
   })
 })
 
@@ -281,5 +382,80 @@ describe('a muted finding is not reported as fixed', () => {
     const delta = computeReconDelta(before, after)
 
     expect(delta.lenses.resolvedVulnerabilities).toHaveLength(1)
+  })
+})
+
+describe('recon coverage (circuit breakers)', () => {
+  const domain = (props: Record<string, unknown>): FormattedNode =>
+    node('d1', 'Domain', { name: 'example.test', ...props }, 'example.test')
+
+  test('is null when no Domain carries a coverage record', () => {
+    const delta = computeReconDelta(graph([]), graph([node('1', 'IP', { address: '10.0.0.1' })]))
+    expect(delta.coverage).toBeNull()
+  })
+
+  test('aggregates distinct sources, skipped hosts and truncation from the newer side', () => {
+    const to = graph([
+      domain({
+        recon_coverage_gaps: JSON.stringify([
+          { source: 'shodan', reason: 'x' },
+          { source: 'nuclei', reason: 'y' },
+        ]),
+        recon_skipped_hosts: ['a.example.test:443', 'b.example.test:443'],
+        recon_nuclei_truncated: true,
+      }),
+    ])
+    const delta = computeReconDelta(graph([]), to)
+    expect(delta.coverage).toEqual({
+      sources: ['nuclei', 'shodan'],
+      skippedHosts: 2,
+      nucleiTruncated: true,
+    })
+  })
+
+  test('a malformed gaps value fails closed (null), never a partial read', () => {
+    const to = graph([domain({ recon_coverage_gaps: '{not json' })])
+    expect(computeReconDelta(graph([]), to).coverage).toBeNull()
+  })
+
+  test('rejects a gap whose source is over 64 chars (untrusted import)', () => {
+    const to = graph([domain({ recon_coverage_gaps: JSON.stringify([{ source: 'x'.repeat(65) }]) })])
+    expect(computeReconDelta(graph([]), to).coverage).toBeNull()
+  })
+
+  test("a removed scan root's gaps and skipped hosts are not this scope's (§4.11.7)", () => {
+    const to = graph([domain({
+      name: 'example.test',
+      recon_coverage_gaps: JSON.stringify([
+        { source: 'shodan', root: 'api.example.test' },
+        { source: 'nuclei', root: 'old.example.test' },
+        { source: 'urlscan' },
+      ]),
+      recon_skipped_hosts: ['x.api.example.test:443', 'y.old.example.test:443'],
+    })])
+    const delta = computeReconDelta(graph([]), to, {}, new Set(['api.example.test']))
+    expect(delta.coverage).toEqual({ sources: ['shodan', 'urlscan'], skippedHosts: 1, nucleiTruncated: false })
+    // With no scope to compare against nothing is dropped.
+    expect(computeReconDelta(graph([]), to).coverage?.sources).toEqual(['nuclei', 'shodan', 'urlscan'])
+  })
+
+  test('the org Domain run stamps never make it read as changed', () => {
+    const before = graph([domain({ scan_timestamp: 't1', port_scan_timestamp: 't1', recon_coverage_roots: ['a'],
+      recon_coverage_run: 'r1', vuln_scan_timestamp: 't1' })])
+    const after = graph([domain({ scan_timestamp: 't2', port_scan_timestamp: 't2', recon_coverage_roots: ['a', 'b'],
+      recon_coverage_run: 'r2', vuln_scan_timestamp: 't2' })])
+    expect(computeReconDelta(before, after).changedNodes).toHaveLength(0)
+  })
+
+  test('the coverage record never makes a Domain read as changed', () => {
+    const before = graph([domain({ recon_coverage_gaps: '[]', recon_coverage_at: '2026-01-01' })])
+    const after = graph([domain({
+      recon_coverage_gaps: JSON.stringify([{ source: 'shodan' }]),
+      recon_coverage_at: '2026-02-02',
+      recon_skipped_hosts: ['a:443'],
+      recon_nuclei_truncated: true,
+    })])
+    const delta = computeReconDelta(before, after)
+    expect(delta.changedNodes).toHaveLength(0)
   })
 })

@@ -3,13 +3,24 @@ Unit tests for WPScan API token integration.
 Validates the full key lifecycle: DB schema, API route, settings UI,
 Tool Matrix, chat drawer, tool cards, executor injection, and orchestrator.
 """
-import pytest
-import re
+import asyncio
 import os
-import ast
+import re
+import sys
 import unittest
+from subprocess import CompletedProcess
+from unittest import mock
 
 BASE_DIR = os.path.join(os.path.dirname(__file__), '..')
+for _extra in (
+    os.path.join(BASE_DIR, 'agentic'),
+    os.path.join(BASE_DIR, 'agentic', 'tests'),
+    os.path.join(BASE_DIR, 'mcp', 'servers'),
+):
+    if _extra not in sys.path:
+        sys.path.insert(0, _extra)
+
+import pytest
 
 
 class TestPrismaSchemaWPScanToken(unittest.TestCase):
@@ -34,10 +45,15 @@ class TestPrismaSchemaWPScanToken(unittest.TestCase):
 
     def test_field_in_tool_keys_section(self):
         """wpscanApiToken must be in the Tool API Keys section (near other keys)."""
+        # Scoped to UserSettings: model InstanceSettings, earlier in the file,
+        # carries its own ngrokAuthtoken.
+        match = re.search(r'^model UserSettings \{\n(.*?)^\}', self.content, re.M | re.S)
+        self.assertIsNotNone(match, 'model UserSettings block not found')
+        block = match.group(1)
         # Should be near driftnetApiKey (the previous key in the list)
-        driftnet_pos = self.content.index('driftnetApiKey')
-        wpscan_pos = self.content.index('wpscanApiToken')
-        ngrok_pos = self.content.index('ngrokAuthtoken')
+        driftnet_pos = block.index('driftnetApiKey')
+        wpscan_pos = block.index('wpscanApiToken')
+        ngrok_pos = block.index('ngrokAuthtoken')
         # wpscan should be between driftnet and ngrok (tunneling section)
         self.assertGreater(wpscan_pos, driftnet_pos)
         self.assertLess(wpscan_pos, ngrok_pos)
@@ -53,8 +69,11 @@ class TestSettingsAPIRoute(unittest.TestCase):
             self.content = f.read()
 
     def test_get_masking(self):
-        """wpscanApiToken must be masked in GET response."""
-        self.assertIn('wpscanApiToken: maskSecret(settings.wpscanApiToken)', self.content)
+        """wpscanApiToken must be masked in GET response (the shared SECRET_FIELDS list)."""
+        match = re.search(r"const SECRET_FIELDS = \[([^\]]+)\]", self.content)
+        self.assertIsNotNone(match)
+        self.assertIn("'wpscanApiToken'", match.group(1))
+        self.assertIn('settings = maskSecrets(settings)', self.content)
 
     def test_put_whitelist(self):
         """wpscanApiToken must be in PUT fields whitelist."""
@@ -85,37 +104,54 @@ class TestSettingsPageUI(unittest.TestCase):
         self.assertIn("wpscanApiToken: ''", self.content)
 
     def test_tool_name_map_has_entry(self):
-        """TOOL_NAME_MAP must map wpscanApiToken to 'wpscan'."""
-        self.assertIn("wpscanApiToken: 'wpscan'", self.content)
+        """The shared rotation list (rotationTools.ts) must map wpscanApiToken to 'wpscan'."""
+        path = os.path.join(BASE_DIR, 'webapp', 'src', 'lib', 'rotationTools.ts')
+        with open(path) as f:
+            rotation = f.read()
+        self.assertIn("{ tool: 'wpscan', field: 'wpscanApiToken'", rotation)
+        self.assertIn("from '@/lib/rotationTools'", self.content)
 
     def test_fetch_settings_has_field(self):
-        """fetchSettings response handler must include wpscanApiToken."""
-        count = self.content.count("wpscanApiToken: data.wpscanApiToken || ''")
-        # Two handlers: initial fetch + save-and-refresh
-        self.assertEqual(count, 2,
-                        f"Expected 2 fetchSettings handlers with wpscanApiToken, found {count}")
+        """The settings answer's mapping must include wpscanApiToken.
+
+        One function maps the answer for both the first read and the read after a save (the save
+        writes its answer into the shared settings query, which the page derives from).
+        """
+        mapping = re.search(r'^function settingsFromAnswer\(.*?^\}', self.content, re.M | re.S)
+        self.assertIsNotNone(mapping, 'settingsFromAnswer not found')
+        self.assertIn("wpscanApiToken: data.wpscanApiToken || ''", mapping.group(0))
+        self.assertIn('settingsFromAnswer(settingsAnswer)', self.content)
+
+    # The page takes each tool key's label, hint and signup link from the credential
+    # catalogue (keyText), which the inline key editors around the app read too.
+    CATALOGUE = os.path.join(BASE_DIR, 'webapp', 'src', 'lib', 'credentialFields.ts')
+
+    def _catalogue(self):
+        with open(self.CATALOGUE) as f:
+            return f.read()
 
     def test_secret_field_exists(self):
         """SecretField for WPScan API Token must exist."""
-        self.assertIn('label="WPScan API Token"', self.content)
+        self.assertIn("{...keyText('wpscanApiToken')}", self.content)
+        self.assertIn("name: 'wpscanApiToken', label: 'WPScan API Token'", self._catalogue())
 
     def test_secret_field_has_signup_url(self):
         """SecretField must link to WPScan registration."""
-        self.assertIn('signupUrl="https://wpscan.com/register"', self.content)
+        self.assertRegex(self._catalogue(), r"name: 'wpscanApiToken'[^}]*signupUrl: 'https://wpscan\.com/register'")
 
     def test_secret_field_has_agent_badge(self):
         """SecretField must have AI Agent badge."""
         # Find the WPScan SecretField block
-        wpscan_start = self.content.index('label="WPScan API Token"')
+        wpscan_start = self.content.index("{...keyText('wpscanApiToken')}")
         wpscan_end = self.content.index('/>', wpscan_start)
         wpscan_block = self.content[wpscan_start:wpscan_end]
         self.assertIn("badges={['AI Agent']}", wpscan_block)
 
     def test_secret_field_position(self):
         """WPScan SecretField should appear after SerpAPI and before NVD."""
-        serp_pos = self.content.index('label="SerpAPI Key"')
-        wpscan_pos = self.content.index('label="WPScan API Token"')
-        nvd_pos = self.content.index('label="NVD API Key"')
+        serp_pos = self.content.index("{...keyText('serpApiKey')}")
+        wpscan_pos = self.content.index("{...keyText('wpscanApiToken')}")
+        nvd_pos = self.content.index("{...keyText('nvdApiKey')}")
         self.assertGreater(wpscan_pos, serp_pos)
         self.assertLess(wpscan_pos, nvd_pos)
 
@@ -165,9 +201,29 @@ class TestUseApiKeyModal(unittest.TestCase):
         self.assertIn("field: 'wpscanApiToken'", self.content)
 
     def test_fetch_status_checks_wpscan(self):
-        """fetchApiKeyStatus must check for missing wpscanApiToken."""
-        self.assertIn("!settings.wpscanApiToken", self.content)
-        self.assertIn("missing.add('execute_wpscan')", self.content)
+        """The drawer's missing-key check covers wpscanApiToken.
+
+        The check is derived from API_KEY_INFO (missingKeyTools), so WPScan is
+        covered only while API_KEY_INFO maps execute_wpscan to wpscanApiToken
+        AND both the own-settings fetch and the owner-catalog path use it.
+        """
+        info = re.search(r'^export const API_KEY_INFO\b[^=]*= \{\n(.*?)^\}',
+                         self.content, re.M | re.S)
+        self.assertIsNotNone(info, 'API_KEY_INFO object not found')
+        self.assertRegex(info.group(1),
+                         r"(?m)^\s*execute_wpscan:\s*\{\s*field:\s*'wpscanApiToken'")
+
+        derive = re.search(r'^function missingKeyTools\(settings[^)]*\)[^{]*\{\n(.*?)^\}',
+                           self.content, re.M | re.S)
+        self.assertIsNotNone(derive, 'missingKeyTools not found')
+        self.assertIn('Object.keys(API_KEY_INFO)', derive.group(1))
+        self.assertRegex(derive.group(1), r'!\s*settings\[API_KEY_INFO\[\w+\]\.field\]')
+
+        # The own settings are the shared settings query, derived through missingKeyTools.
+        own = re.search(r'useUserSettings\(userId, \{[^}]*\}\)', self.content)
+        self.assertIsNotNone(own, 'the own-settings read (useUserSettings) not found')
+        self.assertIn('select: missingKeyTools', own.group(0))
+        self.assertIn('missingKeyTools(ownerKeys)', self.content)
 
 
 class TestToolExecutionCard(unittest.TestCase):
@@ -185,118 +241,164 @@ class TestToolExecutionCard(unittest.TestCase):
 
 
 class TestExecutorTokenInjection(unittest.TestCase):
-    """Verify PhaseAwareToolExecutor injects WPScan API token."""
+    """Verify PhaseAwareToolExecutor injects WPScan API token safely via api_token kwarg."""
 
-    def setUp(self):
-        path = os.path.join(BASE_DIR, 'agentic', 'tools.py')
-        with open(path) as f:
-            self.content = f.read()
+    def _executor(self, fallback_token=""):
+        from one_sandbox import route_to
+        from tools import PhaseAwareToolExecutor
 
-    def test_set_wpscan_api_token_method_exists(self):
-        """set_wpscan_api_token method must exist on PhaseAwareToolExecutor."""
-        self.assertIn('def set_wpscan_api_token(self, token: str)', self.content)
+        ex = PhaseAwareToolExecutor(mcp_manager=mock.MagicMock(), graph_tool=None)
+        tool = mock.AsyncMock()
+        tool.name = "execute_wpscan"
+        tool.ainvoke.return_value = "ok"
+        route_to(self, {"execute_wpscan": tool})
+        if fallback_token:
+            ex.set_wpscan_api_token(fallback_token)
+        return ex, tool
 
-    def test_execute_wpscan_elif_branch(self):
-        """execute() must have an elif branch for execute_wpscan."""
-        self.assertIn('elif tool_name == "execute_wpscan":', self.content)
+    def _run(self, ex, tool_args, user_settings=None):
+        import project_settings
 
-    def test_token_injection_checks_existing(self):
-        """Token injection must not override user-provided --api-token."""
-        self.assertIn("'--api-token' not in args", self.content)
+        async def _invoke():
+            ctx_token = None
+            if user_settings is not None:
+                ctx_token = project_settings._settings_ctx.set({"USER_SETTINGS": user_settings})
+            try:
+                with mock.patch("tools.is_tool_allowed_in_phase", return_value=True):
+                    return await ex.execute("execute_wpscan", tool_args, phase="informational")
+            finally:
+                if ctx_token is not None:
+                    project_settings._settings_ctx.reset(ctx_token)
 
-    def test_token_injection_uses_getattr(self):
-        """Token injection must safely access _wpscan_api_token with getattr."""
-        self.assertIn("getattr(self, '_wpscan_api_token', '')", self.content)
+        return asyncio.run(_invoke())
 
-    @pytest.mark.xfail(strict=True, reason="Part H (bucket-1/anti-pattern): wpscan token-injection feature still exists (tools.py:2169) but these pin exact source strings that drifted; should be rewritten to assert behavior not source - see green-up report")
-    def test_token_prepended_to_args(self):
-        """Token must be prepended to args string."""
-        self.assertIn('f"--api-token {self._wpscan_api_token} {args}"', self.content)
+    def test_token_from_user_settings_travels_as_api_token_kwarg(self):
+        """USER_SETTINGS token is passed via api_token kwarg, never in CLI args, without mutating input."""
+        ex, tool = self._executor()
+        original = {"args": "--url https://wp.example --format json"}
+        self._run(ex, original, user_settings={"wpscanApiToken": "user-ctx-token"})
 
-    @pytest.mark.xfail(strict=True, reason="Part H (bucket-1/anti-pattern): wpscan token-injection feature still exists (tools.py:2169) but these pin exact source strings that drifted; should be rewritten to assert behavior not source - see green-up report")
-    def test_original_tool_args_not_mutated(self):
-        """Original tool_args dict must not be mutated (use spread)."""
-        # Should create a new dict, not modify in place
-        self.assertIn('{**tool_args, "args": args}', self.content)
+        sent = tool.ainvoke.call_args.args[0]
+        self.assertEqual(sent["api_token"], "user-ctx-token")
+        self.assertEqual(sent["args"], "--url https://wp.example --format json")
+        self.assertNotIn("user-ctx-token", sent["args"])
+        self.assertNotIn("--api-token", sent["args"])
+        self.assertEqual(original, {"args": "--url https://wp.example --format json"})
+
+    def test_explicit_cli_token_suppresses_injection(self):
+        """An explicit --api-token in args is left intact without adding api_token."""
+        ex, tool = self._executor(fallback_token="fallback-tok")
+        self._run(
+            ex,
+            {"args": "--url https://wp.example --api-token MANUAL_TOK"},
+            user_settings={"wpscanApiToken": "user-ctx-token"},
+        )
+        sent = tool.ainvoke.call_args.args[0]
+        self.assertNotIn("api_token", sent)
+        self.assertEqual(sent["args"], "--url https://wp.example --api-token MANUAL_TOK")
+
+    def test_fallback_attribute_used_when_user_settings_empty(self):
+        """set_wpscan_api_token acts as fallback when USER_SETTINGS has no wpscanApiToken."""
+        ex, tool = self._executor(fallback_token="fallback-tok")
+        self._run(ex, {"args": "--url https://wp.example"}, user_settings={})
+        self.assertEqual(tool.ainvoke.call_args.args[0]["api_token"], "fallback-tok")
+
+    def test_user_settings_overrides_fallback_and_empty_sends_none(self):
+        """Task USER_SETTINGS overrides fallback; when both are empty, api_token is omitted."""
+        ex, tool = self._executor(fallback_token="fallback-tok")
+        self._run(ex, {"args": "--url https://wp.example"}, user_settings={"wpscanApiToken": "ctx-wins"})
+        self.assertEqual(tool.ainvoke.call_args.args[0]["api_token"], "ctx-wins")
+
+        ex_empty, tool_empty = self._executor(fallback_token="")
+        self._run(ex_empty, {"args": "--url https://wp.example"}, user_settings={})
+        self.assertNotIn("api_token", tool_empty.ainvoke.call_args.args[0])
+
+    def test_concurrent_sessions_do_not_leak_tokens(self):
+        """RBAC T17: concurrent tasks read isolated ContextVar USER_SETTINGS, never shared state."""
+        import project_settings
+        from one_sandbox import route_to
+        from tools import PhaseAwareToolExecutor
+
+        ex = PhaseAwareToolExecutor(mcp_manager=mock.MagicMock(), graph_tool=None)
+        observed = []
+
+        async def _fake_ainvoke(payload):
+            await asyncio.sleep(0)
+            observed.append(dict(payload))
+            return "ok"
+
+        tool = mock.MagicMock()
+        tool.name = "execute_wpscan"
+        tool.ainvoke = _fake_ainvoke
+        route_to(self, {"execute_wpscan": tool})
+
+        async def _session(user_settings):
+            tok = project_settings._settings_ctx.set({"USER_SETTINGS": user_settings})
+            try:
+                with mock.patch("tools.is_tool_allowed_in_phase", return_value=True):
+                    await ex.execute("execute_wpscan", {"args": "--url https://wp.example"}, phase="informational")
+            finally:
+                project_settings._settings_ctx.reset(tok)
+
+        async def _run_both():
+            await asyncio.gather(
+                _session({"wpscanApiToken": "tenant-alpha-token"}),
+                _session({}),
+            )
+
+        asyncio.run(_run_both())
+        tokens = sorted(item.get("api_token", "") for item in observed)
+        self.assertEqual(tokens, ["", "tenant-alpha-token"])
 
 
-class TestOrchestratorWPScanKey(unittest.TestCase):
-    """Verify orchestrator reads and passes WPScan API token."""
+class TestMCPWPScanEnvPassing(unittest.TestCase):
+    """Verify network_recon_server.execute_wpscan passes api_token via env, not CLI argv."""
 
-    def setUp(self):
-        path = os.path.join(BASE_DIR, 'agentic', 'orchestrator.py')
-        with open(path) as f:
-            self.content = f.read()
+    @staticmethod
+    def _import_server():
+        if "fastmcp" not in sys.modules:
+            class _FakeMCP:
+                def __init__(self, *a, **kw):
+                    pass
 
-    @pytest.mark.xfail(strict=True, reason="Part H (bucket-1/anti-pattern): wpscan token-injection feature still exists (tools.py:2169) but these pin exact source strings that drifted; should be rewritten to assert behavior not source - see green-up report")
-    def test_reads_wpscan_token_from_settings(self):
-        """Orchestrator must read wpscanApiToken from user settings."""
-        self.assertIn("user_settings.get('wpscanApiToken', '')", self.content)
+                def tool(self, *a, **kw):
+                    def _identity(fn):
+                        return fn
+                    return _identity
 
-    @pytest.mark.xfail(strict=True, reason="Part H (bucket-1/anti-pattern): wpscan token-injection feature still exists (tools.py:2169) but these pin exact source strings that drifted; should be rewritten to assert behavior not source - see green-up report")
-    def test_calls_set_wpscan_api_token(self):
-        """Orchestrator must call set_wpscan_api_token on executor."""
-        self.assertIn('self.tool_executor.set_wpscan_api_token(wpscan_token)', self.content)
+                def __getattr__(self, name):
+                    return mock.MagicMock()
 
-    @pytest.mark.xfail(strict=True, reason="Part H (bucket-1/anti-pattern): wpscan token-injection feature still exists (tools.py:2169) but these pin exact source strings that drifted; should be rewritten to assert behavior not source - see green-up report")
-    def test_wpscan_block_position(self):
-        """WPScan block must be in _apply_project_settings (near Shodan block)."""
-        wpscan_pos = self.content.index("wpscanApiToken")
-        shodan_pos = self.content.index("shodanApiKey")
-        # WPScan should be near Shodan (within _apply_project_settings)
-        self.assertLess(abs(wpscan_pos - shodan_pos), 1000,
-                       "WPScan and Shodan key handling should be in the same method")
+            fastmcp_mod = mock.MagicMock()
+            fastmcp_mod.FastMCP = _FakeMCP
+            sys.modules["fastmcp"] = fastmcp_mod
+        import network_recon_server
+        return network_recon_server
 
-    @pytest.mark.xfail(strict=True, reason="Part H (bucket-1/anti-pattern): wpscan token-injection feature still exists (tools.py:2169) but these pin exact source strings that drifted; should be rewritten to assert behavior not source - see green-up report")
-    def test_conditional_on_token_and_executor(self):
-        """Token should only be set if both token exists and executor exists."""
-        self.assertIn('if wpscan_token and self.tool_executor:', self.content)
+    def test_api_token_passed_in_env_not_command_argv(self):
+        nrs = self._import_server()
+        fn = getattr(nrs.execute_wpscan, "fn", None) or getattr(nrs.execute_wpscan, "__wrapped__", None) or nrs.execute_wpscan
+        with mock.patch("capture_routing.agent_capture_routing", return_value=(None, None)), \
+             mock.patch.object(nrs.subprocess, "run", return_value=CompletedProcess(args=[], returncode=0, stdout="{}", stderr="")) as mock_run:
+            fn(args="--url https://wp.example --format json", api_token="secret-wpscan-tok")
 
+        cmd = mock_run.call_args.args[0]
+        env = mock_run.call_args.kwargs["env"]
+        self.assertEqual(cmd[0], "wpscan")
+        self.assertNotIn("secret-wpscan-tok", " ".join(cmd))
+        self.assertNotIn("--api-token", cmd)
+        self.assertEqual(env.get("WPSCAN_API_TOKEN"), "secret-wpscan-tok")
 
-class TestTokenInjectionLogic(unittest.TestCase):
-    """Test the actual token injection logic in isolation."""
+    def test_empty_api_token_omits_env_override(self):
+        nrs = self._import_server()
+        fn = getattr(nrs.execute_wpscan, "fn", None) or getattr(nrs.execute_wpscan, "__wrapped__", None) or nrs.execute_wpscan
+        with mock.patch("capture_routing.agent_capture_routing", return_value=(None, None)), \
+             mock.patch.object(nrs.subprocess, "run", return_value=CompletedProcess(args=[], returncode=0, stdout="{}", stderr="")) as mock_run, \
+             mock.patch.dict(os.environ, {}, clear=True):
+            fn(args="--url https://wp.example", api_token="")
 
-    def test_injection_when_token_set(self):
-        """Token should be prepended when configured and not in args."""
-        token = "abc123"
-        args = "--url http://example.com --enumerate vp,vt"
-        if token and '--api-token' not in args:
-            args = f"--api-token {token} {args}"
-        self.assertEqual(args, "--api-token abc123 --url http://example.com --enumerate vp,vt")
-
-    def test_no_injection_when_already_present(self):
-        """Token should NOT be injected if user already passed --api-token."""
-        token = "abc123"
-        args = "--url http://example.com --api-token USER_TOKEN --enumerate vp,vt"
-        original_args = args
-        if token and '--api-token' not in args:
-            args = f"--api-token {token} {args}"
-        self.assertEqual(args, original_args)
-
-    def test_no_injection_when_no_token(self):
-        """Token should NOT be injected if not configured."""
-        token = ""
-        args = "--url http://example.com"
-        original_args = args
-        if token and '--api-token' not in args:
-            args = f"--api-token {token} {args}"
-        self.assertEqual(args, original_args)
-
-    def test_getattr_fallback(self):
-        """getattr with default '' should work when attribute doesn't exist."""
-        class MockExecutor:
-            pass
-        executor = MockExecutor()
-        result = getattr(executor, '_wpscan_api_token', '')
-        self.assertEqual(result, '')
-
-    def test_getattr_with_token(self):
-        """getattr should return token when attribute exists."""
-        class MockExecutor:
-            _wpscan_api_token = "test_key_123"
-        executor = MockExecutor()
-        result = getattr(executor, '_wpscan_api_token', '')
-        self.assertEqual(result, 'test_key_123')
+        env = mock_run.call_args.kwargs["env"]
+        self.assertNotIn("WPSCAN_API_TOKEN", env)
 
 
 class TestCrossFileConsistencyAPIKey(unittest.TestCase):
@@ -312,7 +414,6 @@ class TestCrossFileConsistencyAPIKey(unittest.TestCase):
             'modal': ('webapp', 'src', 'app', 'graph', 'components', 'AIAssistantDrawer', 'hooks', 'useApiKeyModal.ts'),
             'card': ('webapp', 'src', 'app', 'graph', 'components', 'AIAssistantDrawer', 'ToolExecutionCard.tsx'),
             'tools': ('agentic', 'tools.py'),
-            'orchestrator': ('agentic', 'orchestrator.py'),
         }
         for key, parts in paths.items():
             with open(os.path.join(BASE_DIR, *parts)) as f:

@@ -76,6 +76,7 @@ Use \`Web App Pentester\` or \`Full Active Scan\` if you want WCP as one tool am
 
     // --- httpx: CDN detection + tech detect + response capture (cache targeting) ---
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 50,
     httpxTimeout: 15,
     httpxRetries: 2,
@@ -138,6 +139,7 @@ Use \`Web App Pentester\` or \`Full Active Scan\` if you want WCP as one tool am
     //     httpx tech-detect (what the WCP packs actually read); JS bundle parsing is
     //     extra cost not needed for cache poisoning. ---
     jsReconEnabled: false,
+    jsReconTrufflehogEnabled: false,
     jsluiceEnabled: false,
 
     // --- Directory/path brute force: OFF (WCP tests existing live URLs) ---
@@ -165,7 +167,6 @@ Use \`Web App Pentester\` or \`Full Active Scan\` if you want WCP as one tool am
     resourceEnumAiPathClassifierEnabled: false,
     resourceEnumAiRagPathFlagEnabled: false,
     resourceEnumAiParamInjectableFlagEnabled: false,
-    resourceEnumAiToolArgPathEnabled: false,
     httpProbeAiHeaderScanEnabled: false,
     httpProbeAiFaviconHashEnabled: false,
     httpProbeAiTitleDetectionEnabled: false,

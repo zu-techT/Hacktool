@@ -9,6 +9,8 @@
  * @vitest-environment node
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest'
+import neo4j from 'neo4j-driver'
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overGuardProject()))
 vi.mock('@/lib/access', () => ({ guardProject: vi.fn().mockResolvedValue(null) }))
 
 const runCalls: Array<{ cypher: string; params: Record<string, unknown> }> = []
@@ -74,10 +76,11 @@ describe('phase B: shared contract', () => {
     ['paramMatrix',   paramMatrixRoute.GET],
     ['sharedInfra',   sharedInfraRoute.GET],
     ['dnsEmail',      dnsEmailRoute.GET],
-  ])('%s returns 500 on Neo4j failure', async (_, handler) => {
-    shouldThrow = new Error('connection refused')
+  ])('%s returns 500 on Neo4j failure, with the Neo4j code and no raw text', async (_, handler) => {
+    shouldThrow = Object.assign(new Error('connection refused'), { code: 'Neo.ClientError.Statement.SyntaxError' })
     const res = await handler(makeRequest('p1'))
     expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'Query failed', code: 'Neo.ClientError.Statement.SyntaxError' })
   })
 
   test.each([
@@ -95,6 +98,17 @@ describe('phase B: shared contract', () => {
 // webInitAccess
 // ---------------------------------------------------------------------------
 describe('/api/analytics/redzone/webInitAccess', () => {
+  test('a declared-only auth endpoint is counted apart unless a finding sits on it', async () => {
+    runReturn = []
+    await webInitRoute.GET(makeRequest('p1'))
+    const c = runCalls[0].cypher
+    expect(c).toContain("AND (NOT coalesce(ep.openapi_declared_only, ep.openapi_declared, false) OR (ep)-[:HAS_VULNERABILITY]->())")
+    expect(c).toContain("AND coalesce(dep.openapi_declared_only, dep.openapi_declared, false) AND NOT (dep)-[:HAS_VULNERABILITY]->()")
+    expect(c).toMatch(/WITH bu, authEps, count\(DISTINCT dep\) AS declaredAuthCount/)
+    // A declaration alone never makes a row.
+    expect(c).toMatch(/WHERE size\(authEps\) > 0 OR size\(\[x IN vulnTags WHERE x IS NOT NULL\]\) > 0/)
+  })
+
   test('Cypher filters auth endpoints by category AND login-path regex', async () => {
     runReturn = []
     await webInitRoute.GET(makeRequest('p1'))
@@ -109,6 +123,18 @@ describe('/api/analytics/redzone/webInitAccess', () => {
     expect(c).toMatch(/HAS_HEADER.*is_security_header = true/s)
   })
 
+  // httpx writes status, Server and headers onto the probed Endpoint, never onto
+  // the thin BaseURL, so reading them only from `bu` left both columns null and
+  // every header missing.
+  test('reads status, Server and security headers from the probed Endpoint too', async () => {
+    await webInitRoute.GET(makeRequest('p1'))
+    const c = runCalls[0].cypher
+    expect(c).toMatch(/\(bu\)-\[:HAS_ENDPOINT\*0\.\.1\]->\(\)-\[:HAS_HEADER\]->\(h:Header\)/)
+    expect(c).toMatch(/coalesce\(bu\.status_code, probe\.status_code\) AS statusCode/)
+    expect(c).toMatch(/coalesce\(bu\.server, probe\.server\)\s+AS server/)
+    expect(c).toMatch(/WHEN probe\.path = '\/' THEN 0/)
+  })
+
   test('passes the merged WEB_AUTH + HEADER_HYGIENE type list as $allTypes', async () => {
     await webInitRoute.GET(makeRequest('p1'))
     const types = runCalls[0].params.allTypes as string[]
@@ -117,6 +143,13 @@ describe('/api/analytics/redzone/webInitAccess', () => {
       'cache_control_missing', 'csp_unsafe_inline', 'insecure_form_action', 'no_rate_limiting',
       'missing_referrer_policy', 'missing_permissions_policy', 'missing_coop', 'missing_corp', 'missing_coep',
     ]))
+  })
+
+  test("lists the live open consoles and installers, never urlscan's history types", async () => {
+    await webInitRoute.GET(makeRequest('p1'))
+    const types = runCalls[0].params.allTypes as string[]
+    expect(types).toEqual(expect.arrayContaining(['open_console', 'unfinished_installer']))
+    expect(types.filter(t => t.endsWith('_seen'))).toEqual([])
   })
 
   test('builds headerGrid from securityHeadersPresent (case-insensitive)', async () => {
@@ -143,6 +176,16 @@ describe('/api/analytics/redzone/webInitAccess', () => {
     expect(r.headerGrid['Strict-Transport-Security']).toBe(false)
     // 4 headers missing + 1 vuln = 5 → D
     expect(r.grade).toBe('D')
+  })
+
+  test('maps the declared auth endpoint count, 0 when the graph has none', async () => {
+    runReturn = [
+      { baseUrl: 'https://a.example.com', authEndpointCount: { low: 0, high: 0 },
+        declaredAuthCount: { low: 1, high: 0 }, vulnTags: ['missing_coop'] },
+      { baseUrl: 'https://b.example.com', authEndpointCount: { low: 2, high: 0 }, vulnTags: [] },
+    ]
+    const body = await (await webInitRoute.GET(makeRequest('p1'))).json()
+    expect(body.rows.map((r: { declaredAuthCount: number }) => r.declaredAuthCount)).toEqual([1, 0])
   })
 })
 
@@ -179,6 +222,34 @@ describe('/api/analytics/redzone/paramMatrix', () => {
     expect(body.rows[0].cvssScore).toBe(7.5)
     expect(body.rows[1].vulnId).toBeNull()
   })
+
+  test('a cvssScore stored as INTEGER comes back as a number', async () => {
+    runReturn = [
+      { paramName: 'q', vulnId: 'v1', cvssScore: neo4j.int(10) },
+      { paramName: 'id', vulnId: null },
+    ]
+    const body = await (await paramMatrixRoute.GET(makeRequest('p1'))).json()
+    expect(body.rows.map((r: { cvssScore: unknown }) => r.cvssScore)).toEqual([10, null])
+  })
+
+  test('nodeId points at the linked Vulnerability, else the Parameter', async () => {
+    runReturn = [
+      { nodeId: '11', paramName: 'q', vulnId: 'v1' },
+      { nodeId: null, paramName: 'id', vulnId: null },
+    ]
+    const body = await (await paramMatrixRoute.GET(makeRequest('p1'))).json()
+    expect(runCalls[0].cypher).toMatch(/toString\(id\(coalesce\(v, p\)\)\)\s+AS nodeId/)
+    expect(body.rows.map((r: { nodeId: string | null }) => r.nodeId)).toEqual(['11', null])
+  })
+})
+
+describe('/api/analytics/redzone/webInitAccess nodeId', () => {
+  test('anchors on the BaseURL the row aggregates by', async () => {
+    runReturn = [{ nodeId: '7', baseUrl: 'https://a', securityHeadersPresent: [], vulnTags: [] }]
+    const body = await (await webInitRoute.GET(makeRequest('p1'))).json()
+    expect(runCalls[0].cypher).toMatch(/toString\(id\(bu\)\)\s+AS nodeId/)
+    expect(body.rows[0].nodeId).toBe('7')
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -190,9 +261,29 @@ describe('/api/analytics/redzone/sharedInfra', () => {
     await sharedInfraRoute.GET(makeRequest('p1'))
     expect(runCalls).toHaveLength(3)
     expect(runCalls[0].cypher).toMatch(/MATCH \(cert:Certificate \{project_id: \$pid\}\)/)
-    expect(runCalls[1].cypher).toMatch(/MATCH \(ip:IP \{project_id: \$pid\}\)/)
-    expect(runCalls[1].cypher).toMatch(/WHERE ip\.asn IS NOT NULL/)
+    expect(runCalls[1].cypher).toMatch(/MATCH \(sd:Subdomain\)-\[dnsr:RESOLVES_TO\]->\(ip:IP \{project_id: \$pid\}\)/)
+    expect(runCalls[1].cypher).toMatch(/ip\.asn IS NOT NULL/)
     expect(runCalls[2].cypher).toMatch(/MATCH \(ip:IP \{project_id: \$pid\}\)/)
+  })
+
+  // Two different certificates can carry the same subject_cn (a re-issue, or two
+  // wildcard certs from different CAs). Keying the cluster on subject_cn collapses
+  // them into one row and hides the second one's issuer/expiry.
+  test('cert cluster keys on cert_key, never on subject_cn', async () => {
+    runReturn = []
+    await sharedInfraRoute.GET(makeRequest('p1'))
+    const certCypher = runCalls[0].cypher
+    expect(certCypher).toMatch(/coalesce\(cert\.cert_key, toString\(id\(cert\)\)\) AS clusterKey/)
+    expect(certCypher).not.toMatch(/cert\.subject_cn[^\n]*AS clusterKey/)
+  })
+
+  // An IP node can be history (urlscan's old visits) or an origin candidate; the
+  // ASN cluster lists the addresses names resolve to now, so its edge is required.
+  test('the ASN cluster lists only addresses a name currently resolves to', async () => {
+    await sharedInfraRoute.GET(makeRequest('p1'))
+    const asn = runCalls[1].cypher
+    expect(asn).not.toMatch(/OPTIONAL MATCH \(sd:Subdomain\)-\[dnsr:RESOLVES_TO\]/)
+    expect(asn).toMatch(/WHERE dnsr\.source IS NULL AND ip\.asn/)
   })
 
   test('each cluster query enforces hostCount >= 2', async () => {
@@ -333,5 +424,65 @@ describe('/api/analytics/redzone/dnsEmail', () => {
     expect(r.dnssecMissing).toBe(true)
     expect(r.dnssecEnabled).toBe(false)
     expect(r.zoneTransferOpen).toBe(true)
+  })
+})
+
+describe('/api/analytics/redzone/dnsEmail: one row per org (WEB-16)', () => {
+  const base = {
+    domain: 'example.com', dnssec: null, domainNameServers: [], whoisEmails: [], registrar: null,
+    organization: null, country: null, expirationDate: null, registrarStatus: [], vtMaliciousCount: null,
+    vtReputation: null, otxPulseCount: null, mxRecords: [], nsRecords: [], txtRecords: [], soaRecords: [],
+  }
+
+  test('an apex that was no target reads "not resolved", never missing', async () => {
+    runReturn = [{ ...base, apexResolved: false, vulnTags: [] }]
+    const r = (await (await dnsEmailRoute.GET(makeRequest('p1'))).json()).rows[0]
+    expect(r.apexResolved).toBe(false)
+    expect(r.apexNote).toBe('not resolved (apex not in scope)')
+    expect(r.spfPresent).toBeNull()
+    expect(r.dmarcPresent).toBeNull()
+    expect(r.spfMissing).toBe(false)
+    expect(r.dmarcMissing).toBe(false)
+  })
+
+  test("the org-level findings still mark it, apex or not", async () => {
+    runReturn = [{ ...base, apexResolved: false, vulnTags: ['spf_missing', 'dmarc_missing'] }]
+    const r = (await (await dnsEmailRoute.GET(makeRequest('p1'))).json()).rows[0]
+    expect(r.spfMissing).toBe(true)
+    expect(r.dmarcMissing).toBe(true)
+  })
+
+  test('NS providers count by registrable domain', async () => {
+    runReturn = [{ ...base, apexResolved: true, vulnTags: [],
+      nsRecords: ['ns1.dns.example.co.uk.', 'ns2.dns.example.co.uk.', 'a.ns.other.net.'] }]
+    const r = (await (await dnsEmailRoute.GET(makeRequest('p1'))).json()).rows[0]
+    expect(r.nsDistinctProviders).toBe(2)
+  })
+})
+
+describe('/api/analytics/redzone/sharedInfra nodeId', () => {
+  // An ASN is a property shared by many IP nodes, not a node, so that arm has
+  // nothing to point at; the other two point at the node they cluster on.
+  test('cert and IP arms project their node, the ASN arm projects null', async () => {
+    runReturn = [
+      { nodeId: '5', clusterType: 'ip', hostCount: { low: 2, high: 0 } },
+      { clusterType: 'ip', hostCount: { low: 2, high: 0 } },
+    ]
+    const body = await (await sharedInfraRoute.GET(makeRequest('p1'))).json()
+    expect(runCalls[0].cypher).toMatch(/toString\(id\(cert\)\)\s+AS nodeId/)
+    expect(runCalls[1].cypher).toMatch(/null\s+AS nodeId/)
+    expect(runCalls[2].cypher).toMatch(/toString\(id\(ip\)\)\s+AS nodeId/)
+    const ids = body.rows.map((r: { nodeId: string | null }) => r.nodeId)
+    expect(ids.filter((x: string | null) => x === '5')).toHaveLength(3)
+    expect(ids.filter((x: string | null) => x === null)).toHaveLength(3)
+  })
+})
+
+describe('/api/analytics/redzone/dnsEmail nodeId', () => {
+  test('anchors on the Domain the row is grouped by', async () => {
+    runReturn = [{ nodeId: '9', domain: 'example.com', dnssec: null, expirationDate: null }]
+    const body = await (await dnsEmailRoute.GET(makeRequest('p1'))).json()
+    expect(runCalls[0].cypher).toMatch(/toString\(id\(d\)\)\s+AS nodeId/)
+    expect(body.rows[0].nodeId).toBe('9')
   })
 })

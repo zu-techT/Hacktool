@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import ipaddress
 import difflib
 import re
 import socket
@@ -44,6 +45,14 @@ except Exception:  # pragma: no cover - dependency guaranteed by the image
 
 from recon.main_recon_modules.ip_filter import is_non_routable_ip, is_url_safe_to_probe
 from recon.helpers.roe_scope import _is_roe_excluded
+from recon.helpers.cdn_ranges import edge_cdn_for_ip, edge_from_headers, is_reliable_edge_cdn_name
+from recon.helpers.peer_cert import (
+    cert_covers as _cert_covers,
+    tls_failure_reason as _tls_failure_reason,
+    tls_handshake_cert as _tls_handshake_cert,
+)
+from recon.helpers.public_suffix import org_domain
+from recon.helpers import request_pacer
 
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -76,51 +85,8 @@ _TLS_PORTS = {443, 8443, 9443}
 # MX hosts belonging to managed mail providers never point at the origin.
 _MX_SKIP_VENDORS = ("google", "outlook", "microsoft", "mimecast", "proofpoint", "barracuda", "pphosted")
 
-# Known CDN/WAF IP ranges — a candidate inside one is the edge, not the origin
-# (ported from unwaf waf.go wafCIDRs; broader than RedAmon's Cloudflare-only
-# prefix layer, so used in addition to the combined_result is_cdn flags).
-_WAF_CDN_CIDRS = [
-    # Cloudflare
-    "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
-    "104.16.0.0/13", "104.24.0.0/14", "108.162.192.0/18",
-    "131.0.72.0/22", "141.101.64.0/18", "162.158.0.0/15",
-    "172.64.0.0/13", "173.245.48.0/20", "188.114.96.0/20",
-    "190.93.240.0/20", "197.234.240.0/22", "198.41.128.0/17",
-    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
-    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
-    # Akamai
-    "23.0.0.0/12", "104.64.0.0/10", "2600:1400::/24", "2600:1480::/24",
-    # Fastly
-    "151.101.0.0/16", "2a04:4e40::/32", "2a04:4e42::/32",
-    # Imperva / Incapsula
-    "199.83.128.0/21", "198.143.32.0/19",
-    # Sucuri
-    "192.88.134.0/23", "185.93.228.0/22",
-    # AWS CloudFront
-    "13.32.0.0/15", "13.35.0.0/16", "13.224.0.0/14",
-    "18.64.0.0/14", "18.154.0.0/15", "18.160.0.0/12",
-    "52.84.0.0/15", "54.182.0.0/16", "54.192.0.0/16",
-    "54.230.0.0/17", "54.239.128.0/18", "99.84.0.0/16",
-    "143.204.0.0/16", "205.251.192.0/19", "204.246.164.0/22", "2600:9000::/28",
-]
-
-# WAF/CDN response-header signatures (unwaf waf.go): a candidate whose response
-# carries one of these is still routed through the edge, so it is not a bypass.
-_WAF_HEADER_SIGNATURES = [
-    "cf-ray", "cf-cache-status", "cf-request-id",
-    "x-akamai-transformed", "akamai-origin-hop",
-    "x-amz-cf-id", "x-amz-cf-pop",
-    "x-fastly-request-id", "fastly-io-info",
-    "x-sucuri-id", "x-sucuri-cache",
-    "x-iinfo", "x-cdn",
-    "x-varnish", "x-sp-url", "x-sp-waf",
-    "barra_counter_session", "x-wa-info", "x-cnection",
-    "ddos-guard", "ar-asg", "ar-poweredby", "fortiwafsid", "x-rdwr",
-    "x-azure-ref", "x-fd-healthprobe", "x-goog-bot-verification",
-    "x-vercel-id", "x-vercel-cache", "x-nf-request-id",
-]
-_WAF_SERVER_TOKENS = ("cloudflare", "akamaighost", "akamai", "sucuri", "incapsula",
-                      "imperva", "ddos-guard", "fortiweb", "netlify")
+# CDN / WAF edge ranges, ASNs and response-header signatures live in
+# recon/helpers/cdn_ranges.py, the list every module shares.
 
 # Weighted-similarity model (unwaf verify.go calculateOverallScore).
 _W_HTML = 0.60
@@ -169,6 +135,24 @@ class _RateLimiter:
             time.sleep(delay)
 
 
+#: Retry-After is the target's to set: one answer holds every in-process
+#: requester back this long at most.
+_BACK_OFF_MAX_S = 30.0
+
+
+def _back_off_if_throttled(resp) -> None:
+    """A 429 from a target pushes the next slot of every in-process requester
+    back (the RoE clock; inert with no ceiling): Retry-After seconds, else 1 s,
+    capped."""
+    if getattr(resp, "status_code", None) != 429:
+        return
+    try:
+        seconds = float(resp.headers.get("Retry-After"))
+    except (AttributeError, TypeError, ValueError):
+        seconds = 1.0
+    request_pacer.pacer().back_off(min(_BACK_OFF_MAX_S, max(1.0, seconds)))
+
+
 class _SearchBudget:
     """Per-scan ceiling on genuine (non-cached) keyed search calls (G3).
 
@@ -179,12 +163,14 @@ class _SearchBudget:
 
     def __init__(self, limit: int):
         self._remaining = max(0, int(limit))
+        self._refused = 0
         self._lock = threading.Lock()
         self.exhausted_logged = False
 
     def take(self) -> bool:
         with self._lock:
             if self._remaining <= 0:
+                self._refused += 1
                 return False
             self._remaining -= 1
             return True
@@ -194,9 +180,16 @@ class _SearchBudget:
         with self._lock:
             return self._remaining
 
+    @property
+    def refused(self) -> int:
+        """Searches the budget turned away; a host that saw one was not fully checked."""
+        with self._lock:
+            return self._refused
+
 
 class _RunCtx:
-    """Per-run shared state: rate limiter, budget, and the (source, key) cache."""
+    """Per-run shared state: rate limiter, budget, the (source, key) cache and
+    the fronted hosts' reference certificates."""
 
     def __init__(self, settings: dict):
         self.settings = settings
@@ -212,28 +205,122 @@ class _RunCtx:
         self.budget = _SearchBudget(int(settings.get("ORIGIN_DISCOVERY_MAX_SEARCH_CALLS", 50) or 50))
         self.roe_enabled = bool(settings.get("ROE_ENABLED"))
         self.roe_excluded = settings.get("ROE_EXCLUDED_HOSTS", []) or []
+        self._operator_targets = None
         self._cache: Dict[Tuple[str, str], List[str]] = {}
         self._cache_lock = threading.Lock()
+        self._misses = 0
+        self._ref_certs: Dict[Tuple[str, int], Optional[dict]] = {}
+        self._ref_cert_locks: Dict[Tuple[str, int], threading.Lock] = {}
+
+    def reference_cert(self, host: str, port: int, dial) -> Optional[dict]:
+        """The fronted host's certificate on ``port``, dialled once per run.
+
+        Every candidate is compared against the same certificate, so one
+        handshake to the host serves them all. A failed dial is kept as well:
+        an edge that does not serve TLS on a port would otherwise cost one
+        timeout per candidate. Candidates checked at the same time wait for
+        the first dial instead of each sending one.
+        """
+        key = (host.lower(), port)
+        with self._cache_lock:
+            lock = self._ref_cert_locks.setdefault(key, threading.Lock())
+        with lock:
+            if key not in self._ref_certs:
+                self._ref_certs[key] = dial()
+            return self._ref_certs[key]
+
+    @property
+    def operator_targets(self):
+        """(hosts, networks) the operator typed; none when they cannot be
+        read, so the stricter rule applies."""
+        if self._operator_targets is None:
+            try:
+                from recon.helpers.openapi.discovery import operator_targets
+                self._operator_targets = operator_targets(self.settings)
+            except Exception:  # noqa: BLE001
+                self._operator_targets = (set(), [])
+        return self._operator_targets
+
+    def pace(self) -> None:
+        """Before every packet to a target (a connect, a handshake, a GET, a
+        redirect hop): the module's own rate, then a slot of the RoE clock
+        every in-process requester shares (inert with no ceiling). A search
+        API is not the target's traffic: it waits on ``rate`` alone."""
+        self.rate.wait()
+        request_pacer.acquire()
+
+    def note_miss(self) -> None:
+        """A candidate source gave no answer for the host being processed."""
+        with self._cache_lock:
+            self._misses += 1
+
+    @property
+    def misses(self) -> int:
+        """Hosts are processed one at a time, so the change across one host's
+        gathering is that host's: _process_host compares it before and after."""
+        with self._cache_lock:
+            return self._misses
 
     def cached(self, source: str, key: str, producer) -> List[str]:
         """Memoize a per-domain search by (source, key) for the whole run (G3).
 
-        Only NON-EMPTY results are cached. A source that returns nothing is often
-        a transient failure (a producer swallows a 429/timeout and returns []); if
-        that empty were cached, every later host sharing the key would inherit the
-        blackout silently. Not caching empties costs a re-query for a genuinely
-        empty source (bounded by the rate limiter and the keyed-search budget) and
-        eliminates the poisoning.
+        A keyed producer returns a typed CallResult: any ANSWER - hits, or a
+        genuine "nothing found" (NO_DATA) - is cached for every later host that
+        shares the key, and a failure (timeout, 5xx, refused key, a paused
+        source, an exhausted budget) never is, so a transient error cannot
+        black out the key for the rest of the run; it counts as a miss for the
+        host being processed instead. A keyless producer returns a
+        plain list, which cannot tell "none" from "failed", so only a non-empty
+        one is cached.
         """
+        from recon.helpers.circuit_breaker import CallResult
         ck = (source, key)
         with self._cache_lock:
             if ck in self._cache:
                 return self._cache[ck]
-        result = producer() or []
-        if result:
+        result = producer()
+        if isinstance(result, CallResult):
+            ips = list(result.data or [])
+            if result.answered:
+                with self._cache_lock:
+                    self._cache[ck] = ips
+            else:
+                self.note_miss()
+            return ips
+        ips = list(result or [])
+        if ips:
             with self._cache_lock:
-                self._cache[ck] = result
-        return result
+                self._cache[ck] = ips
+        return ips
+
+    def admit(self, breaker):
+        """None when a keyed search may go out; else the typed skip to return.
+
+        The breaker is checked BEFORE the budget, so a paused or refused source
+        never draws the keyed-search budget down. A budget refusal leaves the
+        breaker's skip count alone, which would cut the whole source: the
+        budget counts it, and _process_host cuts only the host it was for.
+        """
+        from recon.helpers.circuit_breaker import CallResult, Outcome
+        if not breaker.allow():
+            return CallResult([], Outcome.SKIPPED, breaker.detail)
+        if not self.budget.take():
+            breaker._release_probe()
+            return CallResult([], Outcome.SKIPPED, "search budget exhausted")
+        return None
+
+
+def _run_ctx(settings: dict) -> _RunCtx:
+    """The run's one context: a Domain batch's groups share its per-key cache
+    and its search budget (a key every group of an org shares is asked once).
+    Held in a circuit_breaker run cache, so reset_registry() drops it."""
+    from recon.helpers import circuit_breaker
+    cache = circuit_breaker.run_cache("origin_discovery_ctx")
+    hit, ctx = cache.get("ctx")
+    if not hit:
+        ctx = _RunCtx(settings)
+        cache.put("ctx", ctx)
+    return ctx
 
 
 # ---------------------------------------------------------------------------
@@ -267,9 +354,10 @@ def _favicon_hash_for_host(host: str, existing: Any, ctx: _RunCtx) -> Optional[i
         if not is_url_safe_to_probe(url):
             continue
         try:
-            ctx.rate.wait()
+            ctx.pace()
             resp = requests.get(url, timeout=ctx.timeout, verify=False,
                                 headers={"User-Agent": _UA}, stream=True)
+            _back_off_if_throttled(resp)
             if resp.status_code != 200:
                 resp.close()
                 continue
@@ -286,57 +374,6 @@ def _favicon_hash_for_host(host: str, existing: Any, ctx: _RunCtx) -> Optional[i
 # ---------------------------------------------------------------------------
 # Fronted-host selection
 # ---------------------------------------------------------------------------
-
-# Common multi-label public suffixes. A naive last-two-labels registrable domain
-# turns `www.acme.co.uk` into `co.uk`, so SPF/crt.sh/passive-DNS get queried for
-# the public suffix and the real origin is silently never a candidate — a whole
-# class of ccTLD targets. This is a curated subset of the Public Suffix List
-# (the image ships no PSL library); it covers the common cases, not every entry.
-_MULTI_LABEL_SUFFIXES = frozenset({
-    "co.uk", "org.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk", "ac.uk", "gov.uk", "nhs.uk",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
-    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "school.nz", "geek.nz",
-    "co.za", "org.za", "net.za", "gov.za", "ac.za", "web.za",
-    "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "ad.jp", "ed.jp", "gr.jp", "lg.jp",
-    "com.br", "net.br", "org.br", "gov.br", "edu.br",
-    "co.in", "net.in", "org.in", "gen.in", "firm.in", "ind.in", "gov.in", "ac.in", "edu.in", "res.in",
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
-    "co.kr", "or.kr", "ne.kr", "re.kr", "pe.kr", "go.kr", "ac.kr",
-    "com.ru", "net.ru", "org.ru", "msk.ru", "spb.ru",
-    "com.tr", "net.tr", "org.tr", "gov.tr", "edu.tr", "bel.tr",
-    "com.mx", "net.mx", "org.mx", "gob.mx", "edu.mx",
-    "com.ar", "net.ar", "org.ar", "gob.ar", "edu.ar",
-    "com.sg", "net.sg", "org.sg", "gov.sg", "edu.sg",
-    "com.hk", "net.hk", "org.hk", "gov.hk", "edu.hk", "idv.hk",
-    "co.il", "org.il", "net.il", "ac.il", "gov.il", "muni.il", "k12.il",
-    "co.id", "or.id", "net.id", "web.id", "ac.id", "go.id", "sch.id", "my.id",
-    "co.th", "or.th", "net.th", "in.th", "ac.th", "go.th",
-    "com.tw", "net.tw", "org.tw", "gov.tw", "edu.tw", "idv.tw",
-    "com.ua", "net.ua", "org.ua", "in.ua", "kiev.ua",
-    "com.pl", "net.pl", "org.pl", "edu.pl", "gov.pl",
-    "com.gr", "net.gr", "org.gr", "edu.gr", "gov.gr",
-    "com.pk", "net.pk", "org.pk", "gov.pk", "edu.pk",
-    "com.eg", "net.eg", "org.eg", "gov.eg", "edu.eg",
-    "com.sa", "net.sa", "org.sa", "gov.sa", "edu.sa",
-    "com.ph", "net.ph", "org.ph", "gov.ph", "edu.ph",
-    "com.my", "net.my", "org.my", "gov.my", "edu.my",
-    "com.ng", "net.ng", "org.ng", "gov.ng", "edu.ng",
-})
-
-
-def _registrable_domain(host: str) -> str:
-    """Registrable domain (unwaf extractMainDomain, PSL-aware for common ccTLDs).
-
-    `www.acme.co.uk` -> `acme.co.uk` (not `co.uk`); `a.b.acme.com` -> `acme.com`.
-    """
-    parts = (host or "").strip(".").split(".")
-    if len(parts) <= 2:
-        return ".".join(parts) if parts != [""] else host
-    last2 = ".".join(parts[-2:])
-    if last2 in _MULTI_LABEL_SUFFIXES:
-        return ".".join(parts[-3:])
-    return last2
-
 
 def _resolve_ips(host: str) -> Set[str]:
     try:
@@ -356,8 +393,30 @@ def _port_open(ip: str, port: int, timeout: float) -> bool:
         return False
 
 
+# httpx's cdn labels that mean plain cloud hosting, where the IP serves the
+# application itself: no edge stands in front of it to bypass.
+# ("google" is not here: httpx's cdncheck files it under CDN, for Google's
+# load balancer and Cloud CDN edge.)
+_CLOUD_HOSTING_LABELS = frozenset({
+    "aws", "amazon", "azure", "gcp", "google-cloud", "oracle", "oci",
+    "digitalocean", "linode", "alibaba", "aliyun", "ibm", "hetzner", "ovh", "vultr",
+})
+
+
+def _is_edge_cdn_label(cdn_name) -> bool:
+    """A known edge CDN, or any other CDN label httpx names that is not plain
+    cloud hosting (an edge outside the shared list: Bunny, KeyCDN, ...)."""
+    name = str(cdn_name or "").strip().lower()
+    return bool(name) and (is_reliable_edge_cdn_name(name) or name not in _CLOUD_HOSTING_LABELS)
+
+
 def _select_fronted_hosts(combined_result: dict, ctx: _RunCtx) -> Dict[str, dict]:
-    """CDN-fronted hosts from http_probe.by_url: is_cdn flag or a CDN edge IP.
+    """CDN/WAF-fronted hosts from http_probe.by_url: an edge CDN named by httpx,
+    or an edge IP in a known CDN/WAF range.
+
+    httpx also sets is_cdn for plain cloud hosting (aws, azure, gcp); a host
+    served straight from such an IP has no edge to bypass, so its own address
+    would be reported as an "exposed origin".
 
     Returns {host: {favicon_hash, cdn_name, edge_ip, resolved_ips}}.
     """
@@ -368,11 +427,16 @@ def _select_fronted_hosts(combined_result: dict, ctx: _RunCtx) -> Dict[str, dict
         if not isinstance(info, dict):
             continue
         edge_ip = info.get("ip")
-        is_cdn = bool(info.get("is_cdn")) or (edge_ip and _ip_in_cdn_ranges(edge_ip))
+        named_edge = bool(info.get("is_cdn")) and _is_edge_cdn_label(info.get("cdn"))
+        # A subdomain a person entered in partial recon is fronted on their word.
+        is_cdn = named_edge or bool(info.get("user_fronted")) or bool(edge_ip and _ip_in_cdn_ranges(edge_ip))
         if not is_cdn:
             continue
         host = info.get("host") or urlparse(url).hostname
-        if not host:
+        # An origin serves a NAME the CDN fronts. The edge's own address, which
+        # the port scan probes too (naabu reports addresses only), fronts
+        # nothing: unmasking it would credit a name's origin to the edge.
+        if not host or _is_ip(str(host)):
             continue
         entry = fronted.setdefault(host, {
             "favicon_hash": None, "cdn_name": None, "edge_ip": None, "resolved_ips": set(),
@@ -383,7 +447,9 @@ def _select_fronted_hosts(combined_result: dict, ctx: _RunCtx) -> Dict[str, dict
         entry["edge_ip"] = entry["edge_ip"] or edge_ip
         if edge_ip:
             entry["resolved_ips"].add(edge_ip)
-    # current DNS resolution — a candidate equal to it is the edge, not a find
+    # current DNS resolution — a candidate equal to it is the edge, not a find.
+    # Live resolution only: recorded DNS in a partial run comes from the graph,
+    # which keeps historical (pre-CDN) addresses, the very origins sought here.
     for host, entry in fronted.items():
         entry["resolved_ips"] |= _resolve_ips(host)
     return fronted
@@ -395,20 +461,30 @@ def _select_fronted_hosts(combined_result: dict, ctx: _RunCtx) -> Dict[str, dict
 
 import ipaddress as _ipaddress
 
-_PARSED_CDN_NETS = []
-for _c in _WAF_CDN_CIDRS:
-    try:
-        _PARSED_CDN_NETS.append(_ipaddress.ip_network(_c, strict=False))
-    except ValueError:
-        pass
-
 
 def _ip_in_cdn_ranges(ip: str) -> bool:
-    try:
-        addr = _ipaddress.ip_address(ip)
-    except ValueError:
-        return False
-    return any(addr in net for net in _PARSED_CDN_NETS)
+    """Inside a published CDN / WAF edge prefix: the edge, never the origin."""
+    return edge_cdn_for_ip(ip) is not None
+
+
+def _cdn_flagged_ips(combined_result: dict) -> Set[str]:
+    """IPs naabu, httpx or tlsx flagged with an edge CDN this run, and those IP
+    attribution tagged shared_edge: a shared edge is never anyone's origin.
+
+    A label for plain cloud hosting (aws, azure, gcp) does not count: those IPs
+    serve the application themselves and are exactly where origins are found.
+    """
+    by_ip = ((combined_result.get("ip_attribution") or {}).get("by_ip")) or {}
+    flagged: Set[str] = {ip for ip, entry in by_ip.items()
+                         if isinstance(entry, dict) and entry.get("ownership") == "shared_edge"}
+    for ip, info in (((combined_result.get("port_scan") or {}).get("by_ip")) or {}).items():
+        if isinstance(info, dict) and info.get("is_cdn") and _is_edge_cdn_label(info.get("cdn")):
+            flagged.add(ip)
+    for info in (((combined_result.get("http_probe") or {}).get("by_url")) or {}).values():
+        if (isinstance(info, dict) and info.get("ip") and info.get("is_cdn")
+                and _is_edge_cdn_label(info.get("cdn"))):
+            flagged.add(info["ip"])
+    return flagged
 
 
 # ---------------------------------------------------------------------------
@@ -498,6 +574,14 @@ def _discover_via_crtsh(domain: str, ctx: _RunCtx) -> List[str]:
 # Keyed scanner sources (reuse RedAmon clients/keys)
 # ---------------------------------------------------------------------------
 
+def _typed_ips(res, ips):
+    """The IPs as a CallResult with the call's outcome (OK only when non-empty)."""
+    from recon.helpers.circuit_breaker import CallResult, Outcome
+    if res.ok:
+        return CallResult(ips, Outcome.OK if ips else Outcome.NO_DATA, res.detail)
+    return CallResult([], res.outcome, res.detail)
+
+
 def _discover_via_shodan(host: str, favicon_hash: Optional[int], ctx: _RunCtx) -> List[str]:
     """Shodan /shodan/host/search on cert-CN, hostname and favicon (unwaf)."""
     key = (ctx.settings.get("SHODAN_API_KEY") or "").strip()
@@ -505,35 +589,40 @@ def _discover_via_shodan(host: str, favicon_hash: Optional[int], ctx: _RunCtx) -
     if not key and not (rotator and getattr(rotator, "has_keys", False)):
         return []
     try:
-        from recon.main_recon_modules.shodan_enrich import _shodan_get
+        from recon.main_recon_modules.shodan_enrich import (
+            ShodanApiKeyError, _shodan_breaker, _shodan_call,
+        )
+        from recon.helpers import circuit_breaker as cb
     except Exception:
         return []
-    try:
-        from recon.main_recon_modules.shodan_enrich import ShodanApiKeyError
-    except Exception:  # pragma: no cover
-        ShodanApiKeyError = ()  # nothing to catch-and-reraise
+    keys = cb.KeyPool(rotator, key, label="Shodan")
+    breaker = _shodan_breaker("search")
     queries = [f"ssl.cert.subject.cn:{host}", f"hostname:{host}"]
     if favicon_hash not in (None, "", 0):
         queries.append(f"http.favicon.hash:{favicon_hash}")
     ips: Set[str] = set()
     for q in queries:
         def _producer(q=q):
-            if not ctx.budget.take():
-                return []
-            try:
-                data = _shodan_get("/shodan/host/search", key, {"query": q, "minify": "true"}, rotator)
-            except ShodanApiKeyError:
-                raise  # surface an invalid/paid-only key to the caller -> meta + log
-            except Exception:
-                return []
-            out = []
-            for m in (data or {}).get("matches", []) or []:
-                ip = m.get("ip_str")
-                if ip:
-                    out.append(ip)
-            return out
+            skip = ctx.admit(breaker)
+            if skip is not None:
+                return skip
+            res = _shodan_call("/shodan/host/search", keys, {"query": q, "minify": "true"},
+                               admitted=True)
+            if res.outcome is cb.Outcome.FATAL:
+                # surface an invalid/paid-only key to the caller -> meta + log, once:
+                # later searches find the breaker open and skip quietly.
+                raise ShodanApiKeyError(f"Shodan search refused ({res.detail})",
+                                        local=res.local, detail=res.detail)
+            found = [m.get("ip_str") for m in ((res.data or {}).get("matches") or [])
+                     if isinstance(m, dict) and m.get("ip_str")] if res.ok else []
+            return _typed_ips(res, found)
         ips.update(ctx.cached("shodan", q, _producer))
     return list(ips)
+
+
+def _censys_search_breaker():
+    from recon.helpers import circuit_breaker as cb
+    return cb.get_breaker("censys:search", label="Censys", parent="censys")
 
 
 def _discover_via_censys(host: str, ctx: _RunCtx) -> List[str]:
@@ -542,10 +631,13 @@ def _discover_via_censys(host: str, ctx: _RunCtx) -> List[str]:
     org = (ctx.settings.get("CENSYS_ORG_ID") or "").strip()
     if not token:
         return []
+    from recon.helpers import circuit_breaker as cb
+    breaker = _censys_search_breaker()
 
     def _producer():
-        if not ctx.budget.take():
-            return []
+        skip = ctx.admit(breaker)
+        if skip is not None:
+            return skip
         url = "https://api.platform.censys.io/v3/global/search/query"
         if org:
             url += "?organization_id=" + quote_plus(org)
@@ -554,25 +646,23 @@ def _discover_via_censys(host: str, ctx: _RunCtx) -> List[str]:
         if org:
             headers["X-Organization-ID"] = org
         body = {"query": f"cert.names: {host}", "page_size": 50}
-        try:
-            ctx.rate.wait()
-            resp = requests.post(url, json=body, headers=headers, timeout=ctx.timeout)
-            if resp.status_code in (401, 403):
-                # surface an invalid / unauthorized Censys token -> meta + log
-                raise ValueError(f"Censys auth failed (HTTP {resp.status_code})")
-            if resp.status_code != 200:
-                return []
-            hits = (resp.json().get("result") or {}).get("hits", []) or []
-        except requests.RequestException:
-            return []
+        ctx.rate.wait()
+        res = cb.guarded_call(
+            breaker, lambda: requests.post(url, json=body, headers=headers, timeout=ctx.timeout),
+            lambda resp: cb.json_result(resp, keyed=True), admitted=True)
+        if res.outcome is cb.Outcome.FATAL:
+            # surface an invalid / unauthorized Censys token -> meta + log, once
+            raise ValueError(f"Censys auth failed ({res.detail})")
         out = []
-        for hit in hits:
-            if hit.get("ip") and not _ip_in_cdn_ranges(hit["ip"]):
-                out.append(hit["ip"])
-            for svc in hit.get("services", []) or []:
-                if svc.get("ip") and not _ip_in_cdn_ranges(svc["ip"]):
-                    out.append(svc["ip"])
-        return out
+        if res.ok:
+            hits = ((res.data or {}).get("result") or {}).get("hits", []) or []
+            for hit in hits:
+                if hit.get("ip") and not _ip_in_cdn_ranges(hit["ip"]):
+                    out.append(hit["ip"])
+                for svc in hit.get("services", []) or []:
+                    if svc.get("ip") and not _ip_in_cdn_ranges(svc["ip"]):
+                        out.append(svc["ip"])
+        return _typed_ips(res, out)
 
     return ctx.cached("censys", host, _producer)
 
@@ -585,32 +675,32 @@ def _discover_via_fofa(host: str, favicon_hash: Optional[int], ctx: _RunCtx) -> 
         return []
     try:
         from recon.main_recon_modules.fofa_enrich import (
-            _fofa_search, _fofa_effective_key, _parse_fofa_rows,
+            _fofa_breaker, _fofa_effective_key, _fofa_query, _parse_fofa_rows,
         )
+        from recon.helpers import circuit_breaker as cb
     except Exception:
         return []
-    eff = _fofa_effective_key(ctx.settings, rotator)
-    if not eff:
+    if not _fofa_effective_key(ctx.settings, rotator):
         return []
+    keys = cb.KeyPool(rotator, key, label="FOFA")
+    breaker = _fofa_breaker()
     clauses = [f'cert="{host}"']
     if favicon_hash not in (None, "", 0):
         clauses.append(f'icon_hash="{favicon_hash}"')
     ips: Set[str] = set()
     for clause in clauses:
         def _producer(clause=clause):
-            if not ctx.budget.take():
-                return []
-            try:
-                data = _fofa_search(clause, eff, 100, rotator)
-                rows, _ = _parse_fofa_rows(data or {})
-            except Exception:
-                return []
-            out = []
-            for row in rows:
-                ip = row.get("ip") if isinstance(row, dict) else None
-                if ip and not _ip_in_cdn_ranges(ip):
-                    out.append(ip)
-            return out
+            skip = ctx.admit(breaker)
+            if skip is not None:
+                return skip
+            res = _fofa_query(clause, keys, 100, admitted=True)
+            rows, _ = _parse_fofa_rows(res.data or {}) if res.answered else ([], 0)
+            found = [row.get("ip") for row in rows
+                     if isinstance(row, dict) and row.get("ip")
+                     and not _ip_in_cdn_ranges(row.get("ip"))]
+            if res.answered:
+                return _typed_ips(cb.CallResult(res.data, cb.Outcome.OK), found)
+            return _typed_ips(res, found)
         ips.update(ctx.cached("fofa", clause, _producer))
     return list(ips)
 
@@ -622,80 +712,92 @@ def _discover_via_zoomeye(host: str, favicon_hash: Optional[int], ctx: _RunCtx) 
     if not key and not (rotator and getattr(rotator, "has_keys", False)):
         return []
     try:
-        from recon.main_recon_modules.zoomeye_enrich import _zoomeye_search
+        from recon.main_recon_modules.zoomeye_enrich import _zoomeye_breaker, _zoomeye_query
+        from recon.helpers import circuit_breaker as cb
     except Exception:
         return []
+    keys = cb.KeyPool(rotator, key, label="ZoomEye")
+    breaker = _zoomeye_breaker()
     queries = [f'ssl.cert.subject.cn="{host}"']
     if favicon_hash not in (None, "", 0):
         queries.append(f'iconhash="{favicon_hash}"')
     ips: Set[str] = set()
     for q in queries:
         def _producer(q=q):
-            if not ctx.budget.take():
-                return []
-            try:
-                rows, _ = _zoomeye_search(q, key, rotator, 100, timeout=ctx.timeout)
-            except Exception:
-                return []
-            out = []
-            for row in (rows or []):
-                ip = row.get("ip") if isinstance(row, dict) else None
-                if ip and not _ip_in_cdn_ranges(ip):
-                    out.append(ip)
-            return out
+            skip = ctx.admit(breaker)
+            if skip is not None:
+                return skip
+            res = _zoomeye_query(q, keys, 100, timeout=ctx.timeout, admitted=True)
+            rows = (res.data or ([], 0))[0]
+            found = [row.get("ip") for row in rows
+                     if isinstance(row, dict) and row.get("ip")
+                     and not _ip_in_cdn_ranges(row.get("ip"))]
+            if res.answered:
+                return _typed_ips(cb.CallResult(rows, cb.Outcome.OK), found)
+            return _typed_ips(res, found)
         ips.update(ctx.cached("zoomeye", q, _producer))
     return list(ips)
 
 
 def _discover_via_otx(domain: str, ctx: _RunCtx) -> List[str]:
     """AlienVault OTX passive DNS A/AAAA records (unwaf fetchIPsFromOTX)."""
-    from recon.main_recon_modules.virustotal_enrich import _effective_key
-    key = _effective_key(ctx.settings.get("OTX_API_KEY", ""), ctx.settings.get("OTX_KEY_ROTATOR"))
+    from recon.helpers import circuit_breaker as cb
+    from recon.main_recon_modules.otx_enrich import _otx_breaker
+    keys = cb.KeyPool(ctx.settings.get("OTX_KEY_ROTATOR"), ctx.settings.get("OTX_API_KEY", "") or "",
+                      label="OTX")
+    breaker = _otx_breaker("passive_dns")
 
     def _producer():
+        if not breaker.allow():
+            return cb.CallResult([], cb.Outcome.SKIPPED, breaker.detail)
         url = f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns"
-        headers = {"User-Agent": _UA}
-        if key:
-            headers["X-OTX-API-KEY"] = key
-        try:
-            resp = requests.get(url, headers=headers, timeout=ctx.timeout)
-            if resp.status_code != 200:
-                return []
-            records = resp.json().get("passive_dns", []) or []
-        except (requests.RequestException, ValueError):
-            return []
+
+        def send(key):
+            headers = {"User-Agent": _UA}
+            if key:
+                headers["X-OTX-API-KEY"] = key
+            return requests.get(url, headers=headers, timeout=ctx.timeout), bool(key)
+
+        def classify(sent):
+            resp, keyed = sent
+            return cb.json_result(resp, keyed=keyed)
+
+        res = cb.guarded_call(breaker, send, classify, keys=keys, admitted=True)
         out = []
-        for rec in records:
-            if rec.get("record_type") in ("A", "AAAA"):
-                ip = rec.get("address")
-                if ip and _is_ip(ip):
-                    out.append(ip)
-        return out
+        if res.ok:
+            for rec in (res.data or {}).get("passive_dns", []) or []:
+                if rec.get("record_type") in ("A", "AAAA"):
+                    ip = rec.get("address")
+                    if ip and _is_ip(ip):
+                        out.append(ip)
+        return _typed_ips(res, out)
 
     return ctx.cached("otx", domain, _producer)
 
 
 def _discover_via_virustotal(domain: str, ctx: _RunCtx) -> List[str]:
     """VirusTotal passive DNS (RedAmon addition; reuses the VT resolutions client)."""
-    from recon.main_recon_modules.virustotal_enrich import _effective_key, _vt_get
+    from recon.helpers import circuit_breaker as cb
+    from recon.main_recon_modules.virustotal_enrich import _effective_key, _vt_breaker, _vt_call
     key = _effective_key(ctx.settings.get("VIRUSTOTAL_API_KEY", ""), ctx.settings.get("VIRUSTOTAL_KEY_ROTATOR"))
     if not key:
         return []
+    keys = cb.KeyPool(ctx.settings.get("VIRUSTOTAL_KEY_ROTATOR"),
+                      (ctx.settings.get("VIRUSTOTAL_API_KEY", "") or "").strip(), label="VirusTotal")
+    breaker = _vt_breaker()
 
     def _producer():
-        try:
-            data = _vt_get(f"domains/{domain}/resolutions?limit=40",
-                           ctx.settings.get("VIRUSTOTAL_API_KEY", ""),
-                           ctx.settings.get("VIRUSTOTAL_KEY_ROTATOR"),
-                           timeout=ctx.timeout)
-        except Exception:
-            return []
+        if not breaker.allow():
+            return cb.CallResult([], cb.Outcome.SKIPPED, breaker.detail)
+        res = _vt_call(f"domains/{domain}/resolutions?limit=40", keys, timeout=ctx.timeout,
+                       admitted=True)
         out = []
-        for item in (data or {}).get("data", []) or []:
-            ip = (item.get("attributes") or {}).get("ip_address")
-            if ip and _is_ip(ip):
-                out.append(ip)
-        return out
+        if res.ok:
+            for item in (res.data or {}).get("data", []) or []:
+                ip = (item.get("attributes") or {}).get("ip_address")
+                if ip and _is_ip(ip):
+                    out.append(ip)
+        return _typed_ips(res, out)
 
     return ctx.cached("virustotal", domain, _producer)
 
@@ -704,60 +806,94 @@ def _discover_via_virustotal(domain: str, ctx: _RunCtx) -> List[str]:
 # Passive-DNS sources (new keys)
 # ---------------------------------------------------------------------------
 
+def _passive_dns_breaker(provider: str, endpoint: str):
+    from recon.helpers import circuit_breaker as cb
+    label = {"securitytrails": "SecurityTrails", "viewdns": "ViewDNS"}.get(provider, provider)
+    return cb.get_breaker(f"{provider}:{endpoint}", label=label, parent=provider)
+
+
 def _discover_via_securitytrails(domain: str, ctx: _RunCtx) -> List[str]:
     """SecurityTrails DNS-A history (unwaf fetchIPsFromSecurityTrails)."""
+    from recon.helpers import circuit_breaker as cb
     from recon.main_recon_modules.virustotal_enrich import _effective_key
     key = _effective_key(ctx.settings.get("SECURITYTRAILS_API_KEY", ""),
                          ctx.settings.get("SECURITYTRAILS_KEY_ROTATOR"))
     if not key:
         return []
+    keys = cb.KeyPool(ctx.settings.get("SECURITYTRAILS_KEY_ROTATOR"),
+                      (ctx.settings.get("SECURITYTRAILS_API_KEY", "") or "").strip(),
+                      label="SecurityTrails")
+    breaker = _passive_dns_breaker("securitytrails", "history")
 
     def _producer():
+        if not breaker.allow():
+            return cb.CallResult([], cb.Outcome.SKIPPED, breaker.detail)
         # Key rides in the APIKEY header — never in the URL, so error logs are safe.
         url = f"https://api.securitytrails.com/v1/history/{domain}/dns/a"
-        try:
-            resp = requests.get(url, headers={"APIKEY": key, "Accept": "application/json"},
-                                timeout=ctx.timeout)
-            if resp.status_code != 200:
-                return []
-            records = resp.json().get("records", []) or []
-        except (requests.RequestException, ValueError):
-            return []
+        res = cb.guarded_call(
+            breaker,
+            lambda k: requests.get(url, headers={"APIKEY": k, "Accept": "application/json"},
+                                   timeout=ctx.timeout),
+            lambda resp: cb.json_result(resp, keyed=True), keys=keys, admitted=True)
         out = []
-        for rec in records:
-            for val in rec.get("values", []) or []:
-                ip = val.get("ip")
-                if ip and _is_ip(ip):
-                    out.append(ip)
-        return out
+        if res.ok:
+            for rec in (res.data or {}).get("records", []) or []:
+                for val in rec.get("values", []) or []:
+                    ip = val.get("ip")
+                    if ip and _is_ip(ip):
+                        out.append(ip)
+        return _typed_ips(res, out)
 
     return ctx.cached("securitytrails", domain, _producer)
 
 
+def _viewdns_classify(resp):
+    """ViewDNS reports errors inside a 200 body. Read only to classify."""
+    from recon.helpers import circuit_breaker as cb
+    res = cb.json_result(resp, keyed=True)
+    if not res.ok:
+        return res
+    response = (res.data or {}).get("response") if isinstance(res.data, dict) else None
+    if isinstance(response, dict) and response.get("error") and not response.get("records"):
+        text = str(response.get("error")).lower()
+        if "key" in text or "credit" in text or "quota" in text:
+            return cb.CallResult(None, cb.Outcome.FATAL, "key or quota refused")
+        return cb.CallResult(None, cb.Outcome.TRANSIENT, "ViewDNS error body")
+    return res
+
+
 def _discover_via_viewdns(domain: str, ctx: _RunCtx) -> List[str]:
     """ViewDNS IP-history (unwaf fetchIPsFromViewDNS). Key is in the query string."""
+    from recon.helpers import circuit_breaker as cb
     from recon.main_recon_modules.virustotal_enrich import _effective_key
     key = _effective_key(ctx.settings.get("VIEWDNS_API_KEY", ""),
                          ctx.settings.get("VIEWDNS_KEY_ROTATOR"))
     if not key:
         return []
+    keys = cb.KeyPool(ctx.settings.get("VIEWDNS_KEY_ROTATOR"),
+                      (ctx.settings.get("VIEWDNS_API_KEY", "") or "").strip(), label="ViewDNS")
+    breaker = _passive_dns_breaker("viewdns", "iphistory")
 
     def _producer():
-        url = f"https://api.viewdns.info/iphistory/?domain={quote_plus(domain)}&apikey={quote_plus(key)}&output=json"
-        try:
-            resp = requests.get(url, timeout=ctx.timeout, headers={"User-Agent": _UA})
-            if resp.status_code != 200:
-                # ViewDNS puts the key in the URL — never log resp.url / the URL.
-                return []
-            records = ((resp.json().get("response") or {}).get("records") or [])
-        except (requests.RequestException, ValueError):
-            return []
+        if not breaker.allow():
+            return cb.CallResult([], cb.Outcome.SKIPPED, breaker.detail)
+
+        def send(k):
+            # ViewDNS puts the key in the URL: only a status or an exception
+            # class name ever reaches a detail, never the URL.
+            url = (f"https://api.viewdns.info/iphistory/?domain={quote_plus(domain)}"
+                   f"&apikey={quote_plus(k)}&output=json")
+            return requests.get(url, timeout=ctx.timeout, headers={"User-Agent": _UA})
+
+        res = cb.guarded_call(breaker, send, _viewdns_classify, keys=keys, admitted=True)
         out = []
-        for rec in records:
-            ip = rec.get("ip")
-            if ip and _is_ip(ip):
-                out.append(ip)
-        return out
+        if res.ok:
+            records = ((res.data or {}).get("response") or {}).get("records") or []
+            for rec in records:
+                ip = rec.get("ip")
+                if ip and _is_ip(ip):
+                    out.append(ip)
+        return _typed_ips(res, out)
 
     return ctx.cached("viewdns", domain, _producer)
 
@@ -782,12 +918,13 @@ def _url_host(ip: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _dedup_and_filter(candidates: Dict[str, str], entry: dict, ctx: _RunCtx,
-                      meta: dict) -> List[Tuple[str, str]]:
+                      meta: dict, flagged: Set[str] = frozenset()) -> List[Tuple[str, str]]:
     """Fail-closed filter. `candidates` maps ip -> source. Returns [(ip, source)].
 
     Drops (and counts): non-routable/metadata/reserved IPs (SSRF, G11), known CDN
-    edge IPs, IPs equal to the host's current DNS resolution, and RoE-excluded
-    IPs (G2). Caps at ORIGIN_DISCOVERY_MAX_CANDIDATES.
+    edge IPs (a published edge prefix, or ``flagged`` by this run's scanners),
+    IPs equal to the host's current DNS resolution, and RoE-excluded IPs (G2).
+    Caps at ORIGIN_DISCOVERY_MAX_CANDIDATES.
     """
     resolved = entry.get("resolved_ips") or set()
     kept: List[Tuple[str, str]] = []
@@ -800,7 +937,7 @@ def _dedup_and_filter(candidates: Dict[str, str], entry: dict, ctx: _RunCtx,
         if is_non_routable_ip(ip):          # G11 — the safety-critical drop
             dropped["ssrf"] += 1
             continue
-        if _ip_in_cdn_ranges(ip):
+        if ip in flagged or _ip_in_cdn_ranges(ip):
             dropped["cdn"] += 1
             continue
         if ip in resolved:
@@ -832,6 +969,81 @@ def _extract_text(body: bytes) -> str:
     return _WS_RE.sub(" ", text).strip()
 
 
+def _operator_typed(host: str, ctx: _RunCtx) -> bool:
+    """A host or address the operator named (operator_targets), which every
+    caller of the address rule scans whatever it resolves to."""
+    hosts, networks = ctx.operator_targets
+    if host in hosts:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(address in net for net in networks if address.version == net.version)
+
+
+def _reference_hop_safe(url: str, fronted: str, ctx: _RunCtx) -> bool:
+    """The reference fetch's SSRF guard, the caller's as js_recon's downloads
+    apply it. Recon runs with host networking, so a Location naming cloud
+    metadata or an internal address would be fetched from inside the stack.
+    The fronted host's own hops pass (its address passed the pipeline's rule
+    before it was selected), and so does a host the operator typed; any other
+    host a redirect names is target-controlled and must resolve to public
+    addresses only."""
+    from recon.helpers.js_recon.hop_guard import url_host
+    host = url_host(url)
+    if host == fronted or _operator_typed(host, ctx):
+        return True
+    return is_url_safe_to_probe(url)
+
+
+def _get_hop_by_hop(url: str, headers: dict, ctx: _RunCtx):
+    """The reference GET, its redirects followed by hand (hop_guard): requests'
+    own following checks no hop. Every hop, the first URL included, passes the
+    RoE (inert without an exclusion; R-2) and _reference_hop_safe before it
+    is sent. None when a hop is refused: the host then has no reference and
+    keeps its earlier findings. Each hop waits like the first (the module's
+    rate here, the RoE clock in fetch_hop_by_hop), and a cookie a hop sets
+    rides on to the next, as requests' redirects carry it."""
+    from recon.helpers.js_recon.hop_guard import fetch_hop_by_hop, url_host
+    jar = requests.cookies.RequestsCookieJar()
+    sent: list = []
+
+    def send(_method, hop_url, *, timeout, headers, allow_redirects):
+        for earlier in sent:
+            _close_quietly(earlier)
+        sent.clear()
+        ctx.rate.wait()
+        resp = requests.get(hop_url, timeout=timeout, verify=False, allow_redirects=False,
+                            headers=headers, stream=True, cookies=jar)
+        sent.append(resp)
+        cookies = getattr(resp, "cookies", None)
+        if cookies:
+            jar.update(cookies)
+        return resp
+
+    fronted = url_host(url)
+    refusal: dict = {}
+    resp = fetch_hop_by_hop("GET", url, timeout=ctx.timeout, headers=headers,
+                            settings={"ROE_ENABLED": ctx.roe_enabled,
+                                      "ROE_EXCLUDED_HOSTS": ctx.roe_excluded},
+                            url_guard=lambda hop: _reference_hop_safe(hop, fronted, ctx),
+                            refusal=refusal, send=send, module="origin_discovery")
+    if resp is None:
+        for earlier in sent:
+            _close_quietly(earlier)
+        _log("-", f"reference fetch stopped at redirect hop {refusal.get('hop')} "
+                  f"({refusal.get('reason')}): the host keeps its earlier findings")
+    return resp
+
+
+def _close_quietly(resp) -> None:
+    try:
+        resp.close()
+    except Exception:  # noqa: BLE001 - a response that cannot close holds nothing we need
+        pass
+
+
 def _fetch(url: str, host_header: str, ctx: _RunCtx, allow_redirects: bool = False) -> Optional[dict]:
     """GET url (optionally with a forged Host), returning text/headers/status.
 
@@ -840,23 +1052,120 @@ def _fetch(url: str, host_header: str, ctx: _RunCtx, allow_redirects: bool = Fal
     internal or cloud-metadata host the G11 IP filter never saw, turning the
     probe into an SSRF pivot. The trusted reference fetch (the in-scope fronted
     host) passes allow_redirects=True so a canonical 301 (apex->www, http->https)
-    doesn't collapse its body and destroy the HTML-similarity signal.
+    doesn't collapse its body and destroy the HTML-similarity signal, hop by
+    hop through the RoE and the SSRF guard (_get_hop_by_hop).
+
+    That trusted reference fetch also returns the raw page (its ``<script
+    src>`` are where the site's own file is found) and the URL it ended on,
+    which a relative src resolves against.
     """
     headers = {"User-Agent": _UA}
     if host_header:
         headers["Host"] = host_header
     try:
-        ctx.rate.wait()
-        resp = requests.get(url, timeout=ctx.timeout, verify=False, allow_redirects=allow_redirects,
-                            headers=headers, stream=True)
+        if allow_redirects:
+            resp = _get_hop_by_hop(url, headers, ctx)
+            if resp is None:
+                return None
+        else:
+            ctx.pace()
+            resp = requests.get(url, timeout=ctx.timeout, verify=False, allow_redirects=False,
+                                headers=headers, stream=True)
+        _back_off_if_throttled(resp)
         body = resp.raw.read(_MAX_HTML_BYTES, decode_content=True) or b""
         status = resp.status_code
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
         cookies = resp.raw.headers.get_all("Set-Cookie") if hasattr(resp.raw.headers, "get_all") else resp.headers.get("Set-Cookie", "")
+        final_url = getattr(resp, "url", None) or url
         resp.close()
-        return {"text": _extract_text(body), "status": status, "headers": hdrs, "cookies": cookies}
+        out = {"text": _extract_text(body), "status": status, "headers": hdrs, "cookies": cookies}
+        if allow_redirects:
+            out.update({"html": body.decode("utf-8", "replace"), "final_url": str(final_url)})
+        return out
     except requests.RequestException:
         return None
+
+
+# ---------------------------------------------------------------------------
+# The site's own build file (item 7): a fingerprint urlscan can search, and a
+# stronger live check for every source
+# ---------------------------------------------------------------------------
+
+#: A file is big enough to fingerprint whole: a cut file gives a wrong SHA256.
+_MAX_OWN_FILE_BYTES = 20 * 1024 * 1024
+_SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*?\bsrc\s*=\s*["']?([^"'\s>]+)""", re.I)
+#: A build code: 8 or more letters and digits (at least one digit) after ".",
+#: "-" or "_", right before ".js" (app.8f3a91c2.js, index-BXy7a9Qe.js).
+_BUILD_CODE_RE = re.compile(r"[._-](?=[A-Za-z0-9]*\d)[A-Za-z0-9]{8,}\.js$", re.I)
+#: Names of files many sites ship byte for byte: their fingerprint finds
+#: thousands of unrelated visits (hash: of jquery-3.7.1 returned 10,000+).
+_SHARED_FILE_WORDS = ("framework", "webpack", "runtime", "polyfill", "vendor", "chunk-vendors",
+                      "jquery", "react", "vue", "angular", "bootstrap", "lodash", "gtag", "analytics")
+_PREFERRED_FILE_WORDS = ("main", "app", "index", "bundle")
+
+
+def _qualifying_name(name: str) -> bool:
+    low = name.lower()
+    return bool(_BUILD_CODE_RE.search(low)) and not any(w in low for w in _SHARED_FILE_WORDS)
+
+
+def _own_script(host: str, html: str, base_url: str, js_urls: List[str], in_scope) -> Optional[str]:
+    """The site's own build file: on the fronted host or another in-scope host
+    (``in_scope(host)`` applies the scope and the RoE), with a build code, not
+    a shared framework file. From the reference page's ``<script src>`` first,
+    then the crawler's JS list; ``main``/``app``/``index``/``bundle`` first."""
+    from urllib.parse import urljoin
+    found: List[str] = []
+    for src in _SCRIPT_SRC_RE.findall(html or ""):
+        found.append(urljoin(base_url or f"https://{host}/", src.strip()))
+    found += [u for u in js_urls or [] if isinstance(u, str)]
+    kept: List[str] = []
+    for url in found:
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            continue
+        name = (parsed.path or "").rsplit("/", 1)[-1]
+        file_host = (parsed.hostname or "").lower()
+        if (parsed.scheme in ("http", "https") and file_host and _qualifying_name(name)
+                and (file_host == host.lower() or in_scope(file_host)) and url not in kept):
+            kept.append(url)
+    if not kept:
+        return None
+    preferred = [u for u in kept if any(urlparse(u).path.rsplit("/", 1)[-1].lower().startswith(w)
+                                        for w in _PREFERRED_FILE_WORDS)]
+    return (preferred or kept)[0]
+
+
+def _file_sha256(url: str, host_header: str, ctx: _RunCtx, from_edge_ok: bool = False) -> Optional[str]:
+    """SHA256 of the uncompressed body (what urlscan indexes), or None: a
+    redirect is never followed and a body over 20 MB is skipped. A suspect's
+    answer that carries an edge's headers went through the CDN, so it proves
+    no bypass; the site's own copy, read from the fronted host, always does
+    (``from_edge_ok``)."""
+    import hashlib
+    if not is_url_safe_to_probe(url):
+        return None
+    headers = {"User-Agent": _UA}
+    if host_header:
+        headers["Host"] = host_header
+    try:
+        ctx.pace()
+        resp = requests.get(url, timeout=ctx.timeout, verify=False, allow_redirects=False,
+                            headers=headers, stream=True)
+        _back_off_if_throttled(resp)
+        try:
+            if resp.status_code != 200 or (not from_edge_ok and edge_from_headers(
+                    {k.lower(): v for k, v in resp.headers.items()}) is not None):
+                return None
+            body = resp.raw.read(_MAX_OWN_FILE_BYTES + 1, decode_content=True) or b""
+        finally:
+            resp.close()
+    except requests.RequestException:
+        return None
+    if not body or len(body) > _MAX_OWN_FILE_BYTES:
+        return None
+    return hashlib.sha256(body).hexdigest()
 
 
 def _compare_html(a: str, b: str) -> float:
@@ -920,66 +1229,27 @@ def _overall_score(html_sim: float, cert: float, hdr: float, ref_status: int, ca
 
 
 def _response_has_waf_headers(resp: dict) -> bool:
-    hdrs = resp.get("headers", {})
-    for sig in _WAF_HEADER_SIGNATURES:
-        if hdrs.get(sig):
-            return True
-    server = (hdrs.get("server") or "").lower()
-    return any(tok in server for tok in _WAF_SERVER_TOKENS)
+    return edge_from_headers(resp.get("headers")) is not None
 
 
 def _fetch_peer_cert(host_or_ip: str, sni: str, port: int, timeout: int) -> Optional[dict]:
-    """TLS-dial host_or_ip:port with SNI=sni, return {serial, cn, sans}."""
-    ctx_ssl = ssl.create_default_context()
-    ctx_ssl.check_hostname = False
-    ctx_ssl.verify_mode = ssl.CERT_NONE
+    """TLS-dial host_or_ip:port with SNI=sni, return {serial, cn, sans} or None."""
     try:
-        with socket.create_connection((host_or_ip, port), timeout=timeout) as sock:
-            with ctx_ssl.wrap_socket(sock, server_hostname=sni) as ssock:
-                der = ssock.getpeercert(binary_form=True)
-                cert = ssock.getpeercert()  # decoded (verify off still returns fields on 3.11+? no)
+        return _tls_handshake_cert(host_or_ip, sni, port, timeout)
     except (OSError, ssl.SSLError, ValueError):
         return None
-    # getpeercert() returns {} with CERT_NONE, so parse the DER for the fields.
-    return _parse_cert_der(der, cert)
-
-
-def _parse_cert_der(der: bytes, decoded: dict) -> Optional[dict]:
-    serial = None
-    cn = None
-    sans: Set[str] = set()
-    # decoded is usually {} under CERT_NONE; fall back to a DER parse via cryptography
-    try:
-        from cryptography import x509
-        from cryptography.hazmat.backends import default_backend
-        c = x509.load_der_x509_certificate(der, default_backend())
-        serial = str(c.serial_number)
-        try:
-            cn = c.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value
-        except Exception:
-            cn = None
-        try:
-            ext = c.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-            sans = {n.lower() for n in ext.value.get_values_for_type(x509.DNSName)}
-        except Exception:
-            sans = set()
-    except Exception:
-        if decoded:
-            serial = decoded.get("serialNumber")
-            for tup in decoded.get("subject", ()):
-                for k, v in tup:
-                    if k == "commonName":
-                        cn = v
-            sans = {v.lower() for (k, v) in decoded.get("subjectAltName", ()) if k == "DNS"}
-    if serial is None and cn is None and not sans:
-        return None
-    return {"serial": serial, "cn": cn, "sans": sans}
 
 
 def _compare_certs(host: str, ip: str, port: int, ctx: _RunCtx) -> float:
-    ref = _fetch_peer_cert(host, host, port, timeout=min(ctx.timeout, 5))
-    cand = _fetch_peer_cert(ip, host, port, timeout=min(ctx.timeout, 5))
-    if not ref or not cand:
+    def dial(target: str) -> Optional[dict]:
+        ctx.pace()
+        return _fetch_peer_cert(target, host, port, timeout=min(ctx.timeout, 5))
+
+    ref = ctx.reference_cert(host, port, lambda: dial(host))
+    if not ref:
+        return 0.0
+    cand = dial(ip)
+    if not cand:
         return 0.0
     score = 0.0
     if ref["serial"] and cand["serial"] and ref["serial"] == cand["serial"]:
@@ -993,12 +1263,83 @@ def _compare_certs(host: str, ip: str, port: int, ctx: _RunCtx) -> float:
     return score
 
 
-def _score_candidate(host: str, reference: dict, ip: str, ctx: _RunCtx) -> Optional[dict]:
+# A candidate whose default certificate is not the target's is likely a shared
+# edge serving the brand by name: never above Medium (severity is High at 80).
+_SHARED_EDGE_MAX_CONFIDENCE = 79.0
+
+
+def _default_cert_check(host: str, ip: str, port: int, ctx: _RunCtx) -> Tuple[str, str]:
+    """The certificate ``ip`` presents to a client that sends no SNI.
+
+    A dedicated origin answers with its own certificate; a shared edge answers
+    with a generic or another tenant's one, even though it serves the brand's
+    page and certificate when asked by name. Returns (status, detail), status
+    one of "target", "foreign" or "not_checked". A check that could not run is
+    never evidence either way.
+
+    The candidate came from passive sources and is untrusted: the routability
+    guard is applied again right before the dial, nothing it returns is
+    followed, and the dial obeys the RoE, the module's rate limit, the RoE
+    ceiling and host health.
+    """
+    from recon.helpers import circuit_breaker as cb
+    if is_non_routable_ip(ip):
+        return "not_checked", "non-routable address"
+    if ctx.roe_enabled and _is_roe_excluded(ip, ctx.roe_excluded):
+        return "not_checked", "excluded by the rules of engagement"
+    target = f"https://{_url_host(ip)}:{port}"
+    if not cb.host_health.allow(target):
+        return "not_checked", "host marked unreachable"
+    ctx.pace()
+    try:
+        cert = _tls_handshake_cert(ip, None, port, min(ctx.timeout, 5))
+    except (OSError, ssl.SSLError, ValueError) as e:
+        cb.host_health.record_failure(target, e)
+        return "not_checked", _tls_failure_reason(e, port)
+    cb.host_health.record_alive(target)
+    if not cert:
+        return "not_checked", "no certificate presented"
+    domain = (org_domain(host) or host or "").lower()
+    return ("target", "") if domain and _cert_covers(cert, domain) else ("foreign", "")
+
+
+def _confirm_candidate(host: str, reference: dict, ip: str, ctx: _RunCtx,
+                       own_file: Optional[dict] = None) -> Optional[dict]:
+    """Score the candidate; if it passes, weigh its default certificate in."""
+    match = _score_candidate(host, reference, ip, ctx, own_file=own_file)
+    if not match:
+        return None
+    port = match["port"] if match["port"] in _TLS_PORTS else 443
+    status, detail = _default_cert_check(host, ip, port, ctx)
+    if status == "foreign":
+        match["confidence_score"] = min(match["confidence_score"], _SHARED_EDGE_MAX_CONFIDENCE)
+        match["default_cert_note"] = "default certificate does not belong to the target"
+    elif status == "target":
+        match["default_cert_note"] = "default certificate belongs to the target"
+    else:
+        match["default_cert_note"] = f"default certificate: not checked ({detail})"
+    return match
+
+
+#: An origin that served the site's own build file byte for byte is the site.
+_FILE_MATCH_MIN_CONFIDENCE = 85.0
+
+
+def _score_candidate(host: str, reference: dict, ip: str, ctx: _RunCtx,
+                     own_file: Optional[dict] = None) -> Optional[dict]:
     """Probe the candidate IP (direct + host-header) across web ports; return the
-    best confirmed match >= threshold, mirroring unwaf's verification loop."""
+    best confirmed match >= threshold, mirroring unwaf's verification loop.
+
+    With the host's own build file (``own_file``: url path, its host, SHA256),
+    the attempt with the best page score, passing or not, is asked for that
+    file once: the same bytes confirm at 85 or more, even for a single-page app
+    whose reference page has no text to compare."""
     best: Optional[dict] = None
+    best_attempt: Optional[dict] = None
     port_timeout = max(2.0, min(ctx.timeout / 5.0, 5.0))  # unwaf: timeout/5, floor 2s
     for port in WEB_PORTS:
+        # A connect is a packet to the candidate like any fetch: same rate limits.
+        ctx.pace()
         if not _port_open(ip, port, port_timeout):
             continue  # closed/filtered — don't spend HTTP + TLS timeouts on it
         scheme = "https" if port in _TLS_PORTS else "http"
@@ -1006,38 +1347,213 @@ def _score_candidate(host: str, reference: dict, ip: str, ctx: _RunCtx) -> Optio
         cert = _compare_certs(host, ip, port, ctx) if port in _TLS_PORTS else 0.0
         for method, host_header in (("direct", ""), ("host-header", host)):
             resp = _fetch(url, host_header, ctx)
-            if resp is None or resp["status"] >= 500 or _response_has_waf_headers(resp):
+            # A 403 from the candidate is a deny wall: two identical "access
+            # denied" pages say nothing about bypassing anything. Another 4xx
+            # (an API origin's 401/404 at /) is scored like any page.
+            if (resp is None or resp["status"] >= 500 or resp["status"] == 403
+                    or _response_has_waf_headers(resp)):
                 continue
             html_sim = _compare_html(reference["text"], resp["text"])
             hdr = 0.0 if resp["status"] >= 400 else _compare_headers(reference, resp)
             score = _overall_score(html_sim, cert, hdr, reference["status"], resp["status"]) * 100.0
+            attempt = {
+                "matched_ip": ip, "port": port, "method": method,
+                "confidence_score": round(score, 1),
+                "html_similarity": round(html_sim * 100, 1),
+                "cert_match": round(cert * 100, 1),
+                "header_match": round(hdr * 100, 1),
+                "status_code": resp["status"],
+                "url": url,
+            }
+            if best_attempt is None or score > best_attempt["confidence_score"]:
+                best_attempt = attempt
             # F4: when the fronted host serves no comparable HTML (empty body / a
             # JSON API), the 60% HTML weight is unavailable and the score can't
             # reach the threshold — but an exact TLS match (cert >= 0.5 = serial or
-            # CN+SAN) is a definitive same-server signal, so confirm on it.
+            # CN+SAN) is a definitive same-server signal, so confirm on it. Two
+            # empty bodies compare as identical, so without that match there is
+            # nothing to confirm.
             cert_definitive = (not reference["text"]) and port in _TLS_PORTS and cert >= 0.5
+            if not reference["text"] and not cert_definitive:
+                continue
             passed = score > ctx.threshold or cert_definitive
             eff_score = max(score, cert * 100.0) if cert_definitive else score
             if passed and (best is None or eff_score > best["confidence_score"]):
-                best = {
-                    "matched_ip": ip, "port": port, "method": method,
-                    "confidence_score": round(eff_score, 1),
-                    "html_similarity": round(html_sim * 100, 1),
-                    "cert_match": round(cert * 100, 1),
-                    "header_match": round(hdr * 100, 1),
-                    "status_code": resp["status"],
-                    "url": url,
-                }
+                best = {**attempt, "confidence_score": round(eff_score, 1)}
+    if own_file and best_attempt is not None:
+        base = best or best_attempt
+        port = base["port"]
+        scheme = "https" if port in _TLS_PORTS else "http"
+        sha = _file_sha256(f"{scheme}://{_url_host(ip)}:{port}{own_file['path']}",
+                           own_file["host"], ctx)
+        if sha and sha == own_file["sha256"]:
+            best = {**base, "file_match": True,
+                    "confidence_score": max(base["confidence_score"], _FILE_MATCH_MIN_CONFIDENCE)}
+        elif best is not None:
+            best["file_match"] = False
     return best
+
+
+# ---------------------------------------------------------------------------
+# urlscan (item 7): old addresses from the visits the URLScan module already
+# downloaded, and the visits that loaded the site's own build file
+# ---------------------------------------------------------------------------
+
+_URLSCAN_HISTORY_PER_HOST = 5
+_URLSCAN_MAX_FILE_SEARCHES = 3
+#: More than this many other registrable domains loaded the "own" file: it is
+#: shared after all (a framework that slipped through), so none of it counts.
+_SHARED_FILE_MAX_DOMAINS = 5
+URLSCAN_HASH_BREAKER = "urlscan:hash"
+
+
+class _UrlscanSource:
+    """Origin Discovery's urlscan source for one run. It only proposes
+    suspects; the module's filter and live check decide. It never submits a
+    scan, and the queries hold only a fingerprint or a file name."""
+
+    def __init__(self, combined_result: dict, ctx: _RunCtx):
+        settings = ctx.settings
+        self.ctx = ctx
+        self.api_key = settings.get("URLSCAN_API_KEY", "") or ""
+        self.key_rotator = settings.get("URLSCAN_KEY_ROTATOR")
+        self.entries = [e for e in ((combined_result.get("urlscan") or {}).get("entries") or [])
+                        if isinstance(e, dict)]
+        self.js_urls = [u for u in ((combined_result.get("resource_enum") or {}).get("js_urls") or [])
+                        if isinstance(u, str)]
+        self._combined = combined_result
+        self._lock = threading.Lock()
+        self._searches = 0
+        self._by_sha: Dict[str, List[Tuple[str, str]]] = {}
+
+    def in_scope(self, host: str) -> bool:
+        from graph_db.mixins.recon.scope import scan_root_for_host
+        h = (host or "").lower()
+        if not h or (self.ctx.roe_enabled and _is_roe_excluded(h, self.ctx.roe_excluded)):
+            return False
+        try:
+            return bool(scan_root_for_host(h, self._combined))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def history(self, host: str, entry: dict, flagged: Set[str]) -> List[Tuple[str, str]]:
+        """Clue 1: the addresses visits of exactly this host recorded, newest
+        first, without the edge and the host's current addresses, at most 5."""
+        resolved = entry.get("resolved_ips") or set()
+        rows = sorted((e for e in self.entries
+                       if (e.get("domain") or "").lower() == host.lower() and e.get("ip")),
+                      key=lambda e: e.get("scan_time") or "", reverse=True)
+        out: List[Tuple[str, str]] = []
+        for e in rows:
+            ip = str(e["ip"])
+            if ip in resolved or ip in flagged or _ip_in_cdn_ranges(ip) or any(ip == o for o, _ in out):
+                continue
+            out.append((ip, (e.get("scan_time") or "")[:10]))
+            if len(out) >= _URLSCAN_HISTORY_PER_HOST:
+                break
+        return out
+
+    def own_file(self, host: str, reference: Optional[dict]) -> Optional[dict]:
+        """The host's own build file, downloaded once: {url, path, host, name, sha256}."""
+        if not reference:
+            return None
+        url = _own_script(host, reference.get("html") or "", reference.get("final_url") or "",
+                          self.js_urls, self.in_scope)
+        if not url:
+            _log("-", f"{host}: no own file")
+            return None
+        parsed = urlparse(url)
+        sha = _file_sha256(url, "", self.ctx, from_edge_ok=True)
+        if not sha:
+            return None
+        return {"url": url, "path": parsed.path + (f"?{parsed.query}" if parsed.query else ""),
+                "host": (parsed.hostname or "").lower(), "name": parsed.path.rsplit("/", 1)[-1],
+                "sha256": sha}
+
+    def _search(self, query: str, host: str) -> Optional[list]:
+        """The visits found, or None when the cap or the budget refused the search."""
+        with self._lock:
+            refused = self._searches >= _URLSCAN_MAX_FILE_SEARCHES
+            if not refused:
+                self._searches += 1
+        if refused or not self.ctx.budget.take():
+            self.ctx.note_miss()
+            return None
+        from recon.main_recon_modules import urlscan_enrich as us
+        results = us.urlscan_search(
+            query, self.api_key, max_results=100, key_rotator=self.key_rotator,
+            breaker_key=URLSCAN_HASH_BREAKER, caller="hash", root=host, page=False,
+            local_refusals=True, budget=us.search_budget(self.ctx.settings))
+        return [r for r in results if isinstance(r, dict)]
+
+    def _filter(self, results: list) -> List[Tuple[str, str]]:
+        """Keep a visit whose page is a bare IP or an in-scope host; other
+        domains are counted, never stored or probed."""
+        kept: List[Tuple[str, str]] = []
+        others: Set[str] = set()
+        for r in results:
+            page = r.get("page") or {}
+            domain = (page.get("domain") or "").lower()
+            ip = str(page.get("ip") or "")
+            if not domain or not ip:
+                continue
+            if _is_ip(domain) or self.in_scope(domain):
+                kept.append((ip, (((r.get("task") or {}).get("time")) or "")[:10]))
+            else:
+                others.add(org_domain(domain) or domain)
+        if len(others) > _SHARED_FILE_MAX_DOMAINS:
+            _log("-", f"shared file: {len(others)} other domains loaded it; its visits are ignored")
+            return []
+        return kept
+
+    def file_suspects(self, host: str, own: Optional[dict]) -> Tuple[List[Tuple[str, str]], str]:
+        """Clue 2: hash:<sha256>, then filename:"<name>" only when the hash
+        search found nothing. Hosts sharing the file share the search."""
+        if not own:
+            return [], ""
+        with self._lock:
+            if own["sha256"] in self._by_sha:
+                return self._by_sha[own["sha256"]], "urlscan_hash"
+        source = "urlscan_hash"
+        results = self._search(f"hash:{own['sha256']}", host)
+        if results is not None and not results and _BUILD_CODE_RE.search(own["name"]):
+            source = "urlscan_filename"
+            results = self._search(f'filename:"{own["name"]}"', host)
+        if results is None:
+            # Not an answer: a host sharing the file asks again, and is cut too.
+            return [], source
+        suspects = self._filter(results)
+        with self._lock:
+            self._by_sha[own["sha256"]] = suspects
+        return suspects, source
+
+
+def _urlscan_source_on(settings: dict) -> bool:
+    # URLScan off means neither the URLScan module nor Origin Discovery
+    # contacts urlscan, whatever this switch says (presets and the API set
+    # settings without the form).
+    return bool(settings.get("ORIGIN_DISCOVERY_URLSCAN", True) and settings.get("URLSCAN_ENABLED"))
 
 
 # ---------------------------------------------------------------------------
 # Per-host orchestration
 # ---------------------------------------------------------------------------
 
-def _gather_candidates(host: str, entry: dict, ctx: _RunCtx, meta: dict) -> Dict[str, str]:
-    """Run every enabled source for one host; map ip -> first source. Never raises."""
-    domain = _registrable_domain(host)
+_KEY_FROM_HOST = object()
+
+
+def _gather_candidates(host: str, entry: dict, ctx: _RunCtx, meta: dict,
+                       key=_KEY_FROM_HOST, urlscan: Optional[_UrlscanSource] = None,
+                       own_file: Optional[dict] = None,
+                       flagged: Set[str] = frozenset()) -> Dict[str, str]:
+    """Run every enabled source for one host; map ip -> first source. Never raises.
+
+    ``key`` is the name the domain-keyed sources (SPF/MX, crt.sh, the
+    ``<word>.<key>`` wordlist, passive DNS) query: from ``_candidate_key_rule``,
+    else the host's registrable domain. An IP literal, a name on a public
+    suffix, or a None key gets none of them, so only the host-keyed scanners run.
+    """
+    domain = org_domain(host) if key is _KEY_FROM_HOST else key
     favicon = _favicon_hash_for_host(host, entry.get("favicon_hash"), ctx)
     if favicon is not None:
         entry["favicon_hash"] = favicon
@@ -1050,11 +1566,36 @@ def _gather_candidates(host: str, entry: dict, ctx: _RunCtx, meta: dict) -> Dict
                 candidates.setdefault(ip, name)
                 methods.add(method)
         except Exception as e:  # never-raise per source
+            ctx.note_miss()
             meta.setdefault("errors", {})[name] = str(e)[:200]
             # surface it (e.g. an invalid API key) instead of a silent empty result
             _log("-", f"{host}: source '{name}' failed: {str(e)[:120]}")
 
-    if ctx.settings.get("ORIGIN_DISCOVERY_KEYLESS", True):
+    # First: the cheapest and most specific source, so the candidate cap
+    # never pushes its suspects out. The visit date rides in meta.
+    if urlscan is not None:
+        seen = meta.setdefault("urlscan_seen", {})
+
+        def _history():
+            found = urlscan.history(host, entry, flagged)
+            for ip, when in found:
+                seen.setdefault(ip, when)
+            return [ip for ip, _ in found]
+
+        def _file(kind: str):
+            def run():
+                suspects, source = urlscan.file_suspects(host, own_file)
+                if source != kind:
+                    return []
+                for ip, when in suspects:
+                    seen.setdefault(ip, when)
+                return [ip for ip, _ in suspects]
+            return run
+        _run("urlscan_history", "ip_history", _history)
+        _run("urlscan_hash", "file_hash", _file("urlscan_hash"))
+        _run("urlscan_filename", "file_name", _file("urlscan_filename"))
+
+    if domain and ctx.settings.get("ORIGIN_DISCOVERY_KEYLESS", True):
         # Keyed by the registrable domain so N fronted subdomains of one domain
         # don't each re-resolve the same ~30 subdomains / SPF+MX / up-to-500 crt.sh
         # SANs (F2). Cache stores only non-empty results (transient failures retry).
@@ -1066,9 +1607,10 @@ def _gather_candidates(host: str, entry: dict, ctx: _RunCtx, meta: dict) -> Dict
         _run("censys", "cert_san", lambda: _discover_via_censys(host, ctx))
         _run("fofa", "cert_san", lambda: _discover_via_fofa(host, favicon, ctx))
         _run("zoomeye", "cert_san", lambda: _discover_via_zoomeye(host, favicon, ctx))
-        _run("otx", "passive_dns", lambda: _discover_via_otx(domain, ctx))
-        _run("virustotal", "passive_dns", lambda: _discover_via_virustotal(domain, ctx))
-    if ctx.settings.get("ORIGIN_DISCOVERY_PASSIVE_DNS", True):
+        if domain:
+            _run("otx", "passive_dns", lambda: _discover_via_otx(domain, ctx))
+            _run("virustotal", "passive_dns", lambda: _discover_via_virustotal(domain, ctx))
+    if domain and ctx.settings.get("ORIGIN_DISCOVERY_PASSIVE_DNS", True):
         _run("securitytrails", "passive_dns", lambda: _discover_via_securitytrails(domain, ctx))
         _run("viewdns", "passive_dns", lambda: _discover_via_viewdns(domain, ctx))
 
@@ -1085,40 +1627,117 @@ _METHOD_LABEL = {
     "censys": "cert_san", "fofa": "cert_san", "zoomeye": "cert_san",
     "otx": "passive_dns", "virustotal": "passive_dns",
     "securitytrails": "passive_dns", "viewdns": "passive_dns",
+    "urlscan_history": "ip_history", "urlscan_hash": "file_hash", "urlscan_filename": "file_name",
 }
 
 
-def _process_host(host: str, entry: dict, ctx: _RunCtx) -> Tuple[List[dict], dict]:
+def _candidate_key_rule(combined_result: dict):
+    """host -> the candidate key (§4.9, REC-30).
+
+    The org when the org is in scope (a group has it as its scan root, or
+    ownership was proven at <prefix>.<org>), else the group's own scan root:
+    the active probes then never reach an org-derived candidate the operator
+    did not put in scope. A file without scope groups (a legacy file, partial
+    recon, IP mode) keeps the host's registrable domain.
+    """
+    from recon.helpers.org_work import org_in_scope
+    metadata = combined_result.get("metadata") or {}
+    groups = combined_result.get("scope_groups") or []
+    scan_root = str(metadata.get("root_domain") or combined_result.get("domain") or "").lower()
+    org = str(metadata.get("org_domain") or "").lower()
+    if not groups or not org or not scan_root or metadata.get("ip_mode"):
+        return org_domain
+    if org == scan_root or org_in_scope(org, groups):
+        return lambda host: org if org_domain(host) else None
+    _log("*", f"candidate key: {scan_root} (org not in scope)")
+
+    def _scan_root_key(host):
+        h = str(host or "").lower()
+        under = h == scan_root or h.endswith("." + scan_root)
+        return scan_root if under and org_domain(h) else None
+    return _scan_root_key
+
+
+def _reference(host: str, ctx: _RunCtx) -> Optional[dict]:
+    # The in-scope fronted host: follow its canonical redirects so a 301
+    # doesn't yield an empty body (candidate probes never follow: SSRF).
+    return (_fetch(f"https://{host}", "", ctx, allow_redirects=True)
+            or _fetch(f"http://{host}", "", ctx, allow_redirects=True))
+
+
+def _own_file_source(ctx: _RunCtx, combined_result: dict, urlscan: Optional[_UrlscanSource]):
+    """The own-file lookup the live check uses for every source, with or
+    without the urlscan switch."""
+    return urlscan if urlscan is not None else _UrlscanSource(combined_result, ctx)
+
+
+#: Why a fronted host was not fully checked: the reason its coverage gap gives.
+_CUT_BUDGET = "keyed-search budget exhausted"
+_CUT_SOURCE = "a candidate source did not answer"
+_CUT_REFERENCE = "the fronted host did not answer the reference fetch for comparison"
+_CUT_CHECK = "a candidate check failed"
+_CUT_CRASH = "processing the host failed"
+
+
+def _process_host(host: str, entry: dict, ctx: _RunCtx, key=_KEY_FROM_HOST,
+                  flagged: Set[str] = frozenset(), urlscan: Optional[_UrlscanSource] = None,
+                  files: Optional[_UrlscanSource] = None) -> Tuple[List[dict], dict]:
+    """The host's confirmed origins and its meta. ``meta["unchecked"]`` names
+    why the host was not fully checked: a source or a candidate the run never
+    asked would otherwise read as "no origin", and its findings be pruned."""
     meta: dict = {"candidates": [], "methods": [], "errors": {}}
-    candidates = _gather_candidates(host, entry, ctx, meta)
-    kept = _dedup_and_filter(candidates, entry, ctx, meta)
+    misses, refused = ctx.misses, ctx.budget.refused
+    reference = own = None
+    if urlscan is not None:
+        # The file search needs the reference page's scripts: the same request, earlier.
+        reference = _reference(host, ctx)
+        own = urlscan.own_file(host, reference)
+    candidates = _gather_candidates(host, entry, ctx, meta, key=key, urlscan=urlscan,
+                                    own_file=own, flagged=flagged)
+    if ctx.budget.refused > refused:
+        meta["unchecked"] = _CUT_BUDGET
+    elif ctx.misses > misses:
+        meta["unchecked"] = _CUT_SOURCE
+    elif urlscan is not None and reference is None:
+        meta["unchecked"] = _CUT_REFERENCE
+    kept = _dedup_and_filter(candidates, entry, ctx, meta, flagged=flagged)
     meta["candidates"] = [ip for ip, _ in kept]
     if not kept:
         return [], meta
 
-    # Reference is the in-scope fronted host: follow its canonical redirects so a
-    # 301 doesn't yield an empty body (candidate probes below never follow — SSRF).
-    reference = (_fetch(f"https://{host}", "", ctx, allow_redirects=True)
-                 or _fetch(f"http://{host}", "", ctx, allow_redirects=True))
+    if reference is None:
+        reference = _reference(host, ctx)
+        if reference is not None and files is not None:
+            own = files.own_file(host, reference)
     if reference is None:
         meta["errors"]["reference"] = "could not fetch the fronted host for comparison"
+        meta["unchecked"] = _CUT_REFERENCE
         return [], meta
+    if own:
+        meta["own_file"] = own["path"]
+    seen = meta.get("urlscan_seen") or {}
 
     confirmed: List[dict] = []
     with ThreadPoolExecutor(max_workers=ctx.workers) as ex:
-        futs = {ex.submit(_score_candidate, host, reference, ip, ctx): (ip, source)
+        futs = {ex.submit(_confirm_candidate, host, reference, ip, ctx, own): (ip, source)
                 for ip, source in kept}
         for fut in as_completed(futs):
             ip, source = futs[fut]
             try:
                 match = fut.result()
             except Exception:
+                meta.setdefault("unchecked", _CUT_CHECK)
                 match = None
             if not match:
                 continue
+            seen_at = seen.get(ip) if source.startswith("urlscan") else None
+            parts = [source] + ([f"seen {seen_at}"] if seen_at else []) + [
+                match["method"], f"score {match['confidence_score']}%"]
+            if match.get("file_match"):
+                parts.append(f"same {own['name']}")
             confirmed.append({
                 "type": "waf_bypass",
-                "severity": "high",
+                "severity": "high" if match["confidence_score"] >= 80 else "medium",
                 "name": "Origin Server Exposed (CDN Bypass)",
                 "subdomain": host,
                 "matched_ip": match["matched_ip"],
@@ -1133,9 +1752,11 @@ def _process_host(host: str, entry: dict, ctx: _RunCtx) -> Tuple[List[dict], dic
                 "cert_match": match["cert_match"],
                 "header_match": match["header_match"],
                 "status_code": match["status_code"],
-                "evidence": (f"{host} → {match['matched_ip']}:{match['port']} "
-                             f"({source}, {match['method']}, score {match['confidence_score']}%)"),
+                "evidence": (f"{host} → {match['matched_ip']}:{match['port']} ({', '.join(parts)})"
+                             + (f"; {match['default_cert_note']}" if match.get("default_cert_note") else "")),
                 "source": "origin_discovery",
+                **({"file_match": bool(match.get("file_match")), "own_file": own["path"]} if own else {}),
+                **({"urlscan_seen_at": seen_at} if seen_at else {}),
             })
             _log("+", f"{host} -> {match['matched_ip']}:{match['port']} "
                       f"(method={_METHOD_LABEL.get(source, source)}, source={source}, "
@@ -1155,21 +1776,35 @@ def run_origin_discovery_enrichment(combined_result: dict, settings: dict) -> di
     if not settings.get("ORIGIN_DISCOVERY_ENABLED", False):
         return combined_result
 
-    ctx = _RunCtx(settings)
+    # Its whole job is to find and probe origin addresses behind an edge, which
+    # by design are not in an IP-mode target list (B-08).
+    if (combined_result.get("metadata") or {}).get("ip_mode") or settings.get("IP_MODE"):
+        _log("-", "skipped in IP mode: the origins it would probe are not targets")
+        return combined_result
+
+    ctx = _run_ctx(settings)
+    key_for = _candidate_key_rule(combined_result)
     fronted = _select_fronted_hosts(combined_result, ctx)
     if not fronted:
         _log("-", "no CDN-fronted hosts in http_probe — nothing to unmask")
         return combined_result
+    from recon.helpers import circuit_breaker as cb
+    od_scope = cb.scope(_KEYED_PROVIDERS, label="Origin", unit="search(es)")
 
     _log("*", f"selecting {len(fronted)} CDN-fronted host(s); "
               f"threshold={ctx.threshold:.0f}% budget={ctx.budget.remaining} search calls")
 
+    flagged = _cdn_flagged_ips(combined_result)
+    urlscan = _UrlscanSource(combined_result, ctx) if _urlscan_source_on(settings) else None
+    files = _own_file_source(ctx, combined_result, urlscan)
     all_confirmed: List[dict] = []
     for host, entry in fronted.items():
         try:
-            confirmed, meta = _process_host(host, entry, ctx)
+            confirmed, meta = _process_host(host, entry, ctx, key=key_for(host), flagged=flagged,
+                                            urlscan=urlscan, files=files)
         except Exception as e:  # a host never sinks the whole module
-            payload["candidates_meta"][host] = {"errors": {"fatal": str(e)[:200]}}
+            payload["candidates_meta"][host] = {"errors": {"fatal": str(e)[:200]},
+                                                "unchecked": _CUT_CRASH}
             _log("!", f"{host}: {e}")
             continue
         all_confirmed.extend(confirmed)
@@ -1179,7 +1814,36 @@ def run_origin_discovery_enrichment(combined_result: dict, settings: dict) -> di
     _log("*" if all_confirmed else "-",
          f"origin discovery complete: {len(all_confirmed)} confirmed origin(s) "
          f"across {len(fronted)} fronted host(s)")
+    _note_unchecked_hosts(payload["candidates_meta"])
+    # A provider it could not ask cuts its own findings: keep the previous ones.
+    od_scope.finish("origin_discovery", sources=["origin_discovery"], payload=payload)
     return combined_result
+
+
+def _note_unchecked_hosts(candidates_meta: Dict[str, dict]) -> None:
+    """Keep the earlier origin findings of every host this run did not fully check.
+
+    Cut for origin_discovery alone (the other tools did re-check these hosts),
+    so a host checked to the end with no origin still prunes. Never raises.
+    """
+    by_reason: Dict[str, List[str]] = {}
+    for host, meta in candidates_meta.items():
+        reason = (meta or {}).get("unchecked")
+        if reason:
+            by_reason.setdefault(reason, []).append(host)
+    if not by_reason:
+        return
+    from recon.helpers import circuit_breaker as cb
+    for reason, hosts in sorted(by_reason.items()):
+        cb.note_degraded("origin_discovery", hosts=sorted(hosts), host_source="origin_discovery",
+                         source_only_hosts=True, reason=reason)
+    _log("!", f"{sum(len(h) for h in by_reason.values())} fronted host(s) not fully checked "
+              f"({'; '.join(sorted(by_reason))}): their earlier origin findings are kept")
+
+
+# Every keyed provider origin discovery asks, by breaker key prefix.
+_KEYED_PROVIDERS = ("shodan", "censys", "fofa", "zoomeye", "otx", "virustotal",
+                    "securitytrails", "viewdns", "urlscan")
 
 
 def run_origin_discovery_enrichment_isolated(combined_result: dict, settings: dict) -> dict:

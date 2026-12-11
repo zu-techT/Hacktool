@@ -8,6 +8,10 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { TimeEstimate } from '../TimeEstimate'
 import { FileImportButton } from '../FileImportButton'
+import { RegistryFields } from '../RegistryFields'
+import { AiToggleLabel } from '../AiToggleLabel'
+import { JevEngineControl } from '../JevEngineControl'
+import { useHasJevProvider } from '@/hooks/useHasJevProvider'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -19,9 +23,10 @@ interface HttpxSectionProps {
 
 export function HttpxSection({ data, updateField, onRun }: HttpxSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
+  const jevStatus = useHasJevProvider()
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Globe size={16} />
@@ -35,13 +40,7 @@ export function HttpxSection({ data, updateField, onRun }: HttpxSectionProps) {
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run httpx HTTP Probing"
             >
               <Play size={10} /> Run partial recon
@@ -292,7 +291,7 @@ export function HttpxSection({ data, updateField, onRun }: HttpxSectionProps) {
             <div className={styles.toggleRow}>
               <div>
                 <span className={styles.toggleLabel}>TLS Information</span>
-                <p className={styles.toggleDescription}>Certificate issuer, expiry, and cipher suite details</p>
+                <p className={styles.toggleDescription}>Also probes the hostnames each TLS certificate lists (-tls-probe). Forced off in IP mode and while RoE excluded hosts are set, since those names can be excluded or off the target list.</p>
               </div>
               <Toggle
                 checked={data.httpxProbeTlsInfo}
@@ -418,6 +417,32 @@ export function HttpxSection({ data, updateField, onRun }: HttpxSectionProps) {
               <Toggle
                 checked={data.httpxIncludeResponseHeaders}
                 onChange={(checked) => updateField('httpxIncludeResponseHeaders', checked)}
+              />
+            </div>
+          </div>
+
+          <div className={styles.subSection}>
+            <h3 className={styles.subSectionTitle}>Page Type (Jev)</h3>
+            <div className={styles.toggleRow} style={{ alignItems: 'center', gap: 'var(--space-2)' }}>
+              <AiToggleLabel
+                label="Label page types with Jev"
+                tooltip={
+                  'Labels each probed URL as an app, a login wall, a parked domain, a default install ' +
+                  'page, a placeholder or an error page. Jev labels every page and an unsure answer ' +
+                  'is "app"; a deterministic pre-filter supplies the label only where Jev gives no ' +
+                  'answer. Reads the response body when Include Response Body is on, else the title ' +
+                  'and size. The label is written onto the Endpoint in the graph (page_class); what ' +
+                  'gets scanned does not change. Same switch as in the Target tab AI panel. ' +
+                  (!data.aiInPipeline ? 'Enable "AI in Pipeline" in the Target tab to use this.' : '')
+                }
+              />
+              <JevEngineControl
+                variant="jevOnly"
+                value={data.httpxJevPageType}
+                enabled={data.aiInPipeline}
+                jevStatus={jevStatus}
+                disabledHint='Enable "AI in Pipeline" in the Target tab to turn this on.'
+                onSelect={(on) => updateField('httpxJevPageType', on)}
               />
             </div>
           </div>
@@ -627,18 +652,16 @@ export function HttpxSection({ data, updateField, onRun }: HttpxSectionProps) {
               </div>
             )}
           </div>
-
-          <div className={styles.fieldGroup}>
-            <label className={styles.fieldLabel}>Docker Image</label>
-            <input
-              type="text"
-              className="textInput"
-              value={data.httpxDockerImage}
-              disabled
-            />
-          </div>
           </>
           )}
+
+          <RegistryFields
+            keys={['wappalyzerNpmVersion']}
+            data={data}
+            updateField={updateField}
+            title="Advanced"
+            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
+          />
         </div>
       )}
     </div>

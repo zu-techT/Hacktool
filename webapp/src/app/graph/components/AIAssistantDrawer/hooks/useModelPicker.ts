@@ -1,49 +1,49 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { formatApiError, toApiError } from '@/lib/apiError'
+import { MODELS_LOAD_FAILED } from '@/components/shared/modelOptions'
+import { useModelOptions } from '@/hooks/useModelOptions'
+import { useOwnerCatalogSource } from '@/hooks/useOwnerCatalog'
 import type { ModelOption } from '../modelUtils'
 
+const NO_MODELS: Record<string, ModelOption[]> = {}
+
+/**
+ * The drawer's "Change Model" picker. On a project the person does not own (step 5.7) the agent runs
+ * on the OWNER's providers: the picker lists the owner's models from the owner catalog (read at
+ * Manage only) and, below Manage, does not open: `modelRefusal` says why. Otherwise the person's own
+ * models, the shared query every picker reads, asked when the picker first opens.
+ */
 export function useModelPicker(userId: string, onModelChange?: (modelId: string) => void) {
-  const [showModelModal, setShowModelModal] = useState(false)
+  const owner = useOwnerCatalogSource()
+  const fromOwner = owner !== null
+  const modelRefusal = owner?.pickRefusal ?? null
+  const [showModelModal, setShowModelModalState] = useState(false)
   const [modelSearch, setModelSearch] = useState('')
-  const [allModels, setAllModels] = useState<Record<string, ModelOption[]>>({})
-  const [modelsLoading, setModelsLoading] = useState(false)
-  const [modelsError, setModelsError] = useState(false)
   const modelSearchRef = useRef<HTMLInputElement>(null)
+  const own = useModelOptions(userId, { enabled: showModelModal && !fromOwner })
+  const ownModels = own.data ?? NO_MODELS
+  const ownModelsLoading = own.isFetching && !own.data
+  // Null, or the failure with its cause, e.g. "Failed to load models (agent_unreachable · HTTP 503)".
+  const ownModelsError = own.error && !own.isFetching
+    ? formatApiError({ ...toApiError(own.error, MODELS_LOAD_FAILED), reason: MODELS_LOAD_FAILED })
+    : null
 
-  // Fetch models when modal opens
-  useEffect(() => {
-    if (!showModelModal) return
-    let cancelled = false
-    setModelsLoading(true)
-    setModelsError(false)
-    fetch('/api/models', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(userId ? { userId } : {}),
-      cache: 'no-store',
-    })
-      .then(r => {
-        if (!r.ok) throw new Error('Failed to fetch')
-        return r.json()
-      })
-      .then(data => {
-        if (cancelled) return
-        if (data && typeof data === 'object' && !data.error) {
-          setAllModels(data)
-        } else {
-          setModelsError(true)
-        }
-      })
-      .catch(() => { if (!cancelled) setModelsError(true) })
-      .finally(() => { if (!cancelled) setModelsLoading(false) })
-    return () => { cancelled = true }
-  }, [showModelModal, userId])
+  const setShowModelModal = useCallback((show: boolean) => {
+    if (show && modelRefusal) return
+    setShowModelModalState(show)
+    if (!show) setModelSearch('')
+  }, [modelRefusal])
 
-  // Auto-focus search when modal opens
+  const allModels = fromOwner ? owner.models ?? NO_MODELS : ownModels
+  const modelsLoading = fromOwner ? owner.modelsStatus === 'loading' : ownModelsLoading
+  const modelsError = fromOwner
+    ? (owner.modelsStatus === 'error' ? owner.modelsError ?? MODELS_LOAD_FAILED : null)
+    : ownModelsError
+
+  // Auto-focus search when modal opens (closing it clears the search, in setShowModelModal)
   useEffect(() => {
     if (showModelModal) {
       setTimeout(() => modelSearchRef.current?.focus(), 0)
-    } else {
-      setModelSearch('')
     }
   }, [showModelModal])
 
@@ -64,11 +64,12 @@ export function useModelPicker(userId: string, onModelChange?: (modelId: string)
   const handleSelectModel = useCallback((id: string) => {
     onModelChange?.(id)
     setShowModelModal(false)
-  }, [onModelChange])
+  }, [onModelChange, setShowModelModal])
 
   return {
     showModelModal,
     setShowModelModal,
+    modelRefusal,
     modelSearch,
     setModelSearch,
     modelsLoading,

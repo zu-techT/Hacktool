@@ -7,7 +7,7 @@
  * (S15/E15), with an X-Internal-Key carve-out for the agent/orchestrator.
  *
  * Cross-user access is reported as 404 (anti-enumeration). Enforcement is ON by
- * default; the opt-out log-only path is covered in access.test.ts.
+ * default; access.test.ts proves no value of ACCESS_ENFORCE opts out.
  *
  * @vitest-environment node
  */
@@ -25,12 +25,16 @@ vi.mock('@/lib/prisma', () => ({
       findUnique: (...a: unknown[]) => mockProjectFindUnique(...a),
       delete: (...a: unknown[]) => mockProjectDelete(...a),
     },
+    // Engagement authorizations are archived before a delete rather than
+    // cascading with it; a project with none needs no archive at all.
+    engagementAuthorization: { count: async () => 0 },
   },
 }))
 vi.mock('@/app/api/graph/neo4j', () => ({ getGraphSession: () => ({ run: vi.fn(), close: vi.fn() }) }))
 vi.mock('@/lib/orchestrator', () => ({ orchestratorFetch: vi.fn().mockResolvedValue({ ok: true, json: async () => ({ deleted: [] }) }) }))
 // Real access.ts guards, but drive their effective-user + internal inputs.
 vi.mock('@/lib/session', () => ({ isInternalRequest: (...a: unknown[]) => mockIsInternal(...a), isScannerRequest: () => false }))
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overEffectiveUser()))
 vi.mock('@/lib/access', async () => {
   const actual = await vi.importActual<typeof import('@/lib/access')>('@/lib/access')
   return { ...actual, requireEffectiveUser: () => mockGetEffectiveUser() }

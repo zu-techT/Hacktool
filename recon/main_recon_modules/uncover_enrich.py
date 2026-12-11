@@ -20,9 +20,9 @@ import ipaddress
 import json
 import os
 import shutil
-import subprocess
+import subprocess  # noqa: F401 - the tool tests fake docker through uncover_enrich.subprocess
 import tempfile
-from typing import Any, Dict, Set
+from typing import Any, Dict, Optional, Set
 from urllib.parse import urlparse
 
 try:
@@ -51,7 +51,7 @@ def _extract_hostname_from_url(url: str) -> str:
     except Exception:
         return ''
 
-UNCOVER_DOCKER_IMAGE_DEFAULT = "projectdiscovery/uncover:latest"
+UNCOVER_DOCKER_IMAGE_DEFAULT = "projectdiscovery/uncover@sha256:f03536e507965813a534d1fa2761b796a123ed41f689150335a6f70bfb67af2f"
 UNCOVER_TIMEOUT = 600  # 10 minutes max
 
 
@@ -141,6 +141,8 @@ def _build_provider_config(settings: dict) -> tuple[dict, list[str]]:
         config['driftnet'] = [driftnet_key]
         engines.append('driftnet')
 
+    _drop_refused_engines(config, engines)
+
     # shodan-idb works without keys, always include for IP lookups
     if 'shodan' not in engines:
         engines.append('shodan-idb')
@@ -148,18 +150,64 @@ def _build_provider_config(settings: dict) -> tuple[dict, list[str]]:
     return config, engines
 
 
-def _build_queries(domain: str, settings: dict) -> list[str]:
+# Engines whose key the pipeline's own enrichers also use: when one of those
+# refused the key earlier in this run (a Domain batch runs its groups in one
+# process), uncover would only spend the same refusal again.
+_ENGINES_WITH_A_PIPELINE_BREAKER = ('shodan', 'censys', 'fofa', 'zoomeye', 'netlas', 'criminalip')
+
+
+def _drop_refused_engines(config: dict, engines: list[str]) -> None:
+    """Leave out every engine whose provider breaker is FATAL. Logged and noted
+    for the run's coverage only: an empty uncover payload must stay falsy."""
+    from recon.helpers import circuit_breaker as cb
+    refused = [e for e in engines if e in _ENGINES_WITH_A_PIPELINE_BREAKER and cb.is_fatal(e)]
+    if not refused:
+        return
+    for engine in refused:
+        engines.remove(engine)
+        config.pop(engine, None)
+    print(f"[!][Uncover] Engines left out, their key was refused earlier this run: "
+          f"{', '.join(refused)}")
+    cb.note_degraded("uncover", entries=[
+        {"source": f"uncover:{e}", "reason": "key refused earlier this run", "skipped": 1}
+        for e in refused])
+
+
+def _owns_its_org(recon_data: dict) -> bool:
+    """True when this group's scan root is its registrable domain (or the file
+    predates scope groups): org-wide results then belong to it."""
+    from recon.helpers.recon_scope import recon_scope
+    scope = recon_scope(recon_data)
+    return scope.mode is None or scope.scan_root == scope.org_domain
+
+
+def _build_queries(domain: str, settings: dict, whois_org: str = '') -> list[str]:
     """Build search queries for the target domain.
 
     Uses hostname and SSL certificate org searches to maximize coverage.
+    ``whois_org`` is this group's WHOIS registrant: passed in, never kept in
+    the shared settings, where one group's org would leak into the next.
     """
     queries = [domain]
 
-    whois_org = settings.get('_WHOIS_ORG', '')
     if whois_org and whois_org.lower() not in ('n/a', 'unknown', '', 'none'):
         queries.append(f'ssl:"{whois_org}"')
 
     return queries
+
+
+def _note_timed_out(queries: int) -> None:
+    """A gap for a search cut short: what the engines had not answered is
+    unknown. Uncover's results are assets, so there is no prune effect."""
+    try:
+        from recon.helpers import circuit_breaker as cb
+        cb.note_degraded("uncover", entries=[{
+            "source": "uncover",
+            "reason": f"timed out after {UNCOVER_TIMEOUT}s; the results written before it are kept",
+            "skipped": queries,
+        }])
+    except Exception:  # noqa: BLE001 - a lost note must not fail the expansion
+        pass
 
 
 def _run_uncover_docker(
@@ -195,16 +243,15 @@ def _run_uncover_docker(
 
     print(f"[*][Uncover] Running: engines={engines}, queries={queries}")
 
+    from recon.helpers.docker_helpers import run_tool_container
     result = None
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=UNCOVER_TIMEOUT,
-        )
+        result = run_tool_container(cmd, tool="uncover", timeout=UNCOVER_TIMEOUT)
 
-        if result.returncode != 0:
+        if result.timed_out:
+            print("[!][Uncover] Timed out: stopped it, keeping the results it wrote")
+            _note_timed_out(len(queries))
+        elif result.returncode != 0:
             stderr = (result.stderr or '').strip()
             if stderr:
                 for line in stderr.split('\n')[:5]:
@@ -212,8 +259,6 @@ def _run_uncover_docker(
                     if line and not line.startswith('[WRN]'):
                         print(f"[!][Uncover] stderr: {line}")
 
-    except subprocess.TimeoutExpired:
-        print("[!][Uncover] Timed out — partial results may be available")
     except FileNotFoundError:
         print("[!][Uncover] Docker not found — skipping")
         return []
@@ -357,8 +402,9 @@ def run_uncover_expansion(
 ) -> dict:
     """Run uncover target expansion and merge new hosts/IPs into combined_result.
 
-    Designed to run BEFORE Shodan + port scan (GROUP 3) so newly discovered
-    assets are processed by all downstream modules.
+    Runs before Shodan and the port scan (GROUP 3), so a new subdomain is
+    scanned like any other. A bare IP is recorded, never scanned: see
+    merge_uncover_into_pipeline.
 
     Args:
         combined_result: Pipeline's combined result dict (mutated in place)
@@ -411,15 +457,22 @@ def run_uncover_expansion(
     if not domain:
         print("[!][Uncover] No target domain — skipping")
         return {}
+    from recon.helpers.recon_scope import recon_scope
+    if recon_scope(combined_result).ip_mode:
+        # The run's root is a synthetic name: searching it would send the
+        # project id to paid engines and find nothing.
+        print("[-][Uncover] IP mode has no domain to search for — skipping")
+        return {}
 
-    # Extract org name from whois if available
+    # The ssl:"<registrant>" search finds the whole organisation, not this
+    # group: only a group whose scan root is its org asks it (§4.9), and with
+    # one group per scan root that is at most once per run.
+    whois_org = ''
     whois_data = combined_result.get('whois', {})
-    if isinstance(whois_data, dict):
-        org = whois_data.get('registrant_org', '') or whois_data.get('org', '')
-        if org:
-            settings['_WHOIS_ORG'] = org
+    if isinstance(whois_data, dict) and _owns_its_org(combined_result):
+        whois_org = whois_data.get('registrant_org', '') or whois_data.get('org', '')
 
-    queries = _build_queries(domain, settings)
+    queries = _build_queries(domain, settings, whois_org)
     max_results = int(settings.get('UNCOVER_MAX_RESULTS', 500))
 
     print(f"[*][Uncover] Queries: {queries}")
@@ -490,37 +543,87 @@ def run_uncover_expansion(
             pass
 
 
+def _drop_refused_urls(uncover_data: dict, refused: set, settings: Optional[dict]) -> None:
+    """Keep only the URLs on a host the merge did not refuse, in place.
+
+    update_graph_from_uncover writes each URL as a BaseURL and an Endpoint,
+    and partial scans read those back as targets. ``refused`` is the names the
+    gates dropped; the RoE is checked on every URL host as well, because a
+    search-engine row's url can name a host its host field does not, and no
+    gate saw that one.
+    """
+    from recon.helpers.roe_scope import _filter_roe_excluded
+
+    urls = uncover_data.get("urls") or []
+    if not urls:
+        return
+    hosts = {_extract_hostname_from_url(u) for u in urls} - refused
+    admitted = set(_filter_roe_excluded(sorted(hosts), settings or {}, label="Uncover URL host"))
+    kept = [u for u in urls if _extract_hostname_from_url(u) in admitted]
+    if len(kept) != len(urls):
+        print(f"[*][Uncover] {len(urls) - len(kept)} URL(s) dropped: their host failed the "
+              f"scope gates or the RoE excludes it")
+    uncover_data["urls"] = kept
+
+
 def merge_uncover_into_pipeline(
     combined_result: dict,
     uncover_data: dict,
     domain: str,
+    settings: Optional[dict] = None,
 ) -> int:
     """Merge uncover discoveries into the pipeline's DNS/subdomain structures.
 
     New subdomains go into dns.subdomains so downstream modules
-    (port scan, HTTP probe, OSINT enrichment) process them.
+    (port scan, HTTP probe, OSINT enrichment) process them. They come from
+    third-party search engines, so they pass the same gates as every other
+    discovered name (merge_discovered_hostnames): apex allow-list, RoE
+    exclusions, hostname syntax, and no name resolving to a non-routable
+    address. ``domain`` empty means no apex to test against: nothing is added.
+    A URL whose host those gates refused, or the RoE excludes, leaves the
+    payload too.
 
     Returns count of new assets merged.
     """
     if not uncover_data:
         return 0
 
+    from recon.helpers.recon_scope import recon_scope
+    scope = recon_scope(combined_result)
+    if scope.exact:
+        # An EXACT group scans its listed hosts: search-engine names and
+        # addresses never join it, and update_graph_from_uncover must not
+        # write them as the group's either. A URL on a listed host stays.
+        dropped = len(uncover_data.get("hosts") or []) + len(uncover_data.get("ips") or [])
+        uncover_data["hosts"], uncover_data["ips"], uncover_data["ip_ports"] = [], [], {}
+        uncover_data["urls"] = [u for u in uncover_data.get("urls") or []
+                                if scope.admits(_extract_hostname_from_url(u))]
+        if dropped:
+            print(f"[*][Uncover] Listed hosts only (exact scope): {dropped} discovered name(s)/IP(s) not merged")
+        _drop_refused_urls(uncover_data, set(), settings)
+        return 0
+
     dns = combined_result.setdefault("dns", {})
     subdomains = dns.setdefault("subdomains", {})
     merged = 0
 
-    # Merge new hostnames as subdomains with their IPs
-    for host in uncover_data.get("hosts", []):
-        if host not in subdomains:
-            subdomains[host] = {
-                "ips": {"ipv4": [], "ipv6": []},
-                "source": "uncover",
-            }
-            merged += 1
+    new_hosts = [h for h in uncover_data.get("hosts", []) if h not in subdomains]
+    rejected: set = set()
+    if new_hosts:
+        from recon.helpers.target_helpers import merge_discovered_hostnames
+        before = set(subdomains)
+        merge_discovered_hostnames(combined_result, new_hosts, source="uncover",
+                                   root_domain=domain, settings=settings)
+        subdomains = dns["subdomains"]
+        merged = len(set(subdomains) - before)
+        # update_graph_from_uncover writes every name in the payload as a
+        # Subdomain, so a name the gates refused must leave the payload too.
+        rejected = {h for h in new_hosts if h not in subdomains}
+        if rejected:
+            uncover_data["hosts"] = [h for h in uncover_data.get("hosts", []) if h not in rejected]
+            print(f"[*][Uncover] {len(rejected)} hostname(s) failed the scope gates and are dropped")
+    _drop_refused_urls(uncover_data, rejected, settings)
 
-    # For IPs discovered without a hostname, track them
-    # so OSINT enrichment modules can process them
-    ip_ports = uncover_data.get("ip_ports", {})
     existing_ips = set()
     domain_dns = dns.get("domain", {})
     for ip in domain_dns.get("ips", {}).get("ipv4", []):
@@ -534,21 +637,30 @@ def merge_uncover_into_pipeline(
         if ip not in existing_ips:
             new_ip_count += 1
 
-    # Store the uncover IP data for OSINT enrichment modules to consume
-    if uncover_data.get("ips"):
+    # Bare IPs are never port-scanned or OSINT-enriched: those readers take
+    # metadata.expanded_ips only in IP mode. Here the key widens js_recon's probe
+    # and first-party scopes and the graph's host scope, so only a group whose
+    # scan root is its org takes the org-wide addresses.
+    # update_graph_from_uncover records them either way.
+    added_ips = 0
+    if uncover_data.get("ips") and not _owns_its_org(combined_result):
+        print(f"[*][Uncover] {len(uncover_data['ips'])} IP(s) not added as targets: "
+              f"this group's scan root is below its registrable domain")
+    elif uncover_data.get("ips"):
         expanded = combined_result.get("metadata", {}).get("expanded_ips", [])
         if isinstance(expanded, list):
             existing_expanded = set(expanded)
             for ip in uncover_data["ips"]:
                 if ip not in existing_expanded:
                     expanded.append(ip)
+                    added_ips += 1
             combined_result.setdefault("metadata", {})["expanded_ips"] = expanded
 
-    total = merged + new_ip_count
-    if total:
-        print(f"[+][Uncover] Merged: {merged} new subdomains, {new_ip_count} new IPs into pipeline")
+    if merged or added_ips:
+        print(f"[+][Uncover] Merged: {merged} new subdomain(s); "
+              f"{added_ips} new IP(s) join the host scope, not the port scan")
 
-    return total
+    return merged + new_ip_count
 
 
 def run_uncover_expansion_isolated(combined_result: dict, settings: dict[str, Any]) -> dict:

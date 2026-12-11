@@ -21,6 +21,7 @@ Tools:
     - execute_jsluice: Execute jsluice JavaScript static analyzer for hidden endpoints and secrets
     - execute_katana: Execute Katana web crawler for endpoint/URL discovery
     - cve_intel: Query ProjectDiscovery vulnx for CVE intelligence (NVD + KEV + EPSS + PoC + Nuclei templates)
+    - wordlists: Read-only search of the wordlist catalog (/opt/wordlists) and the run's project lists
 """
 
 from fastmcp import FastMCP
@@ -29,9 +30,13 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import threading
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+from _auth_middleware import BearerAuthHTTPHandlerMixin
+from _safe_env import safe_env
 
 # Strip ANSI escape codes (terminal colors) from output
 ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
@@ -120,7 +125,7 @@ def _globoff_args(cmd_args: list) -> list:
 
 
 @mcp.tool()
-def execute_curl(args: str, _redamon_ctx: str = "") -> str:
+def execute_curl(args: str, _redamon_ctx: str = "", use_session: bool = False) -> str:
     """
     Execute curl HTTP client with any valid CLI arguments.
 
@@ -130,6 +135,13 @@ def execute_curl(args: str, _redamon_ctx: str = "") -> str:
 
     Args:
         args: Command-line arguments for curl (without the 'curl' command itself)
+        use_session: When true, RedAmon attaches the project's recorded/entered
+            authenticated identity (cookie / bearer / headers) to this request,
+            but ONLY if the target host is in the project's auth scope. You do NOT
+            paste the credential yourself — the platform injects it, and it is
+            never shown to you. Default false, i.e. an ANONYMOUS request; leave it
+            false when testing access control, IDOR/BOLA, or the logged-out view.
+            Use a full http(s):// URL for the scope check to resolve the host.
 
     Returns:
         Command output (stdout + stderr combined)
@@ -196,7 +208,8 @@ def execute_curl(args: str, _redamon_ctx: str = "") -> str:
             ["curl"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=60
+            timeout=60,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -251,7 +264,8 @@ def execute_naabu(args: str) -> str:
             ["naabu"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=300
+            timeout=300,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -318,7 +332,8 @@ def execute_httpx(args: str, _redamon_ctx: str = "") -> str:
             ["httpx"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=300
+            timeout=300,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -381,7 +396,8 @@ def execute_subfinder(args: str) -> str:
             ["subfinder"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=120
+            timeout=120,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -441,19 +457,24 @@ def execute_gau(args: str, urlscan_api_key: str = "") -> str:
         Combine flags:
         - "--subs --json --blacklist png,jpg,gif,css --threads 5 example.com"
     """
+    config_path = None
     try:
-        # Write GAU config if URLScan API key provided
-        if urlscan_api_key:
-            config_path = os.path.expanduser("~/.gau.toml")
-            with open(config_path, "w") as f:
-                f.write(f'[urlscan]\napikey = "{urlscan_api_key}"\n')
-
         cmd_args = shlex.split(args)
+        # The URLScan key goes in a private per-call config, removed when the call ends:
+        # ~/.gau.toml is shared by every caller of this sandbox, so it handed one user's
+        # key to the next call and to every shell. A --config of the caller's own wins.
+        if urlscan_api_key and not any(a == "--config" or a.startswith("--config=") for a in cmd_args):
+            fd, config_path = tempfile.mkstemp(prefix="gau_", suffix=".toml")
+            with os.fdopen(fd, "w") as f:
+                f.write(f'[urlscan]\napikey = "{urlscan_api_key}"\n')
+            cmd_args = ["--config", config_path] + cmd_args
+
         result = subprocess.run(
             ["gau"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=300
+            timeout=300,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -471,6 +492,12 @@ def execute_gau(args: str, urlscan_api_key: str = "") -> str:
         return "[ERROR] gau not found. Ensure it is installed and in PATH."
     except Exception as e:
         return f"[ERROR] {str(e)}"
+    finally:
+        if config_path:
+            try:
+                os.remove(config_path)
+            except OSError:
+                pass
 
 
 @mcp.tool()
@@ -512,7 +539,8 @@ def kali_shell(command: str) -> str:
             ["bash", "-c", command],
             capture_output=True,
             text=True,
-            timeout=300
+            timeout=300,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -531,7 +559,7 @@ def execute_code(code: str, language: str = "python", filename: str = "exploit")
     Write code to a file and execute it with the appropriate interpreter.
 
     Eliminates shell escaping issues by receiving code as a clean string parameter,
-    writing it to a file using a heredoc, and executing the file directly.
+    writing it to a file, and executing the file directly.
     Use this instead of kali_shell when running multi-line scripts.
 
     Args:
@@ -591,17 +619,11 @@ def execute_code(code: str, language: str = "python", filename: str = "exploit")
     filepath = f"/tmp/{safe_filename}.{ext}"
     binary_path = f"/tmp/{safe_filename}"
 
-    # Step 1: Write code to file using single-quoted heredoc (no shell interpretation)
-    write_cmd = f"cat << 'REDAMON_CODE_EOF' > {filepath}\n{code}\nREDAMON_CODE_EOF"
+    # Step 1: Write the code file from Python, never through a shell heredoc:
+    # code holding the delimiter line would end the heredoc and run as shell.
     try:
-        write_result = subprocess.run(
-            ["bash", "-c", write_cmd],
-            capture_output=True,
-            text=True,
-            timeout=10
-        )
-        if write_result.returncode != 0:
-            return f"[ERROR] Failed to write code file: {write_result.stderr}"
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(f"{code}\n")
     except Exception as e:
         return f"[ERROR] Failed to write code file: {str(e)}"
 
@@ -613,7 +635,8 @@ def execute_code(code: str, language: str = "python", filename: str = "exploit")
                 [interpreter, filepath],
                 capture_output=True,
                 text=True,
-                timeout=120
+                timeout=120,
+                env=safe_env()
             )
         else:
             # Compiled language — compile first, then execute
@@ -622,7 +645,8 @@ def execute_code(code: str, language: str = "python", filename: str = "exploit")
                 [compiler, filepath, "-o", binary_path],
                 capture_output=True,
                 text=True,
-                timeout=60
+                timeout=60,
+                env=safe_env()
             )
             if compile_result.returncode != 0:
                 return f"[ERROR] Compilation failed:\n{compile_result.stderr}"
@@ -631,7 +655,8 @@ def execute_code(code: str, language: str = "python", filename: str = "exploit")
                 [binary_path],
                 capture_output=True,
                 text=True,
-                timeout=120
+                timeout=120,
+                env=safe_env()
             )
 
         output = result.stdout
@@ -650,7 +675,7 @@ def execute_code(code: str, language: str = "python", filename: str = "exploit")
 
 
 @mcp.tool()
-def proxy_brain(code: str, _redamon_ctx: str = "") -> str:
+def proxy_brain(code: str, _redamon_ctx: str = "", _redamon_run: str = "") -> str:
     """
     Write and run Python to HUNT and EXPLOIT over the captured HTTP corpus (the
     "Burp history"). ONE tool replacing proxy_search/get/sitemap/params/grep/diff/
@@ -692,10 +717,16 @@ def proxy_brain(code: str, _redamon_ctx: str = "") -> str:
       for r in redamon.fuzz(t.id, "id", ["1002","999999","1001'","1001 OR 1=1"]):
           print(r.payload, r.status, r.length, "SQLERR" if "SQL" in r.body else "")
 
-      # Access-control sweep (IDOR/BOLA)
+      # Access-control sweep (IDOR/BOLA): same data back for a weaker identity = broken
       for t in redamon.search(session="sess_alice"):
-          r = redamon.replay(t.id, mutate={"dropHeaders": ["Cookie"]})
-          if r.status == 200: redamon.finding("bola", t.id, evidence=r, severity="high")
+          base = redamon.replay(t.id, {})              # owner baseline
+          if base.status not in (200, 201):
+              continue                                 # only requests that returned data
+          r = redamon.replay(t.id, mutate={"dropHeaders": ["Cookie", "Authorization"]})
+          if r.status == base.status and r.body == base.body:
+              redamon.finding("bola", t.id, evidence=r, severity="high")
+      # A bare 200 is not a leak (a login or public page answers 200 too). Confirm
+      # the body carries the OTHER user's unique data; see redamon.manual("authz").
 
       # JWT forge
       tok = redamon.jwt("eyJ...")
@@ -728,19 +759,17 @@ def proxy_brain(code: str, _redamon_ctx: str = "") -> str:
     # the agent's code can use `redamon.*` directly. One physical line keeps the
     # agent's traceback line numbers off by only 1.
     preamble = "import sys as _s; _s.path.insert(0, '/opt/mcp_servers'); import redamon\n"
-    write_cmd = f"cat << 'REDAMON_PB_EOF' > {filepath}\n{preamble}{code}\nREDAMON_PB_EOF"
+    # Written from Python, never a shell heredoc (see execute_code).
     try:
-        w = subprocess.run(["bash", "-c", write_cmd], capture_output=True, text=True, timeout=10)
-        if w.returncode != 0:
-            return f"[ERROR] Failed to write code file: {w.stderr}"
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(f"{preamble}{code}\n")
     except Exception as e:  # noqa: BLE001
         return f"[ERROR] Failed to write code file: {str(e)}"
 
-    # Per-invocation env: the signed tenant/session tag is set ONLY on this child,
-    # never on the container/global env, so concurrent tenants never see each
-    # other's context. REDAMON_AGENT_URL + SCANNER_API_KEY are inherited.
-    child_env = dict(os.environ)
-    child_env["REDAMON_CTX"] = _redamon_ctx or ""
+    # Per-invocation env: the signed tenant/session tag and the run credential the
+    # SDK presents to the agent are set ONLY on this child, never on the container's
+    # env, so concurrent tenants never see each other's.
+    child_env = safe_env({"REDAMON_CTX": _redamon_ctx or "", "REDAMON_RUN_CREDENTIAL": _redamon_run or ""})
 
     try:
         result = subprocess.run(
@@ -803,8 +832,9 @@ def execute_hydra(args: str) -> str:
         Redis (password-only):
         - '-p "" -P passwords.txt -f -V redis://10.0.0.5'
 
-        Colon-separated user:pass file:
-        - "-C /usr/share/metasploit-framework/data/wordlists/piata_ssh_userpass.txt -f ssh://10.0.0.5"
+        Colon-separated user:pass file (Metasploit's *_userpass.txt are space-separated: use
+        their derived colon copy; find others with the wordlists tool, category creds/combos):
+        - "-C /opt/wordlists/derived/img-metasploit-piata-ssh-userpass-colon.txt -f ssh://10.0.0.5"
     """
     global _hydra_output, _hydra_active, _hydra_command, _hydra_start_time
 
@@ -823,7 +853,8 @@ def execute_hydra(args: str) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,  # Merge stderr into stdout for unified streaming
             text=True,
-            bufsize=1  # Line-buffered
+            bufsize=1,
+            env=safe_env()  # Line-buffered
         )
 
         output_lines = []
@@ -916,7 +947,8 @@ def execute_jsluice(args: str) -> str:
             ["jsluice"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=120
+            timeout=120,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -981,7 +1013,8 @@ def execute_masscan(args: str) -> str:
             ["masscan"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=600
+            timeout=600,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -999,7 +1032,7 @@ def execute_masscan(args: str) -> str:
 
 
 @mcp.tool()
-def execute_wpscan(args: str, _redamon_ctx: str = "") -> str:
+def execute_wpscan(args: str, _redamon_ctx: str = "", api_token: str = "") -> str:
     """
     Execute WPScan WordPress vulnerability scanner with any valid CLI arguments.
 
@@ -1061,11 +1094,14 @@ def execute_wpscan(args: str, _redamon_ctx: str = "") -> str:
                     break
             else:
                 cmd_args = cmd_args + ["--headers", _tag]
+        # The user's token rides in this child's environment, which wpscan reads as
+        # WPSCAN_API_TOKEN (an --api-token in args wins), never on its command line.
         result = subprocess.run(
             ["wpscan"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=600
+            timeout=600,
+            env=safe_env({"WPSCAN_API_TOKEN": api_token} if api_token else None)
         )
         return _format_subprocess_result(
             result,
@@ -1128,7 +1164,8 @@ def execute_amass(args: str) -> str:
             ["amass"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=1800  # 30 min hard limit — passive+active enum on real domains often needs 15-25 min
+            timeout=1800,
+            env=safe_env()  # 30 min hard limit — passive+active enum on real domains often needs 15-25 min
         )
         return _format_subprocess_result(
             result,
@@ -1199,7 +1236,8 @@ def execute_katana(args: str, _redamon_ctx: str = "") -> str:
             ["katana"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=1800  # 30 min -- depth=2 + JS crawling on real sites routinely exceeds 10 min
+            timeout=1800,
+            env=safe_env()  # 30 min -- depth=2 + JS crawling on real sites routinely exceeds 10 min
         )
         return _format_subprocess_result(
             result,
@@ -1256,8 +1294,8 @@ def execute_arjun(args: str, _redamon_ctx: str = "") -> str:
         Passive mode (CommonCrawl/OTX/Wayback only, no active requests):
         - "-u http://10.0.0.5/ --passive -oJ /tmp/arjun_out.json"
 
-        Custom wordlist:
-        - "-u http://10.0.0.5/ -w /tmp/params.txt -oJ /tmp/arjun_out.json"
+        Custom wordlist (find one with the wordlists tool, category web/params):
+        - "-u http://10.0.0.5/ -w /opt/wordlists/web/params/sl-burp-parameter-names.txt -oJ /tmp/arjun_out.json"
     """
     try:
         cmd_args = shlex.split(args)
@@ -1266,7 +1304,7 @@ def execute_arjun(args: str, _redamon_ctx: str = "") -> str:
         # existing --headers value). Both set ONLY in this branch (§20.2 no-leak).
         from capture_routing import agent_capture_routing
         _cap_url, _cap_tok = agent_capture_routing(_redamon_ctx)
-        _env = os.environ.copy()
+        _proxy_env = {}
         if _cap_url and _cap_tok:
             _tag = f"X-Redamon-Ctx: {_cap_tok}"
             for _i, _a in enumerate(cmd_args):
@@ -1275,14 +1313,13 @@ def execute_arjun(args: str, _redamon_ctx: str = "") -> str:
                     break
             else:
                 cmd_args = cmd_args + ["--headers", _tag]
-            _env["HTTP_PROXY"] = _cap_url
-            _env["HTTPS_PROXY"] = _cap_url
+            _proxy_env = {"HTTP_PROXY": _cap_url, "HTTPS_PROXY": _cap_url}
         result = subprocess.run(
             ["arjun"] + cmd_args,
             capture_output=True,
             text=True,
             timeout=1200,
-            env=_env,
+            env=safe_env(_proxy_env),
         )
         # arjun has post-processing (reads -oJ JSON output file), so we can't
         # use _format_subprocess_result directly. Do the returncode-aware
@@ -1336,10 +1373,8 @@ def execute_ffuf(args: str, _redamon_ctx: str = "") -> str:
     directories, files, virtual hosts, and parameters. Place the FUZZ keyword
     at the mutation point in the URL, header, or request body.
 
-    Pre-installed wordlists at /usr/share/seclists/Discovery/Web-Content/:
-      - common.txt      (4750 entries  -- standard discovery, start here)
-      - big.txt         (20481 entries -- comprehensive)
-      - raft-medium-directories.txt (29999 entries -- raft-based)
+    Wordlists: find one with the `wordlists` tool (categories web/dirs, web/files, web/params,
+    web/vhosts). The web/dirs start is /usr/share/seclists/Discovery/Web-Content/common.txt.
 
     Args:
         args: Command-line arguments for ffuf (without the 'ffuf' command itself).
@@ -1389,7 +1424,8 @@ def execute_ffuf(args: str, _redamon_ctx: str = "") -> str:
             ["ffuf"] + cmd_args,
             capture_output=True,
             text=True,
-            timeout=1200
+            timeout=1200,
+            env=safe_env()
         )
         return _format_subprocess_result(
             result,
@@ -1414,6 +1450,40 @@ def execute_ffuf(args: str, _redamon_ctx: str = "") -> str:
         return "[ERROR] ffuf not found. Ensure it is installed in the Kali sandbox."
     except Exception as e:
         return f"[ERROR] {str(e)}"
+
+
+@mcp.tool()
+def wordlists(action: str = "tree", category: str = "", tech: str = "", query: str = "",
+              max_lines: int = 0, format: str = "", id: str = "", path: str = "", limit: int = 8,
+              _redamon_project: str = "", _redamon_stealth: bool = False) -> str:
+    """
+    Find the right wordlist in the catalog of /opt/wordlists (read-only, sends nothing anywhere).
+    Not the Kali `wordlists` command (/usr/bin/wordlists).
+
+    Args:
+        action: "tree" (categories, or one category's lists), "search" (ranked lists of a
+                category), or "info" (one list's stats, warnings and first lines)
+        category: web/dirs, web/files, web/params, web/vhosts, dns/subdomains, creds/users,
+                  creds/passwords, creds/combos, cracking/rules
+        tech: a technology (tomcat, wordpress, ssh, postgres, jwt...): filters a search
+        query: words to match in ids and descriptions
+        max_lines: only lists of at most this many lines
+        format: only lists of this format (combos before hydra -C)
+        id: a list id, for info
+        path: a list path, for info
+        limit: results to show (default 8)
+        _redamon_project: stamped by the agent with the run's project; never set by the model
+        _redamon_stealth: stamped by the agent when the project runs in stealth mode
+
+    Returns:
+        Text: ranked lists with their paths, or one list's details. Sample lines and project
+        list names are wrapped as untrusted data.
+    """
+    import wordlists_lib
+
+    return wordlists_lib.tool_answer(
+        action=action, category=category, tech=tech, query=query, max_lines=max_lines or None,
+        fmt=format, ref=id or path, limit=limit, project_id=_redamon_project, stealth=bool(_redamon_stealth))
 
 
 @mcp.tool()
@@ -1481,15 +1551,12 @@ def cve_intel(args: str, api_key: str = "") -> str:
     """
     try:
         cmd_args = shlex.split(args)
-        env = os.environ.copy()
-        if api_key:
-            env["PDCP_API_KEY"] = api_key
         result = subprocess.run(
             ["vulnx"] + cmd_args,
             capture_output=True,
             text=True,
             timeout=60,
-            env=env,
+            env=safe_env({"PDCP_API_KEY": api_key} if api_key else None),
         )
         return _format_subprocess_result(
             result,
@@ -1510,8 +1577,11 @@ def cve_intel(args: str, api_key: str = "") -> str:
         return f"[ERROR] {str(e)}"
 
 
-class HydraProgressHandler(BaseHTTPRequestHandler):
-    """HTTP handler for Hydra progress endpoint."""
+class HydraProgressHandler(BearerAuthHTTPHandlerMixin, BaseHTTPRequestHandler):
+    """HTTP handler for Hydra progress endpoint.
+
+    Every route needs the agent's ``MCP_AUTH_TOKEN`` bearer (the mixin): the stream
+    carries cracked credentials and the port is reachable from pentest-net."""
 
     def do_GET(self):
         if self.path == '/progress':
@@ -1622,8 +1692,7 @@ def execute_osv_scanner(args: str) -> str:
         if not target:
             return "[ERROR] provide a purl, a lockfile path, or an SBOM path"
         db = os.environ.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "/osv-db")
-        env = os.environ.copy()
-        env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = db
+        env = safe_env({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": db})
 
         cleanup = None
         if target.startswith("pkg:"):

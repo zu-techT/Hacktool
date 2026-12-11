@@ -1,17 +1,23 @@
+import type { ReactNode } from 'react'
 import { Shield, Target, Zap } from 'lucide-react'
+import { LOOP_MODEL_LABEL, isLoopModel } from '@/lib/agentInTheLoop'
 
 /** Recursively extract plain text from React children (for copy-to-clipboard). */
-export function extractTextFromChildren(children: any): string {
+export function extractTextFromChildren(children: ReactNode): string {
   if (children == null) return ''
   if (typeof children === 'string') return children
   if (typeof children === 'number') return String(children)
   if (Array.isArray(children)) return children.map(extractTextFromChildren).join('')
-  if (children?.props?.children) return extractTextFromChildren(children.props.children)
+  const nested = typeof children === 'object' && 'props' in children
+    ? (children.props as { children?: ReactNode } | null)?.children
+    : undefined
+  if (nested) return extractTextFromChildren(nested)
   return ''
 }
 
 /** Format prefixed model names for display (e.g. "openrouter/meta-llama/llama-4" → "llama-4 (OR)") */
 export function formatModelDisplay(model: string): string {
+  if (isLoopModel(model)) return LOOP_MODEL_LABEL
   if (model.startsWith('openai_compat/')) {
     const parts = model.slice('openai_compat/'.length).split('/')
     return `${parts[parts.length - 1]} (OA-Compat)`
@@ -100,6 +106,12 @@ export const KNOWN_ATTACK_PATH_CONFIG: Record<string, { label: string; shortLabe
     color: 'var(--accent-rose, #f43f5e)',
     bgColor: 'rgba(244, 63, 94, 0.15)',
   },
+  deserialization: {
+    label: 'Insecure Deserialization',
+    shortLabel: 'DESER',
+    color: 'var(--accent-amber, #f59e0b)',
+    bgColor: 'rgba(245, 158, 11, 0.15)',
+  },
   path_traversal: {
     label: 'Path Traversal / LFI / RFI',
     shortLabel: 'PATH',
@@ -111,6 +123,12 @@ export const KNOWN_ATTACK_PATH_CONFIG: Record<string, { label: string; shortLabe
     shortLabel: 'AUTHZ',
     color: 'var(--accent-indigo, #6366f1)',
     bgColor: 'rgba(99, 102, 241, 0.15)',
+  },
+  http_request_smuggling: {
+    label: 'HTTP Request Smuggling / Desync',
+    shortLabel: 'DESYNC',
+    color: 'var(--accent-lime, #84cc16)',
+    bgColor: 'rgba(132, 204, 22, 0.15)',
   },
   xxe: {
     label: 'XML External Entity',

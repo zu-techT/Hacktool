@@ -8,14 +8,45 @@ PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from recon.partial_recon_modules.helpers import (
+    typed_host_ok,
+    root_orgs,
+    attach_org,
     _classify_ip,
     _is_ip_or_cidr,
     _is_valid_hostname,
     _is_valid_url,
     _resolve_hostname,
     _should_include_root_domain,
+    host_in_roots,
+    ip_mode_recon,
+    partial_settings,
+    root_for_host,
+    scope_roots,
+    typed_host_domain,
+    typed_ip_attach_to,
+    keep_selected_names,
 )
 from recon.partial_recon_modules.graph_builders import _build_port_scan_data_from_graph
+from recon.partial_recon_modules.port_scanning import measured_port_data
+
+
+def _answered_ports(result: dict) -> dict:
+    """{host: {port, ...}} from the URLs httpx was asked for and got a response on.
+
+    by_url is keyed by the requested URL, so its host and port are the probe's
+    target even when the page redirected elsewhere.
+    """
+    from urllib.parse import urlsplit
+    answered: dict = {}
+    for url in ((result.get("http_probe") or {}).get("by_url") or {}):
+        try:
+            parts = urlsplit(str(url))
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            continue
+        if parts.hostname:
+            answered.setdefault(parts.hostname.lower(), set()).add(port)
+    return answered
 
 
 def run_httpx(config: dict) -> None:
@@ -29,22 +60,21 @@ def run_httpx(config: dict) -> None:
     """
     import ipaddress as _ipaddress
     from recon.main_recon_modules.http_probe import run_http_probe as _run_http_probe
-    from recon.project_settings import get_settings
 
-    domain = config["domain"]
+    roots = scope_roots(config)
 
     user_id = os.environ.get("USER_ID", "")
     project_id = os.environ.get("PROJECT_ID", "")
 
     print(f"[*][Partial Recon] Loading project settings...")
-    settings = get_settings()
+    settings = partial_settings(config)
 
     # Force-enable httpx since the user explicitly chose to run it
     settings['HTTPX_ENABLED'] = True
 
     print(f"\n{'=' * 50}")
     print(f"[*][Partial Recon] HTTP Probing (Httpx)")
-    print(f"[*][Partial Recon] Domain: {domain}")
+    print(f"[*][Partial Recon] Roots: {', '.join(roots)}")
     print(f"{'=' * 50}\n")
 
     # Parse user targets -- Httpx accepts subdomains, IPs, and ports
@@ -58,8 +88,10 @@ def run_httpx(config: dict) -> None:
     if user_targets:
         for entry in user_targets.get("subdomains", []):
             entry = entry.strip().lower()
-            if entry and _is_valid_hostname(entry):
+            if entry and _is_valid_hostname(entry) and typed_host_ok(entry, roots, config.get("domain_groups")):
                 user_hostnames.append(entry)
+            elif entry and _is_valid_hostname(entry):
+                print(f"[!][Partial Recon] Skipping subdomain outside the project's domains: {entry}")
             elif entry:
                 print(f"[!][Partial Recon] Skipping invalid subdomain: {entry}")
 
@@ -80,7 +112,7 @@ def run_httpx(config: dict) -> None:
             except (ValueError, TypeError):
                 print(f"[!][Partial Recon] Skipping invalid port: {entry}")
 
-        ip_attach_to = user_targets.get("ip_attach_to")
+        ip_attach_to = typed_ip_attach_to(user_targets)
 
     if user_hostnames:
         print(f"[+][Partial Recon] Validated {len(user_hostnames)} custom hostnames")
@@ -101,7 +133,7 @@ def run_httpx(config: dict) -> None:
             with Neo4jClient() as graph_client:
                 if graph_client.verify_connection():
                     graph_client.create_user_input_node(
-                        domain=domain,
+                        domain=roots,
                         user_input_data={
                             "id": user_input_id,
                             "input_type": "ips",
@@ -110,6 +142,7 @@ def run_httpx(config: dict) -> None:
                         },
                         user_id=user_id,
                         project_id=project_id,
+                        root_orgs=root_orgs(roots),
                     )
                     print(f"[+][Partial Recon] Created UserInput node for IPs: {user_input_id}")
                 else:
@@ -125,13 +158,15 @@ def run_httpx(config: dict) -> None:
     if include_graph:
         print(f"[*][Partial Recon] Querying graph for targets (IPs, ports, subdomains)...")
         recon_data = _build_port_scan_data_from_graph(
-            domain, user_id, project_id,
+            roots, user_id, project_id,
             include_root_domain=_should_include_root_domain(settings),
+            domain_groups=config.get("domain_groups"),
         )
     else:
         print(f"[*][Partial Recon] Skipping graph targets (user opted out)")
-        recon_data = {
-            "domain": domain,
+        recon_data = ip_mode_recon({
+            "domain": roots[0] if roots else "",
+            "domains": roots,
             "port_scan": {
                 "by_ip": {}, "by_host": {}, "ip_to_hostnames": {},
                 "all_ports": [], "scan_metadata": {"scanners": ["naabu"]}, "summary": {},
@@ -140,7 +175,7 @@ def run_httpx(config: dict) -> None:
                 "domain": {"ips": {"ipv4": [], "ipv6": []}, "has_records": False},
                 "subdomains": {},
             },
-        }
+        }, settings)
 
     # STEP 1: Resolve user-provided hostnames and add to recon_data DNS section
     resolved_hostnames = {}
@@ -171,6 +206,9 @@ def run_httpx(config: dict) -> None:
                         driver = graph_client.driver
                         with driver.session() as session:
                             for hostname, ips in resolved_hostnames.items():
+                                # The source is provenance: a name another writer
+                                # made keeps its own (an IP-mode typed name is the
+                                # hostname writer's, and S is read by that source).
                                 session.run(
                                     """
                                     MERGE (s:Subdomain {name: $name, user_id: $uid, project_id: $pid})
@@ -178,18 +216,19 @@ def run_httpx(config: dict) -> None:
                                         s.status = coalesce(s.status, 'resolved'),
                                         s.discovered_at = coalesce(s.discovered_at, datetime()),
                                         s.updated_at = datetime(),
-                                        s.source = 'partial_recon_user_input'
+                                        s.source = coalesce(s.source, 'partial_recon_user_input')
                                     """,
                                     name=hostname, uid=user_id, pid=project_id,
                                 )
                                 session.run(
                                     """
-                                    MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
+                                    MATCH (d:Domain {user_id: $uid, project_id: $pid}) WHERE toLower(d.name) = toLower($domain)
                                     MATCH (s:Subdomain {name: $sub, user_id: $uid, project_id: $pid})
                                     MERGE (s)-[:BELONGS_TO]->(d)
                                     MERGE (d)-[:HAS_SUBDOMAIN]->(s)
                                     """,
-                                    domain=domain, sub=hostname, uid=user_id, pid=project_id,
+                                    domain=typed_host_domain(hostname, roots), sub=hostname,
+                                    uid=user_id, pid=project_id,
                                 )
                                 for ip_version in ("ipv4", "ipv6"):
                                     for ip_addr in ips.get(ip_version, []):
@@ -205,7 +244,8 @@ def run_httpx(config: dict) -> None:
                                             """
                                             MATCH (s:Subdomain {name: $sub, user_id: $uid, project_id: $pid})
                                             MATCH (i:IP {address: $addr, user_id: $uid, project_id: $pid})
-                                            MERGE (s)-[:RESOLVES_TO {record_type: $rtype}]->(i)
+                                            MERGE (s)-[r:RESOLVES_TO]->(i)
+                                            SET r.record_type = coalesce(r.record_type, $rtype)
                                             """,
                                             sub=hostname, addr=ip_addr, uid=user_id, pid=project_id, rtype=record_type,
                                         )
@@ -241,7 +281,7 @@ def run_httpx(config: dict) -> None:
                     with Neo4jClient() as graph_client:
                         if graph_client.verify_connection():
                             graph_client.create_user_input_node(
-                                domain=domain,
+                                domain=roots,
                                 user_input_data={
                                     "id": user_input_id,
                                     "input_type": "ips",
@@ -250,6 +290,7 @@ def run_httpx(config: dict) -> None:
                                 },
                                 user_id=user_id,
                                 project_id=project_id,
+                                root_orgs=root_orgs(roots),
                             )
                             print(f"[+][Partial Recon] Created fallback UserInput node: {user_input_id}")
                 except Exception:
@@ -405,6 +446,9 @@ def run_httpx(config: dict) -> None:
     # scope guard — otherwise a project-level custom-port setting could drop the
     # ports the user picked for this specific partial run.
     settings["HTTPX_ENFORCE_CUSTOM_PORT_SCOPE"] = False
+    # IP mode: the run's hostnames (S) are probed by name and their rows kept,
+    # as the full run keeps its selected names.
+    keep_selected_names(recon_data)
     print(f"[*][Partial Recon] Running httpx HTTP probing...")
     result = _run_http_probe(recon_data, output_file=None, settings=settings)
 
@@ -415,10 +459,18 @@ def run_httpx(config: dict) -> None:
         with Neo4jClient() as graph_client:
             if graph_client.verify_connection():
                 # Create Port nodes for user-injected targets (subdomains + IPs)
-                # so the full chain IP -> Port -> Service -> BaseURL connects
+                # so the full chain IP -> Port -> Service -> BaseURL connects.
+                # Only the typed targets' ports httpx got an answer on: the
+                # graph's own ports, and a probed port that stayed silent, are
+                # not this run's measurement (D5).
                 if (resolved_hostnames or user_ip_addrs) and "port_scan" in result:
+                    typed = {h.lower() for h in [*resolved_hostnames, *user_ip_addrs]}
+                    answered = _answered_ports(result)
+                    measured = {key: answered[key.lower()]
+                                for key in result["port_scan"].get("by_host", {})
+                                if key.lower() in typed and key.lower() in answered}
                     ps_stats = graph_client.update_graph_from_port_scan(
-                        recon_data=result,
+                        recon_data=measured_port_data(result, measured),
                         user_id=user_id,
                         project_id=project_id,
                     )
@@ -444,7 +496,8 @@ def run_httpx(config: dict) -> None:
                                     SET i.version = $version, i.updated_at = datetime()
                                     WITH i
                                     MATCH (s:Subdomain {name: $sub, user_id: $uid, project_id: $pid})
-                                    MERGE (s)-[:RESOLVES_TO {record_type: $rtype}]->(i)
+                                    MERGE (s)-[r:RESOLVES_TO]->(i)
+                                    SET r.record_type = coalesce(r.record_type, $rtype)
                                     """,
                                     addr=ip_addr, uid=user_id, pid=project_id,
                                     version=ip_version, sub=ip_attach_to, rtype=record_type,
@@ -458,14 +511,14 @@ def run_httpx(config: dict) -> None:
                                     MERGE (i:IP {address: $addr, user_id: $uid, project_id: $pid})
                                     SET i.version = $version, i.updated_at = datetime()
                                     WITH i
-                                    MATCH (ui:UserInput {id: $ui_id})
+                                    MATCH (ui:UserInput {id: $ui_id, user_id: $uid, project_id: $pid})
                                     MERGE (ui)-[:PRODUCED]->(i)
                                     """,
                                     addr=ip_addr, uid=user_id, pid=project_id,
                                     version=ip_version, ui_id=user_input_id,
                                 )
                             graph_client.update_user_input_status(
-                                user_input_id, "completed", stats
+                                user_input_id, "completed", stats, user_id=user_id, project_id=project_id
                             )
                             print(f"[+][Partial Recon] Linked {len(user_ip_addrs)} IPs via UserInput PRODUCED")
 
@@ -480,7 +533,7 @@ def run_httpx(config: dict) -> None:
                 from graph_db import Neo4jClient
                 with Neo4jClient() as gc:
                     if gc.verify_connection():
-                        gc.update_user_input_status(user_input_id, "error", {"error": str(e)})
+                        gc.update_user_input_status(user_input_id, "error", {"error": str(e)}, user_id=user_id, project_id=project_id)
             except Exception:
                 pass
         raise

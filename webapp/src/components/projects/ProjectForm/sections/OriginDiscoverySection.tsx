@@ -1,10 +1,11 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
-import { ChevronDown, Globe, Play } from 'lucide-react'
+import { useState } from 'react'
+import { ChevronDown, Globe, Info, Play } from 'lucide-react'
 import { Toggle, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
-import { useProject } from '@/providers/ProjectProvider'
+import { CredentialShortcut } from '@/components/settings/CredentialShortcut'
+import { useCredentialKeys } from '@/hooks/useCredentialKeys'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 
@@ -27,39 +28,40 @@ interface KeyStatus {
   virusTotal: boolean
   securitytrails: boolean
   viewdns: boolean
+  urlscan: boolean
+}
+
+/** The stored keys each source needs; Censys needs both of its two. */
+const SCANNER_KEYS: Record<keyof KeyStatus, string[]> = {
+  shodan: ['shodanApiKey'],
+  censys: ['censysApiToken', 'censysOrgId'],
+  fofa: ['fofaApiKey'],
+  zoomEye: ['zoomEyeApiKey'],
+  otx: ['otxApiKey'],
+  virusTotal: ['virusTotalApiKey'],
+  securitytrails: ['securitytrailsApiKey'],
+  viewdns: ['viewdnsApiKey'],
+  urlscan: ['urlscanApiKey'],
 }
 
 export function OriginDiscoverySection({ data, updateField, onRun }: OriginDiscoverySectionProps) {
   const [isOpen, setIsOpen] = useState(true)
-  const { userId } = useProject()
-  const [keyStatus, setKeyStatus] = useState<KeyStatus | null>(null) // null = loading
-
-  const checkApiKeys = useCallback(() => {
-    if (!userId) return
-    fetch(`/api/users/${userId}/settings`)
-      .then(r => r.ok ? r.json() : null)
-      .then(settings => {
-        if (settings) {
-          setKeyStatus({
-            shodan:         !!settings.shodanApiKey,
-            censys:         !!(settings.censysApiToken && settings.censysOrgId),
-            fofa:           !!settings.fofaApiKey,
-            zoomEye:        !!settings.zoomEyeApiKey,
-            otx:            !!settings.otxApiKey,
-            virusTotal:     !!settings.virusTotalApiKey,
-            securitytrails: !!settings.securitytrailsApiKey,
-            viewdns:        !!settings.viewdnsApiKey,
-          })
-        }
-      })
-      // Fail to "no keys" rather than flicker — the keyless group still works.
-      .catch(() => setKeyStatus({
-        shodan: false, censys: false, fofa: false, zoomEye: false,
-        otx: false, virusTotal: false, securitytrails: false, viewdns: false,
-      }))
-  }, [userId])
-
-  useEffect(() => { checkApiKeys() }, [checkApiKeys])
+  // In a collaborator's form these are the project owner's keys, whose scans these are (step 5.7).
+  const keys = useCredentialKeys()
+  // A failed read answers "no keys" rather than flickering: the keyless group still works.
+  const keyStatus: KeyStatus | null = keys.loading ? null : Object.fromEntries(
+    (Object.keys(SCANNER_KEYS) as Array<keyof KeyStatus>).map(k => [k, SCANNER_KEYS[k].every(name => keys.isSet(name))]),
+  ) as unknown as KeyStatus
+  /** The inline editors for the keys a source is still missing; a saved one leaves the list. */
+  const missingKeyFields = (sources: Array<keyof KeyStatus>) => {
+    const names = sources.flatMap(s => SCANNER_KEYS[s]).filter(name => !keys.isSet(name))
+    if (!keyStatus || names.length === 0) return null
+    return (
+      <div className={styles.credentialStack} style={{ marginTop: '6px' }}>
+        {names.map(name => <CredentialShortcut key={name} settingsKey={name} keys={keys} optional compact />)}
+      </div>
+    )
+  }
 
   // OTX is intentionally NOT here: its passive-DNS endpoint works without a key
   // (a key only raises the rate limit), so it is never "skipped for want of a key".
@@ -71,7 +73,7 @@ export function OriginDiscoverySection({ data, updateField, onRun }: OriginDisco
   const missingScanners = keyStatus ? keyRequiredScanners.filter(([k]) => !keyStatus[k]).map(([, n]) => n) : []
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Globe size={16} />
@@ -86,13 +88,7 @@ export function OriginDiscoverySection({ data, updateField, onRun }: OriginDisco
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Origin Discovery"
             >
               <Play size={10} /> Run partial recon
@@ -122,6 +118,15 @@ export function OriginDiscoverySection({ data, updateField, onRun }: OriginDisco
             with a HAS_ORIGIN link and reported as a WAF-bypass exposure. Every candidate is dropped if
             it points anywhere private/internal before it is ever probed.
           </p>
+          {data.httpxEnabled === false && (
+            <p className={`${styles.fieldHint} ${styles.iconNote}`}>
+              <Info size={12} />
+              <span>
+                httpx is off: in a full scan no host is known to be behind a CDN, so Origin
+                Discovery finds nothing. Partial recon still works on hosts you enter by hand.
+              </span>
+            </p>
+          )}
 
           {data.originDiscoveryEnabled && (
           <>
@@ -151,10 +156,11 @@ export function OriginDiscoverySection({ data, updateField, onRun }: OriginDisco
                   <p className={styles.fieldHint} style={{ marginTop: '4px' }}>
                     {keyStatus === null ? 'Checking configured keys...' : (
                       <>Live now (key set): {liveScanners.length ? liveScanners.join(', ') : 'none'}; OTX runs without a key.
-                      {missingScanners.length ? ` No key, skipped: ${missingScanners.join(', ')}. Add keys in Global Settings to widen coverage.` : ''}</>
+                      {missingScanners.length ? ` No key, skipped: ${missingScanners.join(', ')}. Add keys below to widen coverage.` : ''}</>
                     )}
                   </p>
                 )}
+                {data.originDiscoveryScanners && missingKeyFields(keyRequiredScanners.map(([k]) => k))}
               </div>
               <Toggle
                 checked={data.originDiscoveryScanners}
@@ -172,14 +178,43 @@ export function OriginDiscoverySection({ data, updateField, onRun }: OriginDisco
                   <p className={styles.fieldHint} style={{ marginTop: '4px' }}>
                     {keyStatus === null ? 'Checking configured keys...' : (
                       <>SecurityTrails {keyStatus.securitytrails ? 'live (key set)' : 'no key, skipped'}, ViewDNS {keyStatus.viewdns ? 'live (key set)' : 'no key, skipped'}.
-                      {(!keyStatus.securitytrails || !keyStatus.viewdns) ? ' Add keys in Global Settings.' : ''}</>
+                      {(!keyStatus.securitytrails || !keyStatus.viewdns) ? ' Add keys below.' : ''}</>
                     )}
                   </p>
                 )}
+                {data.originDiscoveryPassiveDns && missingKeyFields(['securitytrails', 'viewdns'])}
               </div>
               <Toggle
                 checked={data.originDiscoveryPassiveDns}
                 onChange={(checked) => updateField('originDiscoveryPassiveDns', checked)}
+              />
+            </div>
+
+            <div className={styles.toggleRow} style={data.urlscanEnabled ? undefined : { opacity: 0.5 }}>
+              <div>
+                <span className={styles.toggleLabel}>urlscan history and file fingerprint</span>
+                <p className={styles.toggleDescription}>
+                  Two clues from urlscan.io. Old addresses: the IPs urlscan saw for your hosts before they
+                  moved behind the CDN, taken from the visits the URLScan module already downloaded (no extra
+                  search). Same file: RedAmon downloads your site&apos;s own JavaScript file, takes its
+                  fingerprint and asks urlscan where else that exact file was seen (1 search per file, at most
+                  3 per scan). Only bare IPs and your own hosts are kept, and each one is checked live like
+                  every other source. RedAmon only searches urlscan; it never submits a new scan.
+                  {!data.urlscanEnabled && ' Disabled while URLScan is off.'}
+                </p>
+                {data.urlscanEnabled && (data.originDiscoveryUrlscan ?? true) && (
+                  <p className={styles.fieldHint} style={{ marginTop: '4px' }}>
+                    {keyStatus === null ? 'Checking configured keys...' : keyStatus.urlscan
+                      ? 'urlscan key set.'
+                      : 'No urlscan key: only the last 30 days. Add a key below to reach older addresses.'}
+                  </p>
+                )}
+                {data.urlscanEnabled && (data.originDiscoveryUrlscan ?? true) && missingKeyFields(['urlscan'])}
+              </div>
+              <Toggle
+                checked={data.originDiscoveryUrlscan ?? true}
+                onChange={(checked) => updateField('originDiscoveryUrlscan', checked)}
+                disabled={!data.urlscanEnabled}
               />
             </div>
           </div>

@@ -6,6 +6,7 @@ import { Toggle, WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -19,7 +20,7 @@ export function ParamSpiderSection({ data, updateField, onRun }: ParamSpiderSect
   const [isOpen, setIsOpen] = useState(true)
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Search size={16} />
@@ -33,13 +34,7 @@ export function ParamSpiderSection({ data, updateField, onRun }: ParamSpiderSect
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run ParamSpider"
             >
               <Play size={10} /> Run partial recon
@@ -96,8 +91,8 @@ export function ParamSpiderSection({ data, updateField, onRun }: ParamSpiderSect
                   <input
                     type="number"
                     className="textInput"
-                    value={data.paramspiderWorkers ?? 5}
-                    onChange={(e) => updateField('paramspiderWorkers', parseInt(e.target.value) || 5)}
+                    value={data.paramspiderWorkers ?? numericDefault('paramspiderWorkers')}
+                    onChange={(e) => updateField('paramspiderWorkers', parseInt(e.target.value) || numericDefault('paramspiderWorkers'))}
                     min={1}
                     max={10}
                   />

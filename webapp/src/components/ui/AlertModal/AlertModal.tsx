@@ -5,6 +5,7 @@ import {
   useContext,
   useState,
   useCallback,
+  useMemo,
   useRef,
   ReactNode,
 } from 'react'
@@ -18,6 +19,13 @@ type AlertType = 'info' | 'error' | 'warning' | 'confirm' | 'danger-confirm'
 export interface ConfirmOptions {
   confirmLabel?: string
   cancelLabel?: string
+  /**
+   * Modal width. Alerts default to `small`, which suits the one-line messages
+   * that are most of them. A dialog carrying real explanation (the triage
+   * confirm has headings, a numbered list and a cost estimate) asks for a
+   * wider one rather than every alert in the app being widened for it.
+   */
+  size?: 'small' | 'default' | 'large' | 'full'
 }
 
 interface AlertState {
@@ -26,6 +34,7 @@ interface AlertState {
   message: ReactNode
   confirmLabel?: string
   cancelLabel?: string
+  size?: ConfirmOptions['size']
   resolve: (value: boolean) => void
 }
 
@@ -53,21 +62,24 @@ export function useAlertModal() {
   return context
 }
 
+/**
+ * The same dialogs, or null outside an AlertProvider: for a widget that also renders
+ * outside the app shell (scan cards, their tests) and degrades instead of throwing.
+ */
+export function useOptionalAlertModal(): AlertContextValue | null {
+  return useContext(AlertContext)
+}
+
 interface AlertProviderProps {
   children: ReactNode
 }
 
 export function AlertProvider({ children }: AlertProviderProps) {
   const [current, setCurrent] = useState<AlertState | null>(null)
+  // The dialog on screen, read and written synchronously: two calls in one tick must see the first
+  // one's dialog to queue behind it, and the callbacks stay stable instead of closing over `current`.
+  const currentRef = useRef<AlertState | null>(null)
   const queueRef = useRef<AlertState[]>([])
-
-  const showNext = useCallback(() => {
-    if (queueRef.current.length > 0) {
-      setCurrent(queueRef.current.shift()!)
-    } else {
-      setCurrent(null)
-    }
-  }, [])
 
   const enqueue = useCallback(
     (type: AlertType, message: ReactNode, title?: string, options?: ConfirmOptions): Promise<boolean> => {
@@ -76,15 +88,17 @@ export function AlertProvider({ children }: AlertProviderProps) {
           type, title, message, resolve,
           confirmLabel: options?.confirmLabel,
           cancelLabel: options?.cancelLabel,
+          size: options?.size,
         }
-        if (current) {
+        if (currentRef.current) {
           queueRef.current.push(state)
         } else {
+          currentRef.current = state
           setCurrent(state)
         }
       })
     },
-    [current]
+    []
   )
 
   const alert = useCallback(
@@ -117,26 +131,34 @@ export function AlertProvider({ children }: AlertProviderProps) {
     [enqueue]
   )
 
+  // Answers the dialog that was drawn, never the one after it: a second click, or the overlay and a
+  // button in the same tick, would otherwise answer the next queued confirm without its being seen.
   const handleResolve = useCallback(
-    (value: boolean) => {
-      current?.resolve(value)
-      showNext()
+    (answered: AlertState | null, value: boolean) => {
+      if (!answered || currentRef.current !== answered) return
+      const next = queueRef.current.shift() ?? null
+      currentRef.current = next
+      setCurrent(next)
+      answered.resolve(value)
     },
-    [current, showNext]
+    []
+  )
+
+  const value = useMemo<AlertContextValue>(
+    () => ({ alert, alertError, alertWarning, confirm: confirmFn, dangerConfirm }),
+    [alert, alertError, alertWarning, confirmFn, dangerConfirm]
   )
 
   const isConfirm = current?.type === 'confirm' || current?.type === 'danger-confirm'
 
   return (
-    <AlertContext.Provider
-      value={{ alert, alertError, alertWarning, confirm: confirmFn, dangerConfirm }}
-    >
+    <AlertContext.Provider value={value}>
       {children}
       <Modal
         isOpen={!!current}
-        onClose={() => handleResolve(false)}
+        onClose={() => handleResolve(current, false)}
         title={current?.title}
-        size="small"
+        size={current?.size ?? 'small'}
         closeOnOverlayClick={!isConfirm}
         showCloseButton={!isConfirm}
         footer={
@@ -147,7 +169,7 @@ export function AlertProvider({ children }: AlertProviderProps) {
                   <button
                     type="button"
                     className={styles.btnSecondary}
-                    onClick={() => handleResolve(false)}
+                    onClick={() => handleResolve(current, false)}
                   >
                     {current.cancelLabel ?? 'Cancel'}
                   </button>
@@ -158,7 +180,7 @@ export function AlertProvider({ children }: AlertProviderProps) {
                         ? styles.btnDanger
                         : styles.btnPrimary
                     }
-                    onClick={() => handleResolve(true)}
+                    onClick={() => handleResolve(current, true)}
                   >
                     {current.confirmLabel ?? 'Confirm'}
                   </button>
@@ -167,7 +189,7 @@ export function AlertProvider({ children }: AlertProviderProps) {
                 <button
                   type="button"
                   className={styles.btnPrimary}
-                  onClick={() => handleResolve(true)}
+                  onClick={() => handleResolve(current, true)}
                 >
                   OK
                 </button>
@@ -176,7 +198,12 @@ export function AlertProvider({ children }: AlertProviderProps) {
           )
         }
       >
-        {current && <p className={styles.message}>{current.message}</p>}
+        {/* A <div>, not a <p>: `message` is a ReactNode, and the triage
+            confirm dialog nests headings and lists inside it. Block content
+            inside a <p> is invalid HTML and React hoists it out of the
+            paragraph, which breaks the styling. The class is unchanged, so
+            every existing string caller looks exactly as before. */}
+        {current && <div className={styles.message}>{current.message}</div>}
       </Modal>
     </AlertContext.Provider>
   )

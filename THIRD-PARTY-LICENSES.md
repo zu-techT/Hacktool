@@ -17,6 +17,7 @@ These tools are either installed in Docker images or pulled as Docker containers
 | **Nuclei Templates** | Community vulnerability detection templates | MIT | https://github.com/projectdiscovery/nuclei-templates | Downloaded via `nuclei -update-templates` in `mcp/kali-sandbox/entrypoint.sh` |
 | **Katana** | Web crawling and endpoint discovery | AGPL-3.0 | https://github.com/projectdiscovery/katana | Pulled as Docker image `projectdiscovery/katana:latest` at runtime |
 | **HTTPx** | HTTP probing and technology detection | AGPL-3.0 | https://github.com/projectdiscovery/httpx | Installed via `go install` in `mcp/kali-sandbox/Dockerfile`; also pulled as Docker image `projectdiscovery/httpx:latest` at runtime |
+| **tlsx** | TLS certificate grabbing and posture on open non-HTTP ports (TLS Certificate Grab, recon GROUP 3.6); complements HTTPx, which only grabs certificates on the HTTPS ports it dials | MIT | https://github.com/projectdiscovery/tlsx | Pulled as Docker image `projectdiscovery/tlsx:latest` at runtime (`recon/entrypoint.sh`, `recon/main_recon_modules/tls_scan.py`); the image is on the docker-broker allowlist (`services/docker_broker/broker.py`) and the configured value is pinned back to an allowlisted image before use |
 | **Subfinder** | Subdomain enumeration via passive sources | AGPL-3.0 | https://github.com/projectdiscovery/subfinder | Pulled as Docker image `projectdiscovery/subfinder:latest` at runtime |
 | **DNSx** | Fast DNS toolkit (resolution, bruteforce, wildcard filtering) | AGPL-3.0 | https://github.com/projectdiscovery/dnsx | Pulled as Docker image `projectdiscovery/dnsx:latest` at runtime |
 | **uncover** | Exposed-host discovery via search-engine APIs (Shodan, Censys, FOFA, Quake, Hunter, etc.) for target expansion | MIT | https://github.com/projectdiscovery/uncover | Pulled as Docker image `projectdiscovery/uncover:latest` at runtime (`recon/main_recon_modules/uncover_enrich.py`, `recon/entrypoint.sh`); provider API keys injected at call time |
@@ -41,6 +42,8 @@ These tools are either installed in Docker images or pulled as Docker containers
 | **commix** | Automated command injection detection and exploitation | GPL-3.0 | https://github.com/commixproject/commix | Installed via `apt-get` in `mcp/kali-sandbox/Dockerfile` |
 | **ysoserial** | Java deserialization gadget chain generator | MIT | https://github.com/frohoff/ysoserial | JAR downloaded from upstream releases in `mcp/kali-sandbox/Dockerfile` |
 | **phpggc** | PHP gadget chain generator (unserialize / PHAR exploitation) | Apache-2.0 | https://github.com/ambionics/phpggc | Cloned from upstream in `mcp/kali-sandbox/Dockerfile` |
+| **Ruby** | Interpreter for Ruby Marshal / Rails (`secret_key_base` cookie) deserialization gadget crafting (Insecure Deserialization + RCE skills, Ruby track) | Ruby License / BSD-2-Clause | https://www.ruby-lang.org | Installed via `apt-get` in `mcp/kali-sandbox/Dockerfile` (separate-process CLI invocation via `kali_shell`) |
+| **viewgen** | ASP.NET ViewState generator/decoder: forge a signed/encrypted `__VIEWSTATE` when the machineKey is leaked / default / known (Insecure Deserialization skill, .NET track) | MIT | https://github.com/0xacb/viewgen | Installed via `pip` in `mcp/kali-sandbox/Dockerfile` |
 | **netexec** | Multi-protocol network exploitation (CrackMapExec successor) | BSD-2-Clause | https://github.com/Pennyw0rth/NetExec | Installed via `apt-get` in `mcp/kali-sandbox/Dockerfile` |
 | **hashcat** | GPU-accelerated password cracking | MIT | https://github.com/hashcat/hashcat | Installed via `apt-get` in `mcp/kali-sandbox/Dockerfile` |
 | **sshpass** | Non-interactive SSH password authentication | GPL-2.0 | https://sourceforge.net/projects/sshpass/ | Installed via `apt-get` in `mcp/kali-sandbox/Dockerfile` |
@@ -133,6 +136,9 @@ These scripts and binaries are downloaded into `/opt/tools/{linux,windows}/` and
 | **jwt_tool** | JWT token testing and exploitation | GPL-3.0 | https://github.com/ticarpi/jwt_tool | Installed via `pip` (git) in `mcp/kali-sandbox/Dockerfile` |
 | **graphql-cop** | GraphQL security auditing | BSD-3-Clause | https://github.com/dolevf/graphql-cop | Installed via `pip` (git) in `mcp/kali-sandbox/Dockerfile` |
 | **GraphQLmap** | GraphQL endpoint exploitation | MIT | https://github.com/swisskyrepo/GraphQLmap | Installed via `pip` (git) in `mcp/kali-sandbox/Dockerfile` |
+| **clairvoyance** | GraphQL schema recovery when introspection is disabled (field-suggestion walking) | MIT | https://github.com/nikitastupin/clairvoyance | Installed via `pip` in `mcp/kali-sandbox/Dockerfile` (separate-process invocation via `kali_shell`) |
+| **smuggler** | HTTP request smuggling detection (CL.TE / TE.CL / TE.TE) | MIT | https://github.com/defparam/smuggler | Cloned from upstream in `mcp/kali-sandbox/Dockerfile` (separate-process invocation, mere aggregation) |
+| **h2csmuggler** | HTTP/2 cleartext (h2c) upgrade smuggling | MIT | https://github.com/BishopFox/h2csmuggler | Cloned from upstream in `mcp/kali-sandbox/Dockerfile` (separate-process invocation, mere aggregation) |
 | **SSTImap** | Server-Side Template Injection detection & exploitation | GPL-3.0 | https://github.com/vladko312/SSTImap | Cloned from upstream in `mcp/kali-sandbox/Dockerfile` (separate-process invocation, mere aggregation) |
 | **tplmap** | SSTI scanner (Smarty / Velocity coverage) | GPL-3.0 | https://github.com/epinna/tplmap | Cloned from upstream in `mcp/kali-sandbox/Dockerfile` (isolated venv) |
 | **semgrep** | Source-aware static analysis (SAST) | LGPL-2.1 | https://github.com/semgrep/semgrep | Installed via `pip` in `mcp/kali-sandbox/Dockerfile`. Used by the source-aware-sast Chat Skill on operator-provided repos. |
@@ -162,9 +168,9 @@ These tools power RedAmon's **Supply-Chain Discovery** module (malicious / vulne
 | Tool | Purpose | License | Source Repository | How Used |
 |------|---------|---------|-------------------|----------|
 | **OSV-Scanner** | Offline verdict engine — flags packages as malicious (`MAL-`) or known-vulnerable (`CVE`/`GHSA`) against a local OSV database | Apache-2.0 | https://github.com/google/osv-scanner | Go binary built from source (`@v2.4.0`) in `scanners/supply_chain_analyzer/Dockerfile`, `scanners/supply_chain_scan/Dockerfile`, `recon/Dockerfile`, and `mcp/kali-sandbox/Dockerfile`; invoked as a CLI subprocess via `scanners/supply_chain_common/osv_runner.py` with `--offline` (zero network egress) |
-| **GuardDog** | Behavioural malware analysis of a package (install hooks, obfuscation, exfil, typosquat) | Apache-2.0 | https://github.com/DataDog/guarddog | Installed via `pip` (`guarddog==3.0.1`) in `scanners/supply_chain_analyzer/Dockerfile`; invoked as a CLI subprocess (`guarddog <eco> scan`) via `scanners/supply_chain_common/guarddog_runner.py`, only inside the hardened DIRTY analyzer image |
-| **Semgrep** | Static-analysis engine used internally by GuardDog | LGPL-2.1 | https://github.com/semgrep/semgrep | Pulled in transitively by GuardDog inside `supply_chain_analyzer`; runs as a separate process, `pip`-replaceable |
-| **YARA** | Pattern-matching engine used internally by GuardDog | BSD-3-Clause | https://github.com/VirusTotal/yara | Pulled in transitively by GuardDog inside `supply_chain_analyzer` |
+| **GuardDog** | Behavioural malware analysis of a package (install hooks, obfuscation, exfil, typosquat) | Apache-2.0 | https://github.com/DataDog/guarddog | Installed via `pip` (`guarddog==3.0.1`) in `scanners/supply_chain_analyzer/Dockerfile` and, at the same pin, in `mcp/kali-sandbox/Dockerfile`. RedAmon invokes it as a CLI subprocess (`guarddog <eco> scan`) via `scanners/supply_chain_common/guarddog_runner.py`, only inside the hardened DIRTY analyzer image (the `execute_guarddog` agent tool dispatches there too); in the Kali sandbox it is a CLI on the PATH, a separate process like every other sandbox tool |
+| **Semgrep** | Static-analysis engine used internally by GuardDog | LGPL-2.1 | https://github.com/semgrep/semgrep | Pulled in transitively by GuardDog inside `supply_chain_analyzer` and the Kali sandbox (which also installs it directly: see Web Application & API Security Tools); runs as a separate process, `pip`-replaceable |
+| **YARA** | Pattern-matching engine used internally by GuardDog | BSD-3-Clause | https://github.com/VirusTotal/yara | Pulled in transitively by GuardDog inside `supply_chain_analyzer` and the Kali sandbox |
 | **retire.js** | Black-box JS library + version harvest from target-served JavaScript (L2) | Apache-2.0 | https://github.com/RetireJS/retire.js | Installed via `npm install -g retire@5.4.3` in `scanners/supply_chain_analyzer/Dockerfile`; invoked as a CLI subprocess via `scanners/supply_chain_common/retire_runner.py` (runner wired; L2 activation is a follow-up release) |
 
 **OSV database (data, not code).** The offline OSV vulnerability database is **downloaded at runtime** by `osv-scanner --download-offline-databases` into the `redamon-osv-db` Docker volume (`scanners/supply_chain_common/osv_db_sync.py`); it is **not** bundled in any RedAmon image and is not redistributed by RedAmon. The aggregated OSV.dev data is published under **CC-BY-4.0** (individual records carry their upstream advisory sources). See https://osv.dev.
@@ -257,6 +263,48 @@ The judge/grader model and promptfoo's dataset plugins are **downloaded at scan 
 | **Trickest Resolvers** | Curated DNS resolver list | MIT | https://github.com/trickest/resolvers | Downloaded at runtime in `recon/entrypoint.sh` |
 | **jhaddix all.txt** | Curated subdomain bruteforce wordlist | Unspecified (public gist) | https://gist.github.com/jhaddix/86a06c5dc309d08580a018c66354a056 | Downloaded in `recon/Dockerfile` for subdomain discovery |
 
+### Bundled wordlists (the Kali sandbox's wordlist catalog)
+
+`mcp/kali-sandbox/wordlists/files/**` holds wordlists from the 31 sources below, committed to this repository and copied into the Kali sandbox image at `/opt/wordlists/`. **These files are not RedAmon source code and are not covered by its MIT License.** Each keeps its own licence: its text is in `mcp/kali-sandbox/wordlists/LICENSES/`, and each list's entry in `catalog.yaml` names its licence, licence file, upstream repository, pinned commit and upstream path. Lists from sources with no licence are never committed.
+
+Many lists are **modified copies**: lines removed by cleaning (comments, duplicates, payload and junk lines, lines naming real-world hosts or addresses), formats normalized, or `user:pass` pairs built from a CSV or YAML credential database. `mcp/kali-sandbox/wordlists/NOTICE.md` states, per source, what was modified and when, and each catalog entry carries its `cleaning` steps and a `modified` date, as GPL-2.0 §2(a), GPL-3.0 §5(a) and CC-BY-SA §3/§4 require.
+
+| Source | Licence | Source Repository |
+|--------|---------|-------------------|
+| **SecLists** | MIT; its SVNDigger lists GPL-3.0, Domino-Hunter lists GPL-2.0, DirBuster 2007 lists CC-BY-SA-3.0; its Skipfish extension list is Apache-2.0 upstream | https://github.com/danielmiessler/SecLists |
+| **trickest wordlists** | MIT | https://github.com/trickest/wordlists |
+| **Assetnote wordlists** | Apache-2.0 | https://wordlists.assetnote.io |
+| **Commonspeak2** | Apache-2.0 | https://github.com/assetnote/commonspeak2-wordlists |
+| **fuzzdb** | BSD-3-Clause and CC-BY-3.0; its Skipfish dictionaries Apache-2.0 | https://github.com/fuzzdb-project/fuzzdb |
+| **bruteforce-lists** (random-robbie) | Apache-2.0 | https://github.com/random-robbie/bruteforce-lists |
+| **samlists** | MIT | https://github.com/the-xentropy/samlists |
+| **Param Miner** | Apache-2.0 | https://github.com/PortSwigger/param-miner |
+| **Escape Technologies GraphQL wordlist** | AGPL-3.0 (shipped byte-identical to upstream) | https://github.com/Escape-Technologies/graphql-wordlist |
+| **Probable-Wordlists** | CC-BY-SA-4.0 | https://github.com/berzerk0/Probable-Wordlists |
+| **jeanphorn wordlist** | MIT | https://github.com/jeanphorn/wordlist |
+| **DefaultCreds cheat sheet** | MIT | https://github.com/ihebski/DefaultCreds-cheat-sheet |
+| **many-passwords** | GPL-2.0 | https://github.com/many-passwords/many-passwords |
+| **changeme** | GPL-3.0 | https://github.com/ztgrace/changeme |
+| **RouterSploit** | BSD-3-Clause | https://github.com/threat9/routersploit |
+| **OWASP Nettacker** | Apache-2.0 | https://github.com/OWASP/Nettacker |
+| **dirsearch** | GPL-2.0 (stated in its README) | https://github.com/maurosoria/dirsearch |
+| **wfuzz** | GPL-2.0 | https://github.com/xmendez/wfuzz |
+| **VHostScan** | GPL-3.0 | https://github.com/codingo/VHostScan |
+| **n0kovo subdomains** | GPL-3.0 | https://github.com/n0kovo/n0kovo_subdomains |
+| **dnscan** | GPL-3.0 | https://github.com/rbsec/dnscan |
+| **subbrute** | GPL-3.0 | https://github.com/TheRook/subbrute |
+| **altdns** | Apache-2.0 | https://github.com/infosec-au/altdns |
+| **dnsgen** | MIT | https://github.com/AlephNullSK/dnsgen |
+| **dmut** | MIT | https://github.com/bp0lr/dmut |
+| **api_wordlist** | MIT | https://github.com/chrislockard/api_wordlist |
+| **fuzz.txt** (Bo0oM) | WTFPL | https://github.com/Bo0oM/fuzz.txt |
+| **username-anarchy** | MIT | https://github.com/urbanadventurer/username-anarchy |
+| **Kaonashi** | GPL-3.0 | https://github.com/kaonashi-passwords/Kaonashi |
+| **pantagrule** | MIT | https://github.com/rarecoil/pantagrule |
+| **NSAKEY nsa-rules** | Fair License | https://github.com/NSAKEY/nsa-rules |
+
+The catalog also indexes lists that Kali packages already ship in the image (Metasploit, nmap, dnsrecon, sqlmap, john, hashcat, commix, jwt_tool, arjun, clairvoyance, nuclei templates). Those stay where their packages put them, under their packages' own licences; RedAmon only links to them. The build derives `user:pass` copies of Metasploit's space-separated default-login files (`/opt/wordlists/derived/`) inside the image; the repository holds none of that data.
+
 ---
 
 ## Web Frameworks & Application Stack
@@ -323,11 +371,9 @@ These are libraries and frameworks used to build RedAmon's own web application, 
 | **tree-sitter-languages** | Pre-built Tree-sitter language grammars | MIT | https://github.com/grantjenks/py-tree-sitter-languages | `agentic/requirements.txt` |
 | **mmh3** | MurmurHash3 bindings (favicon hashing for AI-frontend product detection) | MIT | https://github.com/hajimes/mmh3 | `recon/requirements.txt` (used by `recon/helpers/ai_signal_catalog.py`) |
 | **yara-python** | YARA bindings — static MCP tool-poisoning rules (deterministic, no LLM) in AI Surface Recon | Apache-2.0 | https://github.com/VirusTotal/yara-python | `recon/requirements.txt` (lazy-imported by `recon/main_recon_modules/ai_surface_recon.py`) |
-| **prance** | OpenAPI/Swagger `$ref`-resolving parser for AI Surface Recon OpenAPI discovery | MIT | https://github.com/RonnyPfannschmidt/prance | `recon/requirements.txt` (lazy-imported) |
-| **openapi-spec-validator** | OpenAPI 2.0/3.0/3.1 validation backend for prance | Apache-2.0 | https://github.com/python-openapi/openapi-spec-validator | `recon/requirements.txt` |
 | **jq.py** | Python bindings for jq (Julius probe-pack `models.extract` expressions); bundles libjq | BSD-2-Clause | https://github.com/mwilliamson/jq.py | `recon/requirements.txt` (lazy-imported) |
-| **markdownify** | HTML to Markdown converter (Tradecraft Lookup curated-resource crawl) | MIT | https://github.com/matthewwithanm/python-markdownify | `agentic/requirements.txt` |
-| **pypdf** | Pure-Python PDF text extraction (Tradecraft Lookup) | BSD-3-Clause | https://github.com/py-pdf/pypdf | `agentic/requirements.txt` |
+| **markdownify** | HTML to Markdown converter (Tradecraft ingestion and reads, workspace URL imports) | MIT | https://github.com/matthewwithanm/python-markdownify | `agentic/requirements.txt` |
+| **pypdf** | Pure-Python PDF text extraction (Tradecraft PDF resources) | BSD-3-Clause | https://github.com/py-pdf/pypdf | `agentic/requirements.txt` |
 | **lxml** | C-backed XML/HTML parser | BSD-3-Clause | https://github.com/lxml/lxml | `agentic/requirements.txt` |
 | **psycopg** | PostgreSQL adapter for Python (persistent LangGraph checkpointer) | LGPL-3.0 | https://github.com/psycopg/psycopg | `agentic/requirements.txt` |
 | **OpenAI Python SDK** | OpenAI API client (vector knowledge base, provider-agnostic LLM calls) | Apache-2.0 | https://github.com/openai/openai-python | `agentic/requirements.txt` |
@@ -404,7 +450,7 @@ The agent container (`agentic/Dockerfile`) bundles multiple language runtimes fo
 
 ## AGPL-3.0 Source Code Availability
 
-In compliance with the AGPL-3.0 license, the complete corresponding source code for all AGPL-licensed components is available at the repositories listed above. If you have received a RedAmon Docker image containing any of these tools and cannot access their source code at the listed repositories, please contact the maintainers at devergo.sam@gmail.com and we will provide the source code.
+In compliance with the AGPL-3.0 license, the complete corresponding source code for all AGPL-licensed components is available at the repositories listed above. If you have received a RedAmon Docker image containing any of these tools and cannot access their source code at the listed repositories, please contact the maintainers at samuele@redamon.org and we will provide the source code.
 
 ## License Compatibility Note
 
@@ -427,14 +473,18 @@ Accordingly, **the Python source files listed above are dual-licensed MIT AND GP
 
 All other RedAmon source code (the webapp, the agent, the recon orchestrator, MCP servers, shell scripts, Dockerfiles, and configuration) remains under the MIT License only.
 
+### Bundled wordlist files (data)
+
+The wordlists under `mcp/kali-sandbox/wordlists/files/` are third-party data files shipped next to RedAmon's code as separate files, each under its own licence (MIT, BSD, Apache-2.0, CC-BY, CC-BY-SA, WTFPL, Fair, GPL-2.0, GPL-3.0 and AGPL-3.0; see "Bundled wordlists" above). RedAmon's code reads them as data and does not incorporate them, so their presence in the repository and the Kali image is "mere aggregation" (GPL-3.0 and AGPL-3.0 §5, last paragraph; GPL-2.0 §2) and does not change the licence of any RedAmon source file. Those files are **not** MIT-licensed. The AGPL-3.0 lists (Escape Technologies' GraphQL wordlist) are kept byte-identical to upstream, which a unit test checks. Where a source re-publishes lists first published elsewhere (SecLists, Probable-Wordlists), RedAmon relies on that source's licence, as the security community does.
+
 ### LGPL libraries
 
 Several LGPL-licensed libraries (PyGithub, Paramiko, psycopg, ldap3) are used via standard Python imports or dynamic linking. The LGPL explicitly permits this without requiring the calling code to adopt LGPL or GPL terms, provided the libraries can be replaced or re-linked by the end user. Since RedAmon installs these via standard `pip` (user-replaceable), this condition is satisfied.
 
 ### AGPL network-interaction obligation
 
-AGPL-3.0 extends the GPL-3.0 copyleft to users who interact with the software **over a network**. Several tools in RedAmon (GVM/OpenVAS, Nuclei, Naabu, Katana, HTTPx, Subfinder, DNSx, Masscan, TruffleHog, Hydra, Kiterunner, Arjun) are AGPL-3.0. RedAmon does not modify any of these tools. Their unmodified source code is available at the repositories listed in this document. If you modify any AGPL-3.0 component and make it available over a network, you must offer the corresponding source code to users of that network service.
+AGPL-3.0 extends the GPL-3.0 copyleft to users who interact with the software **over a network**. Several tools in RedAmon (GVM/OpenVAS, Nuclei, Naabu, Katana, HTTPx, Subfinder, DNSx, Masscan, TruffleHog, Hydra, Kiterunner, Arjun) are AGPL-3.0. RedAmon does not modify any of these tools, nor the AGPL-3.0 wordlists it bundles. Their unmodified source code is available at the repositories listed in this document. If you modify any AGPL-3.0 component and make it available over a network, you must offer the corresponding source code to users of that network service.
 
 ---
 
-*Last updated: August 2026*
+*Last updated: September 2026*

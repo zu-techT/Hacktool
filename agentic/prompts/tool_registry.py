@@ -5,23 +5,24 @@ Single source of truth for tool metadata used by dynamic prompt builders.
 Dict insertion order defines tool priority (first = highest).
 """
 
-import threading
 import contextvars
+import json
+import os
+import threading
 from typing import Optional
 
 # Tracks which TOOL_REGISTRY keys were injected by the most recent MCP manifest
 # load, so a subsequent load can remove them cleanly before applying the new set.
 _mcp_injected_keys: set = set()
 
-# Per-session tradecraft catalog. The `tradecraft_lookup` registry entry is the
-# per-PROJECT resource catalog rendered into the system prompt, so it must NOT be
-# stored on the shared global dict (concurrent projects raced, leaking one
-# project's catalog into another's prompt). It is bound to the current asyncio
-# task via this ContextVar; prompt builders read the merged view (visible_registry).
-# Default None == no tradecraft entry, and visible_registry() then returns the
-# global dict unchanged (byte-identical to the pre-overlay behaviour).
-_tradecraft_overlay: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
-    "tradecraft_overlay", default=None
+# Per-session tradecraft entries ({tool name: entry}): the `tradecraft_*` registry entries
+# render the run's own resource catalog into the system prompt, so they must NOT be stored on
+# the shared global dict (concurrent projects raced, leaking one project's catalog into
+# another's prompt). They are bound to the current asyncio task via this ContextVar; prompt
+# builders read the merged view (visible_registry). Default None == no tradecraft entry, and
+# visible_registry() then returns the global dict unchanged.
+_tradecraft_v2_overlay: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "tradecraft_v2_overlay", default=None
 )
 
 # Serialises mutations (apply / remove) so concurrent fireteam reads never
@@ -29,6 +30,51 @@ _tradecraft_overlay: contextvars.ContextVar[Optional[dict]] = contextvars.Contex
 # tolerate either pre- or post-mutation state (insertion order is preserved
 # across mutations and dict access is GIL-protected at the Python level).
 _registry_lock = threading.RLock()
+
+
+def _wordlists_description() -> str:
+    """The `wordlists` entry's description: how to use the tool, then the map of the catalog.
+
+    The map's numbers and start paths are generated from the Kali image's catalog into
+    wordlists_map.json (tooling/scripts/wordlists/gen_prompt_map.py; a test runs its --check).
+    The map rides in this description so it reaches the prompt exactly when the tool is offered,
+    and the other descriptions name no wordlist paths of their own."""
+    head = (
+        '**wordlists** (wordlist catalog; read-only, no target traffic, no approval; not the Kali `wordlists` command)\n'
+        '   - Never guess a wordlist path. `action="search"` + `category` ranks lists (start, recommended, then '
+        'smallest); narrow with `tech` (tomcat, ssh, jwt...), `query`, `max_lines`, or `format="combos"` for '
+        '`hydra -C`. `action="info"` + `id` or `path`: size, format, warnings, first lines. `action="tree"`: all categories.\n'
+    )
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wordlists_map.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cats = json.load(fh)["categories"]
+    except (OSError, ValueError, KeyError):
+        return head + '   - Map unavailable: start with `action="tree"`.'
+    rows = []
+    for c in cats:
+        line = f'     {c["category"]:<16}{c["lists"]:>4}'
+        if c.get("hint"):
+            line += f'  {c["hint"]}'
+        if c["category"] == "creds/passwords":
+            line += f'  online start: `{c["start"]}`  offline (cracking): `{c.get("offline_start")}`'
+        elif c["category"] == "creds/combos":
+            # A search hint, not a default: the all-products list is the wrong first try
+            # against one service.
+            line += f'; generic: `{c["start"]}`'
+        elif c.get("start"):
+            line += f'  start: `{c["start"]}`'
+        rows.append(line)
+    return head + (
+        '   - Map (category, lists, start):\n' + "\n".join(rows) + "\n"
+        '   - Metasploit\'s `*_userpass.txt` are space-separated: `hydra -C` takes their `<id>-colon` copy '
+        '(`/opt/wordlists/derived/`), Metasploit `USERPASS_FILE` the original.\n'
+        '   - This project\'s lists: workspace `wordlists/<category>/` and `uploads/*.txt` (ids `project:...`). '
+        'Later runs take them as this project\'s own: put there only words harvested from this target '
+        '(cewl, OSINT names); a copy, merge or filtered cut of catalog lists, and any payload file, goes in `notes/`.\n'
+        '   - Smallest list that fits first. Stealth mode: search defaults to `max_lines=5000`. '
+        'In `kali_shell`: `$(wl path <id>)`.'
+    )
 
 
 TOOL_REGISTRY = {
@@ -75,19 +121,81 @@ TOOL_REGISTRY = {
             '     if "rdmn<svg/onload=1>" in r.body: redamon.finding("xss", t.id, evidence=r, severity="high")'
         ),
     },
+    # The three graph tools are ONE capability with three verbs, and they are
+    # described as such. The node labels are deliberately NOT listed here any
+    # more: a second copy of the schema in a prompt is exactly what drifts out
+    # of date, and graph_schema serves the real thing from the same text the
+    # Cypher generator is prompted with.
     "query_graph": {
         "purpose": "Neo4j database queries",
         "when_to_use": "PRIMARY - Check graph first for recon data",
         "args_format": '"question": "natural language question about the graph data"',
         "description": (
             '**query_graph** (PRIMARY — start here)\n'
-            '   - Query Neo4j graph via natural language — your source of truth for recon data\n'
-            '   - **Nodes:** Domains, Subdomains, IPs, Ports, Services, BaseURLs, DNSRecords, '
-            'Endpoints, Parameters, Certificates, Headers, Technologies, Vulnerabilities, '
-            'CVEs, MitreData (CWE), CAPEC, Traceroute hops, Exploits, ExploitGvm, '
-            'GithubHunt, Repositories, Paths, Secrets, SensitiveFiles, '
-            'JsReconFinding, MultiscannerScan, MultiscannerRepository, MultiscannerFinding\n'
+            '   - Ask the attack-surface graph a question in natural language. It is your '
+            'source of truth for recon data, and it handles the schema for you.\n'
+            '   - Read-only and scoped to this project.\n'
+            '   - Two companions, same capability: **graph_summary** tells you what this '
+            'project actually contains, **graph_schema** tells you what the graph means.\n'
+            '   - Use graph_summary first, as a general rule: it tells you what this project '
+            'actually contains.\n'
+            '   - Use query_graph to ask real questions in natural language. This is the '
+            'default and it handles the schema for you.\n'
+            '   - Use graph_schema when you need a deeper understanding of the graph, '
+            'including what things mean: a natural-language query did not work as expected, '
+            'or returned nothing or something surprising, and graph_summary was not enough '
+            'to explain why.\n'
             '   - Skip if you already know which specific tool to use'
+        ),
+    },
+    "graph_summary": {
+        "purpose": "What this project's graph actually contains",
+        "when_to_use": "Orient before concluding something is absent; after an empty query",
+        "args_format": 'no arguments',
+        "description": (
+            '**graph_summary** (orient)\n'
+            '   - A count per node type, plus the relationships present, plus per module '
+            '(JS Recon, Nuclei) how many web hosts it analyzed completely, partly, found '
+            'nothing to analyze on, failed on, or never looked at. Counts only, never sample '
+            'values. No arguments.\n'
+            '   - Read this BEFORE concluding that something is absent. A node type missing '
+            'from the counts means never scanned, scanned and clean, or all of it muted by '
+            'the operator (muted findings are not counted). Only a host a module completed '
+            'is clean for that module. Reporting "not looked at" as "clean" is a false '
+            'negative, and this tool is how you avoid it.\n'
+            '   - Use graph_summary first, as a general rule: it tells you what this project '
+            'actually contains.\n'
+            '   - Use query_graph to ask real questions in natural language. This is the '
+            'default and it handles the schema for you.\n'
+            '   - Use graph_schema when you need a deeper understanding of the graph, '
+            'including what things mean: a natural-language query did not work as expected, '
+            'or returned nothing or something surprising, and graph_summary was not enough '
+            'to explain why.'
+        ),
+    },
+    "graph_schema": {
+        "purpose": "What the graph MEANS: node types, properties, relationships",
+        "when_to_use": "A query came back wrong or empty and graph_summary did not explain why",
+        "args_format": 'no arguments',
+        "description": (
+            '**graph_schema** (understand)\n'
+            '   - The graph schema INCLUDING its semantics: what each node type means, what '
+            'its properties mean and which values they take, which relationships connect what '
+            'and in which direction, and the distinctions that are easy to get wrong (for '
+            'example, Vulnerability and CVE are two different node types). No arguments.\n'
+            '   - Reads no data, so it still works when a query does not.\n'
+            '   - Reach for it when a query returned nothing or something surprising and you '
+            'suspect the QUESTION was framed wrong rather than the data being missing. A '
+            'mechanical failure recovers on its own; a mis-framed question does not, and it '
+            'reads as an authoritative empty answer.\n'
+            '   - Use graph_summary first, as a general rule: it tells you what this project '
+            'actually contains.\n'
+            '   - Use query_graph to ask real questions in natural language. This is the '
+            'default and it handles the schema for you.\n'
+            '   - Use graph_schema when you need a deeper understanding of the graph, '
+            'including what things mean: a natural-language query did not work as expected, '
+            'or returned nothing or something surprising, and graph_summary was not enough '
+            'to explain why.'
         ),
     },
     "web_search": {
@@ -245,7 +353,7 @@ TOOL_REGISTRY = {
     },
     "fs_mkdir": {
         "purpose": "Create a workspace directory",
-        "when_to_use": "Pre-create an output subtree before writing many files into it. Default subdirs (notes/, tool-outputs/, jobs/, uploads/) are auto-created on first access; you only need fs_mkdir for custom layouts.",
+        "when_to_use": "Pre-create an output subtree before writing many files into it. Default subdirs (notes/, tool-outputs/, jobs/, uploads/, wordlists/) are auto-created on first access; you only need fs_mkdir for custom layouts.",
         "args_format": '"path": "relative directory path", "parents": bool (optional, default true)',
         "description": (
             '**fs_mkdir** (workspace mkdir)\n'
@@ -278,13 +386,15 @@ TOOL_REGISTRY = {
     # --- Search & Navigate (7) ---------------------------------------------
 
     "fs_grep": {
-        "purpose": "Ripgrep over the workspace (or a subtree of it)",
+        "purpose": "Regex search over the workspace (or a subtree of it)",
         "when_to_use": "Find specific strings across many offloaded files, search inside a running job's log (jobs/<id>.log), narrow a huge tool output to relevant lines before fs_read.",
-        "args_format": '"pattern": "regex", "path": "subdir" (optional, default \\".\\"), "glob": "*.json" (optional), "output_mode": "files_with_matches|content|count" (optional), "context": int (optional), "case_insensitive": bool, "head_limit": int (optional, default 50)',
+        "args_format": '"pattern": "regex", "path": "subdir or file" (optional, default \\".\\"), "glob": "*.json" (optional), "type": "py|js|md|json|log|..." (optional), "output_mode": "files_with_matches|content|count" (optional), "context": int (optional), "case_insensitive": bool, "multiline": bool, "head_limit": int (optional, default 50)',
         "description": (
-            '**fs_grep** (workspace ripgrep)\n'
-            '   - 30s subprocess timeout; hard cap of 1000 matches.\n'
-            '   - `output_mode="content"` returns matching lines with `-n` line numbers; `"count"` shows per-file counts.\n'
+            '**fs_grep** (workspace search)\n'
+            '   - The pattern is a Python `re` regex, not ripgrep syntax: no `\\p{L}`-style classes (use `[^\\W\\d_]` for a letter).\n'
+            '   - `glob` is fnmatch syntax on the file name (or the path, if it holds a `/`), with `{a,b}` alternatives (`*.{py,txt}`) and a leading `!` to exclude. `.gitignore` is not read; hidden files and binary files are skipped.\n'
+            '   - Limits: 25s per search (what was found by then is returned, marked incomplete); 2s for one line, past which a backtracking pattern is refused (simplify it); 256 MiB per file (16 MiB with `multiline`); 1000 matches per file; 64 folder levels.\n'
+            '   - `output_mode="content"` returns matching lines as `path:line:text`; `"count"` shows per-file counts.\n'
             '   - Common pattern: `fs_grep("CVE-", path="tool-outputs", output_mode="content", head_limit=100)`.\n'
             '   - Works MID-FLIGHT on a job\'s log file - `fs_grep("vulnerable", path="jobs")` while a background scan is still running.'
         ),
@@ -295,7 +405,8 @@ TOOL_REGISTRY = {
         "args_format": '"pattern": "glob pattern", "path": "search root" (optional, default workspace root)',
         "description": (
             '**fs_glob** (workspace glob)\n'
-            '   - Supports `**` recursive globs.\n'
+            '   - Supports `**` recursive globs and `{a,b}` alternatives (`**/*.{json,txt}`); at most 64 pattern parts.\n'
+            '   - A link is listed by its name but never entered; the walk stops after 10s.\n'
             '   - Caps at 500 results.\n'
             '   - Common: `fs_glob("tool-outputs/*-execute_nuclei.txt")` to list all nuclei runs.'
         ),
@@ -463,6 +574,107 @@ TOOL_REGISTRY = {
         ),
     },
 
+    # =========================================================================
+    # WHITE-BOX CODE TOOLS (code_intel/). Offered only in a session a person switched to
+    # white-box: they read the source snapshot attached to the project, pinned for the
+    # session, and nothing else. Read-only, no target traffic. Their output is the target's
+    # own code, so it is untrusted data like any tool output.
+    # =========================================================================
+
+    "code_analyst": {
+        "purpose": "Answer ONE focused question about the attached source code, with verified file:line citations",
+        "when_to_use": "White-box sessions: before testing a route x vulnerability class (trace_flow / authz_check / explain_defense), to map entrypoints or sinks, to find the code behind a live error, or to explain why the live target disagrees with the code (explain_divergence). Prefer it to reading files yourself.",
+        "args_format": '"intent": "map_entrypoints|trace_flow|explain_defense|authz_check|find_sinks|locate|explain_divergence|free", "question": "one focused question", "entrypoint": "METHOD /path this is about (optional, keeps the coverage ledger)", "vuln_class": "sqli|cmd|ssrf|file|authz|authn|xss|ssti|deser|xxe|redirect|secret (optional)", "focus": ["files or folders to start from"] (optional), "live_context": "the live request/response/error this is about (optional; never cached)", "depth": "quick|standard|deep (optional, default standard)"',
+        "description": (
+            '**code_analyst** (white-box evaluation sub-agent)\n'
+            '   - A bounded, read-only sub-agent reads the snapshot for you (quick 4 / standard 10 / deep 20 steps) and returns a structured answer: verdict, confidence, code_locations (each checked against the snapshot: verified true/false), data_flow, slot_or_context, defenses (and the inputs they FAIL to cover), witness_payloads tailored to the sink, and a live_prediction ("if vulnerable: ...; if safe: ...").\n'
+            '   - It is a HYPOTHESIS from code, never proof: send the smallest live request that tests the live_prediction next. Live decides the verdict.\n'
+            '   - Pass `entrypoint` and `vuln_class` when the question is about a route x class pair, so WHITE-BOX COVERAGE records the verdict.\n'
+            '   - Ask one thing per call ("What exactly does blocked() in /preview reject, and what does it miss?"), not "audit the app".'
+        ),
+    },
+    "code_brief": {
+        "purpose": "Read the Code Intelligence Brief of the attached source, or one section of it",
+        "when_to_use": "White-box: when the CODE BRIEF block in your prompt is not enough. Sections: stack, entrypoints, auth, sinks, filters, enablers, deployment, blind_spots, leads (regex sink/secret hits to verify), deps (dependency purls for execute_osv_scanner).",
+        "args_format": '"section": "stack|entrypoints|auth|sinks|filters|enablers|deployment|blind_spots|leads|deps (optional; empty = whole brief)"',
+        "description": (
+            '**code_brief** (white-box map of the code)\n'
+            '   - The brief is a model-written summary of the snapshot built once per snapshot; every entry keeps the file:line it came from. Verify a claim before relying on it.\n'
+            '   - `leads` are regex hits (dangerous sinks, hardcoded secrets with values redacted): places to look, never findings.\n'
+            '   - `deps` lists the dependencies as purls you can pass to execute_osv_scanner, then ask code_analyst whether the vulnerable function is reachable.'
+        ),
+    },
+    "code_routes": {
+        "purpose": "List the application's routes from the code: METHOD /path -> handler file:line, guards, parameters",
+        "when_to_use": "White-box: to see every entrypoint, including routes recon never found (hidden admin, debug, internal APIs), and which ones carry no authentication guard.",
+        "args_format": '"filter": "substring of a path, method, handler or file (optional)"',
+        "description": (
+            '**code_routes** (white-box route table)\n'
+            '   - Extracted per framework (Flask, FastAPI, Django, Express, Next.js, Go, Spring, Laravel, Rails/Sinatra, plain PHP). `[none seen]` means no guard decorator or middleware was found on the route: check it with code_analyst(intent="authz_check").\n'
+            '   - A route in the code that recon never saw is often the best white-box finding; a live route absent here is another service, a proxy, or a different version.'
+        ),
+    },
+    "code_locate": {
+        "purpose": "Map a live observation to the code: a path, a parameter, an error string or a stack trace",
+        "when_to_use": "White-box, every time the target shows something new: a 500 with a stack trace, an error message, an unexpected endpoint or parameter. One call usually lands on the exact handler.",
+        "args_format": '"method": "GET (optional)", "path": "/api/x/42 (optional)", "param": "parameter name (optional)", "error_text": "the error or stack trace text (optional)"',
+        "description": (
+            '**code_locate** (white-box live -> code jump)\n'
+            '   - `path` matches route patterns (`/api/x/:id` matches `/api/x/42`); `param` lists the routes that read it and its first uses; `error_text` maps stack frames to snapshot files and finds where the message is written.'
+        ),
+    },
+    "code_tree": {
+        "purpose": "Folder layout of the attached source snapshot",
+        "when_to_use": "White-box: first orientation in an unfamiliar repository.",
+        "args_format": '"path": "folder relative to the snapshot root (optional, default .)", "depth": int (optional, default 3)',
+        "description": '**code_tree** (white-box layout)\n   - Folders and files with sizes, at most 500 entries; folders past `depth` show their file count. Narrow `path` for big repositories.',
+    },
+    "code_find": {
+        "purpose": "Find files in the attached source snapshot by glob",
+        "when_to_use": "White-box: locate a file by name or pattern (e.g. '*auth*', '**/*.sql', 'config/*').",
+        "args_format": '"glob": "pattern", "path": "folder to search under (optional)"',
+        "description": '**code_find** (white-box file search)\n   - Matches the full relative path or the file name; at most 300 results.',
+    },
+    "code_grep": {
+        "purpose": "Regex search across the attached source snapshot (ripgrep)",
+        "when_to_use": "White-box: find where a sink, a parameter, a string or a call appears.",
+        "args_format": '"pattern": "regex", "path": "folder or file (optional)", "glob": "file glob filter (optional)", "context": int 0-10 (optional), "literal": bool (optional), "case_insensitive": bool (optional)',
+        "description": '**code_grep** (white-box search)\n   - At most 200 matching lines and 64 KB; narrow `path` or `glob` for big repositories.',
+    },
+    "code_read": {
+        "purpose": "Read up to 300 numbered lines of one file of the attached source snapshot",
+        "when_to_use": "White-box: a short, targeted look-up after code_analyst or code_grep pointed at a place. Do not read whole files in bulk: ask code_analyst instead.",
+        "args_format": '"path": "file relative to the snapshot root", "start_line": int (optional, default 1), "end_line": int (optional)',
+        "description": '**code_read** (white-box read)\n   - Lines are numbered; cite them as file:line. At most 300 lines per call: for a question about behaviour, ask code_analyst.',
+    },
+    "code_symbols": {
+        "purpose": "Definitions (functions, classes, methods) in one file of the attached source",
+        "when_to_use": "White-box: see a file's structure before reading it.",
+        "args_format": '"path": "file relative to the snapshot root"',
+        "description": '**code_symbols** (white-box outline)\n   - From the tree-sitter index built when the snapshot was taken.',
+    },
+    "code_definition": {
+        "purpose": "Where a function or class of the attached source is defined, with its body",
+        "when_to_use": "White-box: follow a call to its implementation.",
+        "args_format": '"symbol": "function or class name"',
+        "description": '**code_definition** (white-box go-to-definition)\n   - Up to 5 definitions, each with up to 80 lines of body.',
+    },
+    "code_references": {
+        "purpose": "Where an identifier of the attached source is used",
+        "when_to_use": "White-box: find every caller of a function or every use of a variable.",
+        "args_format": '"symbol": "identifier"',
+        "description": '**code_references** (white-box find-usages)\n   - A word-boundary search for the identifier across the snapshot.',
+    },
+    "code_coverage": {
+        "purpose": "Record a white-box ledger outcome for a route x vulnerability class",
+        "when_to_use": "White-box, after a live test of a code hypothesis that did NOT become a finding: refuted after the bypass attempts (live_refuted), stopped by a live defense (live_blocked), not testable here (untestable: RoE, approval, precondition), or contradicting the code (divergent). A confirmed vulnerability is recorded as a finding as usual.",
+        "args_format": '"entrypoint": "METHOD /path", "vuln_class": "sqli|cmd|ssrf|...", "status": "live_refuted|live_blocked|untestable|divergent|code_safe|code_suspect", "note": "one line why (optional)"',
+        "description": (
+            '**code_coverage** (white-box ledger)\n'
+            '   - Keeps WHITE-BOX COVERAGE true, so you do not re-test what is settled and the report lists what was covered. It writes nothing outside this session.'
+        ),
+    },
+
     "cve_intel": {
         "purpose": "ProjectDiscovery vulnx CVE intelligence (NVD + KEV + EPSS + PoC + Nuclei templates)",
         "when_to_use": "Get structured CVE data: severity, EPSS score, KEV status, PoC links, Nuclei template availability. Prefer this over web_search(nvd) when you need exploitability scoring or KEV/PoC/template flags.",
@@ -569,7 +781,7 @@ TOOL_REGISTRY = {
             '   - 8000+ YAML templates — verify and exploit CVEs in one step\n'
             '   - Custom templates at `/opt/nuclei-templates/` are listed in the tool description (check it for available paths)\n'
             '   - Examples: `-u URL -id CVE-2021-41773 -jsonl` | `-u URL -tags cve,rce -severity critical,high -jsonl`\n'
-            '   - Custom: `-u URL -t /opt/nuclei-templates/http/misconfiguration/springboot/ -jsonl`'
+            '   - Custom: `-u URL -t /opt/nuclei-templates/ -tags springboot -jsonl`'
         ),
     },
     "execute_curl": {
@@ -583,7 +795,12 @@ TOOL_REGISTRY = {
             '     send a unique canary in a parameter/header/cookie, then inspect the raw body to see\n'
             '     WHERE it reflects and WHICH characters survive the filter — the exact response text is\n'
             '     the oracle. execute_nuclei covers known-CVE templates only; use curl for bespoke,\n'
-            '     reflection-driven probing and payload iteration.'
+            '     reflection-driven probing and payload iteration.\n'
+            '   - **use_session** (bool, default false): set true to send the project\'s authenticated\n'
+            '     identity (the recorded/entered cookie/bearer/headers). RedAmon attaches it for you\n'
+            '     for IN-SCOPE hosts only; you never see or paste the value. Leave false (anonymous)\n'
+            '     when testing access control, IDOR/BOLA, or the logged-out surface. Pass a full\n'
+            '     http(s):// URL so the host can be scope-checked.'
         ),
     },
     "execute_httpx": {
@@ -709,8 +926,11 @@ TOOL_REGISTRY = {
             'dalfox (XSS scanner: `dalfox url URL --silence --waf-evasion --deep-domxss --mining-dom`), '
             'kxss (per-param XSS filter probe: `echo "URL?p=v" | kxss` -> reports unfiltered chars), '
             'interactsh-client (blind/OOB callback server for SSRF/XXE/RCE testing)\n'
-            '   - **Password cracking:** '
-            'hashcat (GPU/CPU: `hashcat -m 18200 asrep.hash rockyou.txt -r /usr/share/hashcat/rules/best64.rule --force`, '
+            '   - **Password cracking:** in the sandbox only: never submit a target\'s hashes or '
+            'credentials to an online lookup or cracking site, which hands the client\'s secrets to a '
+            'third party. '
+            'hashcat (GPU/CPU: `hashcat -m 18200 asrep.hash /usr/share/wordlists/rockyou.txt -r /usr/share/hashcat/rules/best66.rule --force`; '
+            'other lists and rules: the `wordlists` tool, categories creds/passwords and cracking/rules; '
             'modes 18200=AS-REP, 13100=Kerberoast, 1000=NTLM, 22=bcrypt), '
             'john (`--wordlist=... --rules=KoreLogic /tmp/hashes.txt`), '
             'hashid (identify hash types: `hashid HASH`), '
@@ -719,6 +939,10 @@ TOOL_REGISTRY = {
             'whatweb (deep tech fingerprinting: `whatweb -a 3 URL`), '
             'testssl (SSL/TLS audit: `testssl --fast URL:443`), '
             'commix (command injection: `commix -u "URL?param=test" --batch`), '
+            'smuggler (HTTP request-smuggling detection CL.TE/TE.CL/TE.TE: '
+            '`smuggler.py -u https://target/path`, reproduce the flagged mutation manually for proof), '
+            'h2csmuggler (HTTP/2 cleartext upgrade smuggling: '
+            '`h2csmuggler -x https://target/ http://backend-only/path`), '
             'sstimap (SSTI: `sstimap -u "URL?param=test"`, '
             'covers Jinja2/Twig/Freemarker/Velocity/Mako/Tornado/Pebble), '
             'tplmap (SSTI scanner that complements sstimap with Smarty + extra Velocity coverage: '
@@ -730,7 +954,15 @@ TOOL_REGISTRY = {
             'phpggc (PHP gadget-chain generator for unserialize/PHAR: '
             '`phpggc -l` lists chains, `phpggc Monolog/RCE1 system id` -> raw chain, '
             '`phpggc -p phar -o /tmp/x.phar Laravel/RCE9 system id` builds PHAR with JPG polyglot; '
-            'frameworks: Laravel / Symfony / Drupal / WordPress / Magento / Monolog / Guzzle / SwiftMailer / Doctrine)\n'
+            'frameworks: Laravel / Symfony / Drupal / WordPress / Magento / Monolog / Guzzle / SwiftMailer / Doctrine), '
+            'ruby (Ruby Marshal / Rails deserialization: craft and inspect Marshal blobs; '
+            'forge a Rails session cookie when secret_key_base is known by Marshal-dumping a '
+            'session Hash then HMAC-signing; for a Marshal.load RCE sink build a '
+            'version-appropriate universal gadget object-graph. Modern Ruby refuses '
+            'Marshal.dump of an ERB object (singleton class), so avoid that legacy one-liner), '
+            'viewgen (ASP.NET ViewState forge/decode when the machineKey is known/leaked/default: '
+            '`viewgen --decode --key HEX --validationkey HEX "<viewstate>"` decodes, '
+            '`viewgen --webconfig web.config -m MODIFIER -c "cmd"` signs an exec payload)\n'
             '   - **DNS:** dig (`dig axfr domain @ns`, `dig ANY domain`), nslookup, host, '
             'dnsrecon (`dnsrecon -d domain` for zone transfers, SRV, DNSSEC walk), '
             'dnsx (fast bulk DNS: `dnsx -l /tmp/subdomains.txt -a -resp -silent`), '
@@ -763,7 +995,9 @@ TOOL_REGISTRY = {
             '`impacket-addcomputer`, `impacket-rbcd` [RBCD], '
             '`impacket-dacledit` [WriteDACL abuse], `impacket-changepasswd`, `impacket-ntlmrelayx`)\n'
             '   - **API/GraphQL:** jwt_tool (`jwt_tool TOKEN -M at` for all tests), '
-            'graphql-cop (`graphql-cop -t URL/graphql`), graphqlmap (`graphqlmap -u URL/graphql`)\n'
+            'graphql-cop (`graphql-cop -t URL/graphql`), graphqlmap (`graphqlmap -u URL/graphql`), '
+            'clairvoyance (recover a GraphQL schema when introspection is disabled: '
+            '`clairvoyance -o /tmp/schema.json URL/graphql`)\n'
             '   - **Secrets:** betterleaks '
             '(`betterleaks git /path/to/repo --git-workers 4 --exit-code 0 --report-format json --report-path -`; '
             'gitleaks-compatible drop-in. `--exit-code 0` is REQUIRED: without it the tool exits 1 when it finds '
@@ -776,15 +1010,16 @@ TOOL_REGISTRY = {
             'use `--severity ERROR` for high-confidence findings only; pair with `git clone` of operator-provided repo URLs)\n'
             '   - **Passive recon:** paramspider (`paramspider -d domain`)\n'
             '   - **DoS/stress:** hping3 (`hping3 -S -p 80 --flood IP`), slowhttptest (`slowhttptest -c 1000 -u URL`)\n'
-            '   - **Tunneling:** ngrok (`ngrok tcp PORT`), chisel (`chisel server -p 8080 --reverse` / `chisel client HOST:8080 R:socks`)\n'
-            '   - **Wordlists:**\n'
-            '     - `/usr/share/seclists/Discovery/Web-Content/common.txt` (4750) -- standard web content discovery\n'
-            '     - `/usr/share/seclists/Discovery/Web-Content/big.txt` (20481) -- comprehensive directory list\n'
-            '     - `/usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt` (29999) -- raft-based enumeration\n'
-            '     - `/usr/share/wordlists/rockyou.txt` (~14M) -- password cracking (also symlinked to `/usr/share/seclists/Passwords/Leaked-Databases/rockyou.txt`)\n'
-            '     - `/usr/share/seclists/Passwords/Common-Credentials/10k-most-common.txt` (10k) -- quick-tier spray / crack\n'
-            '     - `/usr/share/seclists/Usernames/xato-net-10-million-usernames.txt` (~9M) -- kerbrute / user enum\n'
-            '     - `/usr/share/hashcat/rules/best64.rule` -- hashcat rule set; `/usr/share/john/` for john rules\n'
+            '   - **Tunneling:** the tunnel that EXPOSES your sandbox inbound is managed by RedAmon, '
+            'NOT started by hand. Your reverse port and that tunnel (ngrok/chisel) come from the person\'s '
+            'Tunneling settings and are surfaced in the "Pre-Configured Payload Settings" block — read '
+            'LHOST/LPORT and the bind from there. Do NOT run `ngrok tcp`, `chisel server`, or a reverse '
+            '`chisel client ... R:...` that re-exposes the sandbox; a tunnel you start to expose yourself is '
+            'tracked by nothing. A forward/OUTBOUND pivot through a foothold you already control (e.g. an '
+            'operator-supplied chisel endpoint, or `chisel client ... <local>:<host:port>` to reach a service '
+            'inside the target network) is fine — that reaches out, it does not open an inbound port.\n'
+            '   - **Wordlists:** find one with the `wordlists` tool (search, info) and pass its path; '
+            'in a command, `$(wl path <id>)` expands to it\n'
             '   - **Python libs** (for one-liners via `python3 -c`): '
             'requests, beautifulsoup4, pycryptodome, PyJWT, paramiko, impacket, pwntools, '
             'websockets (CSWSH/per-message auth probes), zeep (SOAP/WS-Security), '
@@ -794,7 +1029,7 @@ TOOL_REGISTRY = {
             'google-auth/google-api-python-client/google-cloud-storage (GCP IAM/buckets)\n'
             '   - **Node.js** runtime available (`node`/`npm`) for prototype-pollution gadget testing '
             'and any JS exploit POC the agent needs to run\n'
-            '   - **Post-exploit toolkits** (pre-staged for serving to the foothold or running locally):\n'
+            '   - **Post-exploit toolkits** (pre-staged; run locally, or push to the foothold over your existing session):\n'
             '     - `/opt/tools/linux/linpeas.sh`     -- PEASS-ng Linux privesc auditor\n'
             '     - `/opt/tools/linux/LinEnum.sh`     -- rebootuser/LinEnum enumeration\n'
             '     - `/opt/tools/linux/pspy64`         -- real-time process snooper (no root)\n'
@@ -802,7 +1037,12 @@ TOOL_REGISTRY = {
             '     - `/opt/tools/windows/winPEASx64.exe` -- PEASS-ng Windows privesc auditor\n'
             '     - `/opt/tools/windows/PowerUp.ps1`    -- PowerSploit privilege-escalation suite\n'
             '     - `/opt/tools/windows/PrivescCheck.ps1` -- itm4n PrivescCheck audit\n'
-            '     - Serve via `python3 -m http.server` from /opt/tools/<os>/ then download on the foothold\n'
+            '     - Push to the foothold by `upload` over the session (Meterpreter AND Metasploit '
+            'command-shell sessions both have it; `sessions -u` upgrades a shell first), by SMB/SCP with '
+            'creds (`nxc smb --put-file`, `smbclient ... put`, `scp`), or by chunked base64 for a small '
+            'text file (winPEAS ~11 MB / linpeas ~1 MB / pspy ~3 MB are too big for a one-shot paste). Do NOT '
+            '`python3 -m http.server` for the foothold to fetch: the sandbox has no target-reachable port '
+            'except the single reverse handler port.\n'
             '   - For multi-line scripts use **execute_code** instead (avoids shell escaping)\n'
             '   - Do NOT use kali_shell for: curl, httpx, nmap, naabu, nuclei, jsluice, subfinder, '
             'amass, gau, katana, ffuf, arjun, masscan, wpscan, hydra, msfconsole, playwright, vulnx '
@@ -863,7 +1103,7 @@ TOOL_REGISTRY = {
             '   - Persistent msfconsole — module context and sessions survive between calls\n'
             '   - **SINGLETON**: one shared msfconsole process backs every call. NEVER include more '
             'than one `metasploit_console` step in a single `plan_tools` wave, and NEVER deploy two '
-            'fireteam members both claiming the `metasploit` skill — concurrent calls interleave '
+            'fireteam members that both name `metasploit_console` in their `tools` — concurrent calls interleave '
             'stdin/stdout and corrupt module/session state. Serialize msfconsole work in one member '
             'or across sequential iterations instead.\n'
             '   - **Chain commands with `;`** (semicolons). Do NOT use `&&` or `||`\n'
@@ -905,16 +1145,21 @@ TOOL_REGISTRY = {
         "description": (
             '**execute_ffuf** (Web fuzzing -- directory/vhost/parameter discovery)\n'
             '   - Fast web fuzzer. Place `FUZZ` keyword at the mutation point in URL, header, or body\n'
-            '   - **Wordlists** (pre-installed at `/usr/share/seclists/Discovery/Web-Content/`):\n'
-            '     - `common.txt` (4750 entries -- standard, start here)\n'
-            '     - `big.txt` (20481 entries -- comprehensive)\n'
-            '     - `raft-medium-directories.txt` (29999 entries -- raft-based)\n'
+            '   - **Wordlists:** pick one with the `wordlists` tool (web/dirs, web/files, web/params, web/vhosts) '
+            'and pass its path to `-w`\n'
             '   - Key flags: `-mc` match codes, `-fc` filter codes, `-fs` filter size, '
             '`-ac` auto-calibrate, `-t` threads, `-rate` req/sec, `-noninteractive` (always include)\n'
-            '   - Dir: `-w .../common.txt -u http://target/FUZZ -mc 200,301,302,403 -ac -noninteractive`\n'
+            '   - Dir: `-w /usr/share/seclists/Discovery/Web-Content/common.txt -u http://target/FUZZ -mc 200,301,302,403 -ac -noninteractive`\n'
+            '   - A list with `%EXT%` placeholders (dirsearch syntax): add `-D -e php,html`\n'
             '   - Vhost: `-w wordlist -u http://target -H "Host: FUZZ.domain" -fs 0 -ac -noninteractive`\n'
             '   - Param: `-w wordlist -u "http://target/page?p=FUZZ" -mc all -fs 0 -ac -noninteractive`'
         ),
+    },
+    "wordlists": {
+        "purpose": "Find the right wordlist (read-only catalog)",
+        "when_to_use": "Before any tool that reads a wordlist (ffuf -w, hydra -L/-P/-C, arjun -w, hashcat, john, dnsx, nmap userdb/passdb, Metasploit USER_FILE): search instead of guessing a path",
+        "args_format": '"action": "search", "category": "web/dirs", "tech": "tomcat", "query": "words", "max_lines": 5000, "format": "combos", "id": "list id (info)", "limit": 8',
+        "description": _wordlists_description(),
     },
     "msf_restart": {
         "purpose": "Restart msfconsole",
@@ -929,60 +1174,42 @@ TOOL_REGISTRY = {
 }
 
 # =========================================================================
-# Tradecraft Lookup (dynamic registry entry)
+# Tradecraft (dynamic registry entries)
 # =========================================================================
 #
-# The tradecraft_lookup tool's description is rebuilt at runtime from the
-# user's enabled tradecraft resources (see TradecraftLookupManager.build_registry_entry).
-# `swap_tradecraft_entry()` is called from the orchestrator's
-# `_apply_project_settings()` after resources are loaded.
-#
-# When zero resources: the entry is removed via `pop_tradecraft_entry()` so the
-# agent does not see a registry entry that promises capabilities the tool
-# cannot deliver.
+# The tradecraft entries are rebuilt for each run from its catalog
+# (`tradecraft.overlay.build_entries`, bound by `tradecraft.runtime.bind_run_catalog`).
+# A run with no catalog has none, so the agent never sees an entry that promises
+# capabilities the tools cannot deliver.
 
-def swap_tradecraft_entry(rich_entry: dict) -> None:
-    """Bind this session's per-resource tradecraft catalog to the current task.
-
-    `rich_entry` must contain keys: purpose, when_to_use, args_format, description.
-    Empty dict -> no tradecraft entry for this session.
-
-    Per-session (ContextVar) rather than a global mutation, so concurrent
-    projects never leak each other's resource catalog into the prompt.
-    """
-    _tradecraft_overlay.set(rich_entry or None)
-
-
-def pop_tradecraft_entry() -> None:
-    _tradecraft_overlay.set(None)
+def swap_tradecraft_v2_entries(entries): _tradecraft_v2_overlay.set(dict(entries) if entries else None)
 
 
 def visible_registry() -> dict:
     """The tool registry as the CURRENT session sees it: the shared/global
     registry (built-ins + startup web_search swap + MCP-injected entries) with
-    this task's `tradecraft_lookup` catalog merged in.
+    this task's tradecraft entries merged in.
 
-    Returns the global dict object unchanged when no tradecraft overlay is set,
-    so the default path is byte-identical to the pre-overlay behaviour. When an
-    overlay is set, `tradecraft_lookup` is inserted just before the first
-    MCP-injected entry (or appended when there are none) to preserve the
-    historical tool order [built-ins, tradecraft, mcp] and thus prompt-prefix
-    stability.
+    Returns the global dict object unchanged when no tradecraft entry is set,
+    so the default path is byte-identical to the pre-overlay behaviour. When
+    entries are set, they are inserted just before the first MCP-injected entry
+    (or appended when there are none) to preserve the historical tool order
+    [built-ins, tradecraft, mcp] and thus prompt-prefix stability.
     """
-    tc = _tradecraft_overlay.get()
-    if not tc:
+    entries = _tradecraft_v2_overlay.get()
+    if not entries:
         return TOOL_REGISTRY
     merged: dict = {}
     inserted = False
     for name, info in TOOL_REGISTRY.items():
-        if name == "tradecraft_lookup":
+        if name in entries or name == "tradecraft_lookup":
             continue  # overlay is authoritative; never duplicate a stale global one
         if not inserted and name in _mcp_injected_keys:
-            merged["tradecraft_lookup"] = tc
+            merged.update(entries)
             inserted = True
         merged[name] = info
     if not inserted:
-        merged["tradecraft_lookup"] = tc
+        merged.update(entries)
     return merged
 
 

@@ -31,6 +31,10 @@ import recon.partial_recon_modules.port_scanning as _port_scanning_mod
 import recon.partial_recon_modules.http_probing as _http_probing_mod
 import recon.partial_recon_modules.osint_enrichment as _osint_enrichment_mod
 
+# main() checks each root against the project's settings before dispatching, so
+# a dispatch test needs settings in which example.com is the project's target.
+_EXAMPLE_PROJECT_SETTINGS = {"TARGET_DOMAIN": "example.com", "SUBDOMAIN_LIST": []}
+
 
 class TestLoadConfig(unittest.TestCase):
     """Tests for config loading from JSON file."""
@@ -308,7 +312,7 @@ class TestRunNaabu(unittest.TestCase):
                 records = []
                 for ip_data in _domain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query:
@@ -316,7 +320,7 @@ class TestRunNaabu(unittest.TestCase):
                 records = []
                 for ip_data in _subdomain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             else:
@@ -541,14 +545,14 @@ class TestBuildReconDataFromGraph(unittest.TestCase):
                 records = []
                 for d in _domain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query:
                 records = []
                 for d in _subdomain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             else:
@@ -681,14 +685,14 @@ class TestRunNaabuCidrExpansion(unittest.TestCase):
                 records = []
                 for d in _domain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query:
                 records = []
                 for d in _subdomain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             else:
@@ -885,14 +889,14 @@ class TestRunNaabuHostnameInputs(unittest.TestCase):
                 records = []
                 for d in _domain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query:
                 records = []
                 for d in _subdomain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             else:
@@ -1064,14 +1068,14 @@ class TestRunNaabuStructuredTargets(unittest.TestCase):
                 records = []
                 for d in _domain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query:
                 records = []
                 for d in _subdomain_ips:
                     rec = MagicMock()
-                    rec.__getitem__ = lambda self, key, data=d: data[key]
+                    rec.__getitem__ = lambda self, key, data={"root": "example.com", **d}: data[key]
                     records.append(rec)
                 result.__iter__ = lambda self, r=records: iter(r)
             else:
@@ -1291,14 +1295,14 @@ class TestRunMasscan(unittest.TestCase):
                 records = []
                 for ip_data in _domain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query:
                 records = []
                 for ip_data in _subdomain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             else:
@@ -1481,7 +1485,7 @@ class TestRunNmap(unittest.TestCase):
                 records = []
                 for ip_data in _domain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query and "HAS_PORT" in query:
@@ -1489,7 +1493,7 @@ class TestRunNmap(unittest.TestCase):
                 records = []
                 for ip_data in _subdomain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "Subdomain" in query and "RETURN s LIMIT 1" in query:
@@ -1518,8 +1522,10 @@ class TestRunNmap(unittest.TestCase):
         mock_nmap_mod = MagicMock()
         mock_nmap_mod.run_nmap_scan = mock_nmap_scan
 
-        mock_main_mod = MagicMock()
-        mock_main_mod.merge_nmap_into_port_scan = mock_merge
+        # run_nmap takes the merge from recon.helpers.nmap_merge (plan 12.15:
+        # importing recon.main re-ran the pipeline's top level).
+        mock_merge_mod = MagicMock()
+        mock_merge_mod.merge_nmap_into_port_scan = mock_merge
 
         mock_graph_db = MagicMock()
         mock_graph_db.Neo4jClient = mock_neo4j_cls
@@ -1529,7 +1535,7 @@ class TestRunNmap(unittest.TestCase):
         modules_to_mock = {
             'recon.project_settings': mock_project_settings,
             'recon.main_recon_modules.nmap_scan': mock_nmap_mod,
-            'recon.main': mock_main_mod,
+            'recon.helpers.nmap_merge': mock_merge_mod,
             'graph_db': mock_graph_db,
         }
         for name, mod in modules_to_mock.items():
@@ -1684,14 +1690,14 @@ class TestRunNmapStructuredTargets(unittest.TestCase):
                 records = []
                 for ip_data in _domain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query and "HAS_PORT" in query:
                 records = []
                 for ip_data in _subdomain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "Subdomain" in query and "RETURN s LIMIT 1" in query:
@@ -1720,8 +1726,8 @@ class TestRunNmapStructuredTargets(unittest.TestCase):
         mock_nmap_mod = MagicMock()
         mock_nmap_mod.run_nmap_scan = mock_nmap_scan
 
-        mock_main_mod = MagicMock()
-        mock_main_mod.merge_nmap_into_port_scan = mock_merge
+        mock_merge_mod = MagicMock()
+        mock_merge_mod.merge_nmap_into_port_scan = mock_merge
 
         mock_graph_db = MagicMock()
         mock_graph_db.Neo4jClient = mock_neo4j_cls
@@ -1730,7 +1736,7 @@ class TestRunNmapStructuredTargets(unittest.TestCase):
         modules_to_mock = {
             'recon.project_settings': mock_project_settings,
             'recon.main_recon_modules.nmap_scan': mock_nmap_mod,
-            'recon.main': mock_main_mod,
+            'recon.helpers.nmap_merge': mock_merge_mod,
             'graph_db': mock_graph_db,
         }
         for name, mod in modules_to_mock.items():
@@ -1855,18 +1861,19 @@ class TestRunHttpx(unittest.TestCase):
 
         def mock_session_run(query, **kwargs):
             result = MagicMock()
+            # The builder's queries return the root each row belongs to.
             if "RESOLVES_TO]->(i:IP)" in query and "HAS_SUBDOMAIN" not in query and "HAS_PORT" in query:
                 records = []
                 for ip_data in _domain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             elif "HAS_SUBDOMAIN" in query and "RESOLVES_TO" in query and "HAS_PORT" in query:
                 records = []
                 for ip_data in _subdomain_ips:
                     record = MagicMock()
-                    record.__getitem__ = lambda self, key, d=ip_data: d[key]
+                    record.__getitem__ = lambda self, key, d={"root": "example.com", **ip_data}: d[key]
                     records.append(record)
                 result.__iter__ = lambda self, r=records: iter(r)
             else:
@@ -2122,7 +2129,7 @@ class TestRunHttpx(unittest.TestCase):
         cypher_text = " ".join(cypher_calls)
         self.assertIn("MERGE (s:Subdomain", cypher_text)
         self.assertIn("MERGE (i:IP", cypher_text)
-        self.assertIn("MERGE (s)-[:RESOLVES_TO", cypher_text)
+        self.assertIn("MERGE (s)-[r:RESOLVES_TO]->(i)", cypher_text)
 
     # --- user_targets edge cases ---
 
@@ -2893,6 +2900,7 @@ class TestRunZapAjaxSpider(unittest.TestCase):
             "ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS": [],
             "ZAP_AJAX_SPIDER_MAX_URLS": 1000,
             "ZAP_AJAX_SPIDER_PARALLELISM": 1,
+            "ZAP_AJAX_SPIDER_MAX_SEEDS": 7,
             "SUBDOMAIN_LIST": ["."],
         }
 
@@ -3146,6 +3154,7 @@ class TestRunZapAjaxSpider(unittest.TestCase):
         self.assertEqual(kwargs.get("browser_id"), "firefox-headless")
         self.assertEqual(kwargs.get("scope_check"), "Strict")
         self.assertEqual(kwargs.get("max_urls"), 1000)
+        self.assertEqual(kwargs.get("max_seeds"), 7)
 
 
 class TestIsHostInScope(unittest.TestCase):
@@ -3210,8 +3219,18 @@ class TestIsHostInScope(unittest.TestCase):
     def test_ip_mode_cidr_membership_accepted(self):
         s = {"IP_MODE": True, "TARGET_IPS": ["10.0.0.0/24"]}
         self.assertTrue(self._f("10.0.0.5", s))
-        self.assertTrue(self._f("10.0.0.255", s))
+        self.assertTrue(self._f("10.0.0.254", s))
+        # The expanded list: a CIDR is its hosts(), as the pipeline scans
+        # it, so its network and broadcast addresses are no target.
+        self.assertFalse(self._f("10.0.0.255", s))
+        self.assertFalse(self._f("10.0.0.0", s))
         self.assertFalse(self._f("10.0.1.5", s))
+
+    def test_ip_mode_an_roe_excluded_target_is_out(self):
+        s = {"IP_MODE": True, "TARGET_IPS": ["10.0.0.0/30"], "ROE_ENABLED": True,
+             "ROE_EXCLUDED_HOSTS": ["10.0.0.2"]}
+        self.assertTrue(self._f("10.0.0.1", s))
+        self.assertFalse(self._f("10.0.0.2", s))
 
     def test_ip_mode_cidr_handles_invalid_gracefully(self):
         s = {"IP_MODE": True, "TARGET_IPS": ["not-a-cidr/99", "127.0.0.1"]}
@@ -3229,17 +3248,19 @@ class TestIsHostInScope(unittest.TestCase):
         self.assertTrue(self._f("127.0.0.1:9105", s))
         self.assertTrue(self._f("localhost:9105", s))
 
-    # ----- IP mode without TARGET_IPS (graph already pre-filtered) -----
-    def test_ip_mode_no_targets_accepts_localhost(self):
+    # ----- IP mode without TARGET_IPS: fail closed -----
+    # A graph row is no proof of scope: with no target list nothing is in
+    # scope, whatever the address looks like (private, loopback or public).
+    def test_ip_mode_no_targets_rejects_localhost(self):
         s = {"IP_MODE": True, "TARGET_IPS": []}
-        self.assertTrue(self._f("localhost", s))
+        self.assertFalse(self._f("localhost", s))
 
-    def test_ip_mode_no_targets_accepts_private_ips(self):
+    def test_ip_mode_no_targets_rejects_private_ips(self):
         s = {"IP_MODE": True, "TARGET_IPS": []}
-        self.assertTrue(self._f("10.0.0.1", s))
-        self.assertTrue(self._f("192.168.1.1", s))
-        self.assertTrue(self._f("172.20.0.5", s))
-        self.assertTrue(self._f("127.0.0.1", s))
+        self.assertFalse(self._f("10.0.0.1", s))
+        self.assertFalse(self._f("192.168.1.1", s))
+        self.assertFalse(self._f("172.20.0.5", s))
+        self.assertFalse(self._f("127.0.0.1", s))
 
     def test_ip_mode_no_targets_rejects_public_ips(self):
         s = {"IP_MODE": True, "TARGET_IPS": []}
@@ -3290,10 +3311,10 @@ class TestIsHostInScope(unittest.TestCase):
         s = {"IP_MODE": True, "TARGET_IPS": ["2001:db8::1"]}
         self.assertTrue(self._f("[2001:db8::1]:443", s))
 
-    def test_ipv6_loopback_accepted_when_no_targets(self):
-        """No TARGET_IPS configured → loopback IPv6 is in scope via .is_loopback."""
+    def test_ipv6_loopback_rejected_when_no_targets(self):
+        """No TARGET_IPS configured: nothing is in scope (fail closed)."""
         s = {"IP_MODE": True, "TARGET_IPS": []}
-        self.assertTrue(self._f("::1", s))
+        self.assertFalse(self._f("::1", s))
 
     def test_ipv6_public_rejected_when_no_targets(self):
         """Truly global IPv6 (not loopback/private/link-local/documentation) must be rejected."""
@@ -3306,9 +3327,9 @@ class TestIsHostInScope(unittest.TestCase):
         # Python's ipaddress module (RFC 6890 reserved-for-documentation),
         # so it is intentionally permitted under the "no targets" rule.
 
-    def test_ipv6_link_local_accepted_when_no_targets(self):
+    def test_ipv6_link_local_rejected_when_no_targets(self):
         s = {"IP_MODE": True, "TARGET_IPS": []}
-        self.assertTrue(self._f("fe80::1", s))
+        self.assertFalse(self._f("fe80::1", s))
 
     def test_ipv6_in_targets_rejects_unrelated_ipv6(self):
         s = {"IP_MODE": True, "TARGET_IPS": ["2001:db8::1"]}
@@ -3753,21 +3774,37 @@ class TestRunSupplyChain(unittest.TestCase):
         })
         self.assertTrue(m["run_supply_chain"].called)
 
+    def test_out_of_scope_graph_urls_are_dropped_and_scope_is_passed_on(self):
+        m = self._run_with_mocks(
+            {"domain": "example.com", "include_graph_targets": True},
+            graph_baseurls=[{"url": "https://example.com"}, {"url": "https://api.payments-vendor.test"}],
+        )
+        combined = m["run_js_recon"].call_args[0][0]
+        self.assertEqual(combined["resource_enum"]["discovered_urls"], ["https://example.com"])
+        self.assertEqual(combined["subdomains"], ["example.com"])
+
 
 class TestRunJsRecon(unittest.TestCase):
     """Tests for run_jsrecon using module-level mocks."""
 
-    def _run_with_mocks(self, config, neo4j_connected=True, graph_endpoints=None, graph_baseurls=None):
+    def _run_with_mocks(self, config, neo4j_connected=True, graph_endpoints=None, graph_baseurls=None,
+                        graph_subdomains=None, settings_override=None, graph_js_files=(),
+                        js_recon_output=None):
         """Helper that sets up all mocks and runs run_jsrecon."""
         mock_settings = MagicMock()
         mock_settings.return_value = {
             "JS_RECON_ENABLED": True, "JS_RECON_MAX_FILES": 500,
             "JS_RECON_TIMEOUT": 900, "JS_RECON_CONCURRENCY": 10,
             "JS_RECON_VALIDATE_KEYS": True,
-            "SUBDOMAIN_LIST": ["."],}
+            "SUBDOMAIN_LIST": ["."],
+            **(settings_override or {}),
+        }
 
         # Mock run_js_recon: mutates combined_result by adding 'js_recon' key
         def mock_js_recon_fn(combined_result, settings=None):
+            if js_recon_output is not None:
+                combined_result['js_recon'] = js_recon_output
+                return combined_result
             combined_result['js_recon'] = {
                 'scan_metadata': {'mode': 'post_recon', 'js_files_analyzed': 3, 'duration_seconds': 5.0},
                 'secrets': [
@@ -3799,7 +3836,7 @@ class TestRunJsRecon(unittest.TestCase):
         _graph_baseurls = graph_baseurls if graph_baseurls is not None else [
             {"url": "https://example.com"},
         ]
-        _graph_subdomains = ["www.example.com"]
+        _graph_subdomains = graph_subdomains if graph_subdomains is not None else ["www.example.com"]
 
         def mock_session_run(query, **kwargs):
             result = MagicMock()
@@ -3822,6 +3859,13 @@ class TestRunJsRecon(unittest.TestCase):
                 record.__getitem__ = lambda self, key: _graph_subdomains
                 result.single.return_value = record
                 result.__iter__ = lambda self: iter([])
+            elif "JsReconFinding" in query and "js_file" in query:
+                records = []
+                for url in graph_js_files:
+                    record = MagicMock()
+                    record.__getitem__ = lambda self, key, u=url: u
+                    records.append(record)
+                result.__iter__ = lambda self, r=records: iter(r)
             else:
                 result.__iter__ = lambda self: iter([])
                 result.single.return_value = None
@@ -3897,6 +3941,38 @@ class TestRunJsRecon(unittest.TestCase):
         mocks = self._run_with_mocks({"domain": "example.com", "user_inputs": []})
         mocks["run_js_recon"].assert_called_once()
         mocks["neo4j_client"].update_graph_from_js_recon.assert_called_once()
+
+    def test_a_run_that_found_nothing_still_stamps_its_coverage(self):
+        """Plan 09.1: "analyzed, no findings" is the answer the BaseURL stamp
+        records, so the writer runs whenever the run covered a host."""
+        coverage = {"at": "2026-10-25T08:00:00+00:00", "hosts": {"https://example.com:443": {
+            "status": "complete", "inputs": 2, "outputs": 0, "reason": None}}}
+        mocks = self._run_with_mocks({"domain": "example.com", "user_inputs": []}, js_recon_output={
+            "scan_metadata": {"js_files_analyzed": 2, "coverage": coverage},
+            "secrets": [], "endpoints": [], "summary": {}})
+        mocks["neo4j_client"].update_graph_from_js_recon.assert_called_once()
+        written = mocks["neo4j_client"].update_graph_from_js_recon.call_args.kwargs["recon_data"]
+        self.assertEqual(written["js_recon"]["scan_metadata"]["coverage"], coverage)
+
+    def test_a_run_that_covered_no_host_and_found_nothing_writes_nothing(self):
+        mocks = self._run_with_mocks({"domain": "example.com", "user_inputs": []}, js_recon_output={
+            "scan_metadata": {"js_files_analyzed": 0, "coverage": {"at": "x", "hosts": {}}},
+            "secrets": [], "endpoints": [], "summary": {}})
+        mocks["neo4j_client"].update_graph_from_js_recon.assert_not_called()
+
+    def test_js_files_a_full_run_analyzed_are_read_again(self):
+        """Plan 06.1: a bundle under /static/ never became an Endpoint (the
+        crawler's exclude list), so the graph's Endpoints alone never fed it to a
+        partial run. The js_file nodes the last run wrote name it."""
+        bundle = "https://example.com/static/js/main.4f3a.js"
+        mocks = self._run_with_mocks(
+            {"domain": "example.com", "user_inputs": []},
+            graph_js_files=[bundle, "https://example.com/static/js/main.4f3a.js.map#src/config.ts",
+                            "upload://local.js", "https://cdn.vendor-example.test/lib.js"],
+        )
+        resource_enum = mocks["run_js_recon"].call_args[0][0]["resource_enum"]
+        self.assertEqual(resource_enum["js_urls"], [bundle])
+        self.assertNotIn(bundle, resource_enum["discovered_urls"])
 
     def test_user_urls_injected(self):
         """User-provided URLs are added to JS Recon targets."""
@@ -3992,6 +4068,84 @@ class TestRunJsRecon(unittest.TestCase):
         self.assertIn("dns", combined_result)
         self.assertIn("metadata", combined_result)
         self.assertEqual(combined_result["metadata"]["project_id"], "proj1")
+
+    def test_out_of_scope_graph_urls_are_not_fetched(self):
+        # An Endpoint written before JS recon enforced scope can carry a
+        # third-party baseurl; re-fetching it would be an out-of-scope request.
+        mocks = self._run_with_mocks(
+            {"domain": "example.com", "user_inputs": []},
+            graph_endpoints=[
+                {"url": "https://example.com/js/app.js"},
+                {"url": "https://api.payments-vendor.test/v1/charges"},
+            ],
+        )
+        discovered = mocks["run_js_recon"].call_args[0][0]["resource_enum"]["discovered_urls"]
+        self.assertIn("https://example.com/js/app.js", discovered)
+        self.assertNotIn("https://api.payments-vendor.test/v1/charges", discovered)
+
+    def test_graph_write_scope_holds_graph_subdomains_and_user_url_hosts(self):
+        mocks = self._run_with_mocks({
+            "domain": "example.com", "user_inputs": [],
+            "user_targets": {"urls": ["https://shop.partner.test/app.js"], "url_attach_to": None},
+        })
+        written = mocks["neo4j_client"].update_graph_from_js_recon.call_args.kwargs["recon_data"]
+        # The typed URL is kept (the run's start filters typed input), but a host
+        # outside the scope never joins the writer's scope (PAR-10). Without a
+        # top-level list the scope would collapse to the apex alone.
+        self.assertEqual(written["subdomains"], ["example.com", "www.example.com"])
+
+    def test_ip_mode_scope_is_the_target_ip_not_the_placeholder_subdomain(self):
+        mocks = self._run_with_mocks(
+            {"domain": "ip-targets.proj1", "user_inputs": []},
+            graph_endpoints=[{"url": "http://192.88.97.10/static/app.js"},
+                             {"url": "http://192.88.97.20/api/x"}],
+            graph_baseurls=[{"url": "http://192.88.97.10"}],
+            graph_subdomains=["192-88-97-10"],
+            settings_override={"IP_MODE": True, "TARGET_IPS": ["192.88.97.10"]},
+        )
+        combined = mocks["run_js_recon"].call_args[0][0]
+        self.assertEqual(combined["subdomains"], ["192.88.97.10"])
+        self.assertNotIn("http://192.88.97.20/api/x", combined["resource_enum"]["discovered_urls"])
+
+
+class TestScopePartialUrls(unittest.TestCase):
+    """_scope_partial_urls: the partial-recon half of the JS endpoint scope."""
+
+    def _scope(self, graph_urls, user_urls=(), graph_subdomains=(), settings=None,
+               domain="example.com"):
+        from recon.partial_recon_modules.helpers import _scope_partial_urls
+        return _scope_partial_urls(list(graph_urls), list(user_urls), list(graph_subdomains),
+                                   settings or {"SUBDOMAIN_LIST": ["."]}, domain)
+
+    def test_drops_foreign_graph_urls_keeps_user_urls_and_dedups(self):
+        urls, hosts = self._scope(
+            ["https://example.com/a.js", "https://cdn.vendor.test/b.js", "https://example.com/a.js"],
+            user_urls=["https://elsewhere.test/c.js", "https://example.com/a.js"],
+        )
+        self.assertEqual(urls, ["https://example.com/a.js", "https://elsewhere.test/c.js"])
+        # A typed URL's host joins the writer's scope only when the scope admits
+        # it (PAR-10); the run's start already dropped the unscoped URL itself.
+        self.assertEqual(hosts, ["example.com"])
+
+    def test_apex_needs_include_root_domain(self):
+        urls, hosts = self._scope(["https://example.com/a.js", "https://api.example.com/b.js"],
+                                  settings={"SUBDOMAIN_LIST": []})
+        self.assertEqual(urls, ["https://api.example.com/b.js"])
+        self.assertEqual(hosts, ["api.example.com"])
+
+    def test_only_in_scope_graph_subdomains_join_the_scope(self):
+        _, hosts = self._scope([], graph_subdomains=["www.example.com", "evil.test"])
+        self.assertEqual(hosts, ["www.example.com"])
+
+    def test_ip_mode_uses_target_ips(self):
+        urls, hosts = self._scope(
+            ["http://192.88.97.10/app.js", "http://192.88.97.20/app.js"],
+            graph_subdomains=["192-88-97-10"],
+            settings={"IP_MODE": True, "TARGET_IPS": ["192.88.97.10"]},
+            domain="ip-targets.p1",
+        )
+        self.assertEqual(urls, ["http://192.88.97.10/app.js"])
+        self.assertEqual(hosts, ["192.88.97.10"])
 
 
 class TestRunShodan(unittest.TestCase):
@@ -4343,9 +4497,14 @@ class TestShodanMainDispatcher(unittest.TestCase):
             import importlib
             import partial_recon as pr
             importlib.reload(pr)
-            with patch.object(pr, 'run_shodan') as mock_run:
+            with patch.object(pr, 'run_shodan') as mock_run, \
+                 patch.object(pr, 'get_settings', return_value=dict(_EXAMPLE_PROJECT_SETTINGS)),\
+                 patch.object(pr, '_legacy_graph_refusal', return_value=None):
                 pr.main()
-                mock_run.assert_called_once_with(config)
+                mock_run.assert_called_once()
+                passed = mock_run.call_args[0][0]
+                self.assertEqual(passed["tool_id"], "Shodan")
+                self.assertEqual(passed["domains"], ["example.com"])
         finally:
             del os.environ["PARTIAL_RECON_CONFIG"]
             os.unlink(config_path)
@@ -4446,11 +4605,19 @@ class TestRunOsintEnrichment(unittest.TestCase):
             # Patch _build_recon_data_from_graph at the submodule level (where it's actually called)
             _orig_build_recon = _osint_enrichment_mod._build_recon_data_from_graph
             _osint_enrichment_mod._build_recon_data_from_graph = MagicMock(return_value=recon_data)
+            # The IP attribution tag and CDN flag reads have their own tests
+            # (test_partial_osint_cdn.py); these count the graph update.
+            _orig_ownership = _osint_enrichment_mod.attach_graph_ownership
+            _osint_enrichment_mod.attach_graph_ownership = MagicMock()
+            _orig_cdn = _osint_enrichment_mod._attach_graph_cdn
+            _osint_enrichment_mod._attach_graph_cdn = MagicMock()
 
             try:
                 pr.run_osint_enrichment(config)
             finally:
                 _osint_enrichment_mod._build_recon_data_from_graph = _orig_build_recon
+                _osint_enrichment_mod.attach_graph_ownership = _orig_ownership
+                _osint_enrichment_mod._attach_graph_cdn = _orig_cdn
         finally:
             for name, mod in saved.items():
                 if mod is None:
@@ -4884,8 +5051,8 @@ class TestRunUrlscan(unittest.TestCase):
         self.assertIn("urlscan", recon_data)
         self.assertEqual(recon_data["urlscan"]["results_count"], 3)
 
-    def test_urlscan_graph_update_error_raises(self):
-        """URLScan re-raises graph update errors."""
+    def test_urlscan_graph_update_error_fails_the_root_without_raising(self):
+        """A graph-update error fails that root only; the per-root loop swallows it."""
         config = {"domain": "example.com"}
 
         mock_settings = MagicMock()
@@ -4921,8 +5088,8 @@ class TestRunUrlscan(unittest.TestCase):
             import importlib
             import partial_recon as pr
             importlib.reload(pr)
-            with self.assertRaises(Exception):
-                pr.run_urlscan(config)
+            statuses = pr.run_urlscan(config)
+            self.assertTrue(statuses["example.com"].startswith("failed:"))
         finally:
             for name, mod in saved.items():
                 if mod is None:
@@ -5051,8 +5218,8 @@ class TestRunUncover(unittest.TestCase):
         self.assertEqual(len(recon_data["uncover"]["hosts"]), 2)
         self.assertEqual(len(recon_data["uncover"]["ips"]), 2)
 
-    def test_uncover_graph_update_error_raises(self):
-        """Uncover re-raises graph update errors."""
+    def test_uncover_graph_update_error_fails_the_root_without_raising(self):
+        """A graph-update error fails that root only; the per-root loop swallows it."""
         mock_settings = MagicMock()
         mock_settings.return_value = {
             "UNCOVER_ENABLED": False,
@@ -5099,8 +5266,8 @@ class TestRunUncover(unittest.TestCase):
             import importlib
             import partial_recon as pr
             importlib.reload(pr)
-            with self.assertRaises(Exception):
-                pr.run_uncover({"domain": "example.com"})
+            statuses = pr.run_uncover({"domain": "example.com"})
+            self.assertTrue(statuses["example.com"].startswith("failed:"))
         finally:
             for name, mod in saved.items():
                 if mod is None:
@@ -5128,9 +5295,14 @@ class TestUncoverMainDispatcher(unittest.TestCase):
             import importlib
             import partial_recon as pr
             importlib.reload(pr)
-            with patch.object(pr, 'run_uncover') as mock_run:
+            with patch.object(pr, 'run_uncover') as mock_run, \
+                 patch.object(pr, 'get_settings', return_value=dict(_EXAMPLE_PROJECT_SETTINGS)),\
+                 patch.object(pr, '_legacy_graph_refusal', return_value=None):
                 pr.main()
-                mock_run.assert_called_once_with(config)
+                mock_run.assert_called_once()
+                passed = mock_run.call_args[0][0]
+                self.assertEqual(passed["tool_id"], "Uncover")
+                self.assertEqual(passed["domains"], ["example.com"])
         finally:
             del os.environ["PARTIAL_RECON_CONFIG"]
             os.unlink(config_path)
@@ -5186,7 +5358,11 @@ class TestRunNuclei(unittest.TestCase):
 
         def mock_session_run(query, **kwargs):
             result = MagicMock()
-            if 'BaseURL' in query and 'HAS_ENDPOINT' not in query and 'RETURN' in query:
+            # The BaseURL-list reads are the only ones returning `b.url AS url`;
+            # they now also OPTIONAL MATCH the probed Endpoint for status/server,
+            # so matching on that column instead of "no HAS_ENDPOINT" keeps them
+            # distinct from the endpoint/parameter/DAST reads.
+            if 'BaseURL' in query and 'b.url AS url' in query and 'HAS_PARAMETER' not in query:
                 records = []
                 for bu_data in _graph_baseurls:
                     record = MagicMock()
@@ -5414,7 +5590,9 @@ class TestRunVhostSni(unittest.TestCase):
                 import partial_recon as pr
                 importlib.reload(pr)
                 with patch.object(pr, "run_vhost_sni_partial") as mock_runner, \
-                     patch.object(pr, "_cleanup_orphan_user_inputs"):
+                     patch.object(pr, "_cleanup_orphan_user_inputs"), \
+                     patch.object(pr, "_legacy_graph_refusal", return_value=None), \
+                     patch.object(pr, "get_settings", return_value=dict(_EXAMPLE_PROJECT_SETTINGS)):
                     pr.main()
                 mock_runner.assert_called_once()
                 config_arg = mock_runner.call_args[0][0]
@@ -5434,7 +5612,9 @@ class TestRunVhostSni(unittest.TestCase):
                 import partial_recon as pr
                 importlib.reload(pr)
                 with patch.object(pr, "run_vhost_sni_partial") as mock_runner, \
-                     patch.object(pr, "_cleanup_orphan_user_inputs"):
+                     patch.object(pr, "_cleanup_orphan_user_inputs"), \
+                     patch.object(pr, "_legacy_graph_refusal", return_value=None), \
+                     patch.object(pr, "get_settings", return_value=dict(_EXAMPLE_PROJECT_SETTINGS)):
                     with self.assertRaises(SystemExit) as cm:
                         pr.main()
                     self.assertEqual(cm.exception.code, 1)
@@ -5597,3 +5777,165 @@ class TestRunOriginDiscovery(unittest.TestCase):
         by_url = captured["recon_data"]["http_probe"]["by_url"]
         # only the graph-sourced fronted host is present; no IP became a fronted entry
         self.assertNotIn("https://8.8.8.8", by_url)
+
+
+class TestRunTlsx(unittest.TestCase):
+    """Partial recon for the TLS Certificate Grab.
+
+    The grab reads its targets out of the GRAPH rather than from DNS, which is
+    the difference that broke it in production: IP mode leaves a Subdomain named
+    after the dashed IP for a host with no PTR record, the graph query hands that
+    name back, and tlsx cannot resolve it. Every handshake failed with "no
+    address found for host" and the run then stamped tls_probe_failed over the
+    enrichment a full scan had written correctly.
+    """
+
+    IP = "192.88.98.10"
+    MOCK_HOST = "192-88-98-10"
+
+    def _run(self, hostnames, ports=(993, 636)):
+        """Run run_tlsx against a graph whose IP carries `hostnames`."""
+        import recon.partial_recon_modules.tlsx_scanning as mod
+
+        captured = {}
+
+        def fake_enrich(combined_result, settings=None):
+            from recon.main_recon_modules.tls_scan import _build_tlsx_targets
+            lines, _meta = _build_tlsx_targets(combined_result, settings or {})
+            captured["targets"] = lines
+            combined_result["tlsx"] = {"by_target": {}, "discovered_hostnames": []}
+            return combined_result
+
+        graph_data = {
+            "domain": "acme.test",
+            "port_scan": {"by_ip": {self.IP: {
+                "ip": self.IP, "hostnames": list(hostnames), "ports": list(ports),
+            }}, "by_host": {}, "ip_to_hostnames": {}, "all_ports": list(ports),
+                "scan_metadata": {}, "summary": {}},
+            "dns": {"domain": {"ips": {"ipv4": [], "ipv6": []}, "has_records": False},
+                    "subdomains": {}},
+        }
+
+        mock_client = MagicMock()
+        mock_client.verify_connection.return_value = True
+        mock_client.update_graph_from_tlsx.return_value = {
+            "certificates_created": 0, "relationships_created": 0,
+            "services_enriched": 0, "covers_host_edges": 0, "errors": [],
+        }
+
+        # get_settings and run_tlsx_enrichment are imported INSIDE run_tlsx, so
+        # they are not attributes of this module; patch them at their source.
+        with patch("recon.project_settings.get_settings",
+                   return_value={"TLSX_ENABLED": True}), \
+             patch.object(mod, "_build_port_scan_data_from_graph", return_value=graph_data), \
+             patch("recon.main_recon_modules.tls_scan.run_tlsx_enrichment", fake_enrich), \
+             patch("graph_db.Neo4jClient", return_value=mock_client, create=True):
+            mod.run_tlsx({"domain": "acme.test", "include_graph_targets": True})
+        return captured.get("targets", [])
+
+    def test_the_reverse_dns_placeholder_is_not_sent_as_a_target(self):
+        targets = self._run([self.MOCK_HOST])
+        self.assertNotIn(f"{self.MOCK_HOST}:993", targets,
+                         "tlsx was handed a name that cannot resolve")
+        self.assertIn(f"{self.IP}:993", targets, "the IP itself must be scanned instead")
+
+    def test_a_real_hostname_from_the_graph_is_used_for_sni(self):
+        targets = self._run(["mail.acme.test"])
+        self.assertIn("mail.acme.test:993", targets)
+
+    def test_https_ports_are_excluded_by_default(self):
+        targets = self._run([], ports=(443, 993))
+        self.assertNotIn(f"{self.IP}:443", targets)
+        self.assertIn(f"{self.IP}:993", targets)
+
+
+class TestRunOpenAPI(unittest.TestCase):
+    """Partial OpenAPI: one engine, merged and written through resource enumeration."""
+
+    SETTINGS = {'TARGET_DOMAIN': 'example.com', 'SUBDOMAIN_LIST': ['api.'], 'OPENAPI_AUTO_DISCOVER': False,
+                'UPDATE_GRAPH_DB': True}
+    DOC = 'https://api.example.com/openapi.json'
+
+    def _payload(self, custom=True):
+        return {
+            'documents': [{'url': self.DOC, 'version': '3.0.3', 'operation_count': 1}],
+            'operations': [{'baseurl': 'https://api.example.com', 'path': '/users/{id}', 'method': 'GET',
+                            'source_url': self.DOC, 'operation_ref': '#/paths/~1users~1{id}/get',
+                            'custom': custom, 'operation': {'parameters': [
+                                {'name': 'id', 'in': 'path', 'schema': {'example': 7}}]}}],
+            'diagnostics': [], 'skipped_servers': [], 'source_status': [], 'requests': [],
+        }
+
+    def _run(self, config, settings=None, payload=None):
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.verify_connection.return_value = True
+        client.update_graph_from_resource_enum.return_value = {'errors': [], 'endpoints_created': 2}
+        discover = MagicMock(return_value=payload or self._payload())
+        with patch('recon.partial_recon_modules.helpers.partial_settings',
+                   return_value=dict(settings or self.SETTINGS)), \
+             patch('recon.helpers.openapi.discovery.run_openapi_discovery', discover), \
+             patch('graph_db.Neo4jClient', return_value=client), \
+             patch('recon.partial_recon_modules.helpers.ROOT_PAUSE_S', 0), \
+             patch.dict(os.environ, {'USER_ID': 'u1', 'PROJECT_ID': 'p1'}):
+            from recon.partial_recon_modules.openapi_recon import run_openapi_partial
+            statuses = run_openapi_partial(config)
+        return statuses, discover, client
+
+    def test_custom_urls_are_documents_and_out_of_root_ones_are_skipped(self):
+        _, discover, _ = self._run({'domains': ['example.com'], 'include_graph_targets': False,
+                                    'user_targets': {'urls': [self.DOC + '?token=fixture-secret',
+                                                              'https://elsewhere.example.org/spec']}})
+        args, kwargs = discover.call_args
+        self.assertEqual(kwargs['documents'], [self.DOC + '?token=fixture-secret'])
+        self.assertEqual(args[2], [])  # no seeds without the graph
+
+    def test_graph_off_branch_stamps_the_root_domain_scope(self):
+        _, discover, _ = self._run({'domains': ['example.com'], 'include_graph_targets': False})
+        recon_data = discover.call_args.args[0]
+        self.assertEqual(recon_data['metadata'], {'include_root_domain': False})
+        self.assertEqual(recon_data['domain'], 'example.com')
+
+    def test_writes_through_resource_enum_and_links_custom_documents(self):
+        _, _, client = self._run({'domains': ['example.com'], 'include_graph_targets': False,
+                                  'user_targets': {'urls': [self.DOC + '?token=fixture-secret']}})
+        result = client.update_graph_from_resource_enum.call_args.kwargs.get('recon_data') \
+            or client.update_graph_from_resource_enum.call_args.args[0]
+        endpoints = result['resource_enum']['by_base_url']['https://api.example.com']['endpoints']
+        self.assertTrue(endpoints['/users/7']['declared_only'])
+        self.assertNotIn('operations', result['resource_enum']['openapi'])
+        self.assertIn('api.example.com', result['subdomains'])
+        client.update_graph_from_openapi.assert_not_called()
+        user_input = client.create_user_input_node.call_args.kwargs['user_input_data']
+        self.assertEqual(user_input['values'], [self.DOC])
+        self.assertEqual(user_input['tool_id'], 'OpenAPI')
+        rows = client.driver.session.return_value.__enter__.return_value.run.call_args.kwargs['rows']
+        self.assertEqual(rows, [{'baseurl': 'https://api.example.com', 'path': '/users/7', 'method': 'GET'}])
+
+    def test_graph_declarations_get_no_user_input(self):
+        _, _, client = self._run({'domains': ['example.com'], 'include_graph_targets': False},
+                                 payload=self._payload(custom=False))
+        client.update_graph_from_resource_enum.assert_called_once()
+        client.create_user_input_node.assert_not_called()
+
+    def test_stealth_mode_runs_nothing(self):
+        statuses, discover, client = self._run({'domains': ['example.com']},
+                                               settings={**self.SETTINGS, 'STEALTH_MODE': True})
+        self.assertIsNone(statuses)
+        discover.assert_not_called()
+        client.update_graph_from_resource_enum.assert_not_called()
+
+    def test_withdrawal_runs_after_the_write_for_parsed_documents_only(self):
+        _, _, client = self._run({'domains': ['example.com'], 'include_graph_targets': False})
+        args = client.prune_withdrawn_openapi_declarations.call_args.args
+        self.assertEqual(args[:3], ('u1', 'p1', [self.DOC]))
+        self.assertEqual(args[4], {f'GET https://api.example.com/users/7': [self.DOC]})
+        calls = [c[0] for c in client.mock_calls]
+        self.assertLess(calls.index('update_graph_from_resource_enum'),
+                        calls.index('prune_withdrawn_openapi_declarations'))
+
+    def test_no_document_parsed_withdraws_nothing(self):
+        payload = self._payload()
+        payload['documents'] = []
+        _, _, client = self._run({'domains': ['example.com'], 'include_graph_targets': False}, payload=payload)
+        client.prune_withdrawn_openapi_declarations.assert_not_called()

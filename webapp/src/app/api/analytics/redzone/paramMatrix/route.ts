@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { reportCountable } from '@/lib/triage/reportable'
+import { internalError } from '@/lib/routeErrors'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -11,8 +13,8 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -27,11 +29,12 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (bu:BaseURL)-[:HAS_ENDPOINT]->(ep)
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
        OPTIONAL MATCH (v:Vulnerability)-[:AFFECTS_PARAMETER]->(p)
-         WHERE ${notMuted('v')}
+         WHERE ${notMuted('v')} AND ${reportCountable('v')}
        WITH p, ep, bu, sd, collect(DISTINCT v) AS vulns
        WHERE p.is_injectable = true OR size(vulns) > 0
        UNWIND (CASE WHEN size(vulns) = 0 THEN [null] ELSE vulns END) AS v
-       RETURN p.name                                  AS paramName,
+       RETURN toString(id(coalesce(v, p)))            AS nodeId,
+              p.name                                  AS paramName,
               p.position                              AS position,
               p.endpoint_path                         AS endpointPath,
               p.baseurl                               AS paramBaseUrl,
@@ -40,7 +43,7 @@ export async function GET(request: NextRequest) {
               p.type                                  AS paramType,
               p.category                              AS paramCategory,
               ep.method                               AS endpointMethod,
-              ep.full_url                             AS endpointFullUrl,
+              coalesce(ep.unmasked_url, ep.full_url)  AS endpointFullUrl,
               ep.category                             AS endpointCategory,
               bu.url                                  AS baseUrl,
               sd.name                                 AS subdomain,
@@ -53,7 +56,7 @@ export async function GET(request: NextRequest) {
               v.extractor_name                        AS extractorName,
               v.fuzzing_method                        AS fuzzingMethod,
               v.fuzzing_position                      AS fuzzingPosition,
-              coalesce(v.matched_at, v.url)           AS matchedAt,
+              coalesce(v.unmasked_url, v.matched_at, v.url) AS matchedAt,
               v.cvss_score                            AS cvssScore,
               coalesce(v.updated_at, p.updated_at)    AS updatedAt
        ORDER BY
@@ -65,6 +68,7 @@ export async function GET(request: NextRequest) {
     )
 
     const rows = result.records.map(r => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       paramName: (r.get('paramName') as string) || '',
       position: (r.get('position') as string) || 'query',
       endpointPath: r.get('endpointPath') as string | null,
@@ -88,7 +92,9 @@ export async function GET(request: NextRequest) {
       fuzzingMethod: r.get('fuzzingMethod') as string | null,
       fuzzingPosition: r.get('fuzzingPosition') as string | null,
       matchedAt: r.get('matchedAt') as string | null,
-      cvssScore: r.get('cvssScore') as number | null,
+      // A score stored as INTEGER arrives as a driver Integer, not a number, and
+      // CvssCell calls .toFixed() on it.
+      cvssScore: r.get('cvssScore') != null ? toNum(r.get('cvssScore')) : null,
       updatedAt: r.get('updatedAt') ?? null,
     }))
 
@@ -104,11 +110,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Red-zone paramMatrix error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Query failed', { log: 'Red-zone paramMatrix error' })
   } finally {
     await session.close()
   }

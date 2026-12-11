@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requireAlso, requirePermission } from '@/lib/authz/guards'
 import { getEffectiveUser } from '@/lib/session'
 import { parseScanMode, type ScanMode } from '@/lib/scanTimeline'
 import { startFullScan } from '@/lib/startFullScan'
+import { internalError } from '@/lib/routeErrors'
 
 interface RouteParams {
   params: Promise<{ projectId: string }>
@@ -11,8 +12,8 @@ interface RouteParams {
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'recon:scan', { projectId })
+    if (auth instanceof NextResponse) return auth
 
     // Scan Timeline: `mode` decides what happens to the graph this scan is about
     // to destroy. Default 'new' (keep the current graph as a saved version) is the
@@ -28,6 +29,10 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         )
       }
       mode = parsed
+    }
+    if (mode === 'overwrite') {
+      const refused = requireAlso(auth, 'recon:overwrite')
+      if (refused) return refused
     }
 
     const eff = await getEffectiveUser()
@@ -49,6 +54,12 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           ...(result.snapshotFailed ? { snapshotFailed: true } : {}),
           ...(result.activationInProgress ? { activationInProgress: true } : {}),
           ...(result.busy ? { busy: result.busy } : {}),
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.startOutcome ? { startOutcome: result.startOutcome } : {}),
+          ...(result.invalidEntries ? { invalidEntries: result.invalidEntries } : {}),
+          ...(result.upstreamStatus ? { upstreamStatus: result.upstreamStatus } : {}),
+          ...(result.cause ? { cause: result.cause } : {}),
+          ...(result.scanJobId ? { scanJobId: result.scanJobId } : {}),
         },
         { status: result.status }
       )
@@ -67,10 +78,6 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     })
 
   } catch (error) {
-    console.error('Error starting recon:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to start recon', { log: 'Error starting recon' })
   }
 }

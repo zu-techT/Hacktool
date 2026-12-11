@@ -6,14 +6,15 @@ Passive URL parameter discovery from Wayback Machine using ParamSpider.
 
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from .classification import classify_parameter, classify_endpoint
+from .classification import classify_parameter, classify_endpoint, infer_parameter_type
 from .gau_helpers import parse_gau_url_to_endpoint
 
 
@@ -44,6 +45,9 @@ def run_paramspider_for_domain(
     """
     cmd = ['paramspider', '-d', domain, '-s', '-p', placeholder]
 
+    from recon.helpers import tool_log
+    from recon.helpers.resource_enum import tool_health
+    started = time.time()
     try:
         result = subprocess.run(
             cmd,
@@ -52,6 +56,10 @@ def run_paramspider_for_domain(
             timeout=timeout,
             cwd=str(tmp_dir) if tmp_dir else None,
         )
+        tool_log.record("paramspider", cmd, rc=result.returncode,
+                        duration_s=time.time() - started, stdout=result.stdout,
+                        stderr=result.stderr,
+                        files=[str(tmp_dir / 'results' / f'{domain}.txt')] if tmp_dir else ())
 
         urls = set()
 
@@ -71,16 +79,29 @@ def run_paramspider_for_domain(
                     if line and line.startswith('http'):
                         urls.add(line)
 
+        # ParamSpider exits 0 after giving up on the archive ("Failed to fetch URL
+        # ... after N retries"), so its stderr is the only sign of a failure.
+        if not urls:
+            tool_health.check_empty("paramspider", seeds=1, return_code=result.returncode,
+                                    stderr=result.stderr, elapsed_s=time.time() - started)
         return sorted(urls)
 
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
+        tool_log.record("paramspider", cmd, rc=None, duration_s=time.time() - started,
+                        stdout=expired.stdout, stderr=expired.stderr, timed_out=True)
         print(f"[!][ParamSpider] Timeout after {timeout}s for {domain}")
+        tool_health.report_empty("paramspider", tool_health.FAILURE, return_code=None, seeds=1,
+                                 elapsed_s=time.time() - started)
         return []
     except FileNotFoundError:
         print("[!][ParamSpider] paramspider binary not found — is it installed?")
+        tool_health.report_empty("paramspider", tool_health.FAILURE, return_code=None, seeds=1,
+                                 elapsed_s=0)
         return []
     except Exception as e:
         print(f"[!][ParamSpider] Error for {domain}: {e}")
+        tool_health.report_empty("paramspider", tool_health.FAILURE, return_code=None, seeds=1,
+                                 elapsed_s=time.time() - started)
         return []
 
 
@@ -89,6 +110,7 @@ def run_paramspider_discovery(
     placeholder: str,
     timeout: int,
     workers: int = 5,
+    quarantined_out: Optional[list] = None,
 ) -> Tuple[List[str], Dict[str, List[str]]]:
     """
     Run ParamSpider passive parameter discovery for multiple domains.
@@ -141,7 +163,9 @@ def run_paramspider_discovery(
         urls_list = sorted(all_discovered_urls)
         print(f"[+][ParamSpider] Discovered {len(urls_list)} total parameterized URLs")
 
-        return urls_list, urls_by_domain
+        from recon.helpers.resource_enum.gau_helpers import quarantine_archive_urls
+        return quarantine_archive_urls(urls_list, urls_by_domain, "ParamSpider",
+                                       collect=quarantined_out)
 
     finally:
         # Clean up temp directory
@@ -152,10 +176,37 @@ def run_paramspider_discovery(
                 pass
 
 
+def paramspider_urls_in_scope(
+    paramspider_urls: List[str],
+    target_hosts: Set[str],
+    settings: Dict,
+) -> List[str]:
+    """The ParamSpider URLs whose host is one of the run's target hosts and is
+    not RoE-excluded.
+
+    `paramspider -d` returns every archived host under the domain: a sibling
+    the RoE excludes, a child of a listed host. Its URLs feed the graph and, in
+    the full pipeline, nuclei's targets and DAST list, so only a host the run
+    scans passes, as for GAU. The merge's own filter admits any subdomain of a
+    target host, so the full pipeline and partial recon both call this first.
+    """
+    from recon.helpers.roe_scope import _is_roe_excluded, _url_hostname
+
+    hosts = {str(h).lower() for h in target_hosts or () if h}
+    excluded = settings.get('ROE_EXCLUDED_HOSTS') if settings.get('ROE_ENABLED') else None
+    kept = []
+    for url in paramspider_urls:
+        host = _url_hostname(url)
+        if host in hosts and not (excluded and _is_roe_excluded(host, excluded)):
+            kept.append(url)
+    return kept
+
+
 def merge_paramspider_into_by_base_url(
     paramspider_urls: List[str],
     by_base_url: Dict,
     target_domains: Set[str] = None,
+    exact: bool = False,
 ) -> Tuple[Dict, Dict[str, int]]:
     """
     Merge ParamSpider endpoints into existing by_base_url structure.
@@ -168,6 +219,8 @@ def merge_paramspider_into_by_base_url(
         paramspider_urls: List of ParamSpider-discovered URLs
         by_base_url: Existing by_base_url structure
         target_domains: Optional set of in-scope domains for filtering
+        exact: the hosts are an EXACT group's whole scope, so a URL on a
+            subdomain of one of them is out of scope, not covered by it
 
     Returns:
         Tuple of (updated by_base_url, merge stats)
@@ -186,7 +239,7 @@ def merge_paramspider_into_by_base_url(
             try:
                 host = urlparse(url).netloc.split(':')[0].lower()
                 in_scope = any(
-                    host == d or host.endswith('.' + d)
+                    host == d or (not exact and host.endswith('.' + d))
                     for d in target_domains
                 )
                 if not in_scope:
@@ -255,6 +308,8 @@ def merge_paramspider_into_by_base_url(
                         param_info = {
                             'name': param_name,
                             'category': classify_parameter(param_name),
+                            # Its values are the placeholder (-p FUZZ): a name-based guess only.
+                            'type': infer_parameter_type(param_name, []),
                             'source': 'paramspider'
                         }
                         if 'parameters' not in endpoints[path]:
@@ -271,6 +326,7 @@ def merge_paramspider_into_by_base_url(
                 query_params.append({
                     'name': param_name,
                     'category': classify_parameter(param_name),
+                    'type': infer_parameter_type(param_name, []),
                     'source': 'paramspider'
                 })
 

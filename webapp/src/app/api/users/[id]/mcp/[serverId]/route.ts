@@ -2,39 +2,37 @@
  * PUT    /api/users/[id]/mcp/[serverId] - update one server
  * DELETE /api/users/[id]/mcp/[serverId] - delete one server
  *
- * Both fire async POST ${AGENT_API_URL}/mcp/reload after a successful write.
+ * Both ask the agent to reload after a successful write; a failed reload comes
+ * back as `warnings`.
  */
 import { NextRequest, NextResponse } from 'next/server'
-import { requireUserAccess } from '@/lib/session'
+import { isInternalRequest, requireUserAccess } from '@/lib/session'
 import prisma from '@/lib/prisma'
 import { mcpServerSchema, validateMcpServers, type MCPServer } from '@/lib/mcp/schema'
-import { maskMcpServersForApi, restoreMaskedToken } from '../route'
-import { internalKeyHeaders } from '@/lib/agentAuth'
-
-const AGENT_API_URL = process.env.AGENT_API_URL || 'http://agent:8080'
+import { maskMcpServersForApi, refuseUserServer, restoreMaskedToken } from '../route'
+import { internalError } from '@/lib/routeErrors'
+import { mcpServerEndpointChange, mcpServerSecretReentry, secretReentryResponse } from '@/lib/authz/secretEndpointRebind'
+import { requireStepUp } from '@/lib/authz/stepUp'
+import { reloadAgentMcp } from '../reload'
+import { requireSelfPermission } from '@/lib/authz/selfService'
+import { refuseWhileActingAsOn } from '@/lib/authz/actAsRefusals'
 
 interface RouteParams {
   params: Promise<{ id: string; serverId: string }>
 }
 
-async function fireReload(userMcpServers: unknown) {
-  try {
-    await fetch(`${AGENT_API_URL}/mcp/reload`, {
-      method: 'POST',
-      headers: internalKeyHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ userMcpServers }),
-    })
-  } catch (e) {
-    console.warn('Failed to ping agent /mcp/reload:', e)
-  }
-}
-
 export async function PUT(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, serverId } = await params
-    const __denied = await requireUserAccess(request, id)
+    const __denied = await requireUserAccess(request, id, { mode: 'write' })
     if (__denied) return __denied
-    const body = await request.json()
+    const selfRefused = await requireSelfPermission(request, id, 'self:mcp_servers')
+    if (selfRefused) return selfRefused
+    // The step-up password rides with the save and is never part of the server.
+    const { stepUpPassword, ...body } = await request.json()
+
+    const refused = await refuseUserServer(request, id, body)
+    if (refused) return refused
 
     // Look up the existing record first so we can restore the literal auth
     // token if the user submitted a masked placeholder. This must happen
@@ -46,6 +44,23 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
     })
     const current = (Array.isArray(existing?.mcpServers) ? existing!.mcpServers : []) as MCPServer[]
     const existingServer = current.find(s => s.id === serverId)
+
+    // A new URL must come with the token and header values typed again (HD-24):
+    // the masked ones restored below would otherwise follow the server there.
+    if (existingServer && mcpServerEndpointChange(existingServer, body)) {
+      const actingAs = await refuseWhileActingAsOn(id, 'change_mcp_endpoint')
+      if (actingAs) return actingAs
+    }
+    if (existingServer) {
+      const reentry = mcpServerSecretReentry(existingServer, body)
+      if (reentry) return secretReentryResponse(reentry)
+      // Re-pointing also takes the signed-in person's password (ID-25): a new token typed
+      // for a new address passes the re-entry rule, yet the agent's tool calls follow it.
+      if (!isInternalRequest(request) && mcpServerEndpointChange(existingServer, body)) {
+        const refused = await requireStepUp(request, stepUpPassword)
+        if (refused) return refused
+      }
+    }
 
     // Restore masked token (••••...) from the existing DB record.
     const restored = existingServer
@@ -83,20 +98,24 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
       data: { mcpServers: next as unknown as object },
     })
 
-    void fireReload(next)
+    const warnings = await reloadAgentMcp(id, next)
     const [returned] = maskMcpServersForApi([updated])
-    return NextResponse.json({ server: returned, servers: maskMcpServersForApi(next) })
+    return NextResponse.json({
+      server: returned, servers: maskMcpServersForApi(next),
+      ...(warnings.length ? { warnings } : {}),
+    })
   } catch (error) {
-    console.error('Failed to update MCP server:', error)
-    return NextResponse.json({ error: 'Failed to update MCP server' }, { status: 500 })
+    return internalError(error, 'Failed to update MCP server')
   }
 }
 
 export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id, serverId } = await params
-    const __denied = await requireUserAccess(request, id)
+    const __denied = await requireUserAccess(request, id, { mode: 'write' })
     if (__denied) return __denied
+    const selfRefused = await requireSelfPermission(request, id, 'self:mcp_servers')
+    if (selfRefused) return selfRefused
 
     const existing = await prisma.userSettings.findUnique({
       where: { userId: id },
@@ -114,10 +133,10 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       data: { mcpServers: next as unknown as object },
     })
 
-    void fireReload(next)
-    return NextResponse.json({ servers: next })
+    const warnings = await reloadAgentMcp(id, next)
+    // Masked like every other answer here: the remaining servers hold literal tokens.
+    return NextResponse.json({ servers: maskMcpServersForApi(next), ...(warnings.length ? { warnings } : {}) })
   } catch (error) {
-    console.error('Failed to delete MCP server:', error)
-    return NextResponse.json({ error: 'Failed to delete MCP server' }, { status: 500 })
+    return internalError(error, 'Failed to delete MCP server')
   }
 }

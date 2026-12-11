@@ -1,15 +1,20 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigatorObstacle } from '@/components/navigator/obstacles'
 import { X, Terminal, CheckCircle, AlertCircle, Pause, Play, Trash2, Square, Loader2, Download } from 'lucide-react'
-import { RECON_PHASES } from '@/lib/recon-types'
-import type { ReconLogEvent, ReconStatus } from '@/lib/recon-types'
+import { RECON_TOTAL_PHASES, type ReconLogEvent, type ReconStatus } from '@/lib/recon-types'
+import { useStreamBufferView, type StreamBuffer } from '@/lib/streamBuffer'
 import styles from './ReconLogsDrawer.module.css'
+import { PagedLogLines } from '../LogsView/LogLines'
 
 interface ReconLogsDrawerProps {
   isOpen: boolean
   onClose: () => void
-  logs: ReconLogEvent[]
+  /** Oldest first. A stream buffer's live window, or the whole list of a stream that keeps it all. */
+  logs: readonly ReconLogEvent[]
+  /** A stream buffer's lines older than `logs` (`loadEarlier`), drawn on demand and downloaded. */
+  earlier?: { count: number; dropped?: number; load: (n: number) => readonly ReconLogEvent[] }
   currentPhase: string | null
   currentPhaseNumber: number | null
   status: ReconStatus
@@ -18,9 +23,16 @@ interface ReconLogsDrawerProps {
   onResume?: () => void
   onStop?: () => void
   title?: string
-  phases?: readonly string[]
   totalPhases?: number
   errorMessage?: string | null
+  /** The log stream's own failure (lost, or refused with a status); shown while the run is live. */
+  streamError?: string | null
+  /**
+   * The status hook's last failure, shown as is: its text already names what
+   * failed ("GVM status unavailable (…)", "Failed to stop recon (…)"). The
+   * status shown is then the last known one.
+   */
+  statusError?: string | null
   hidePhaseProgress?: boolean
   /** Domain batch: the OUTER progress. Phases restart at 1 for every group, so
    *  "Phase 3/6" alone reads as the scan going backwards when group 2 starts. */
@@ -29,10 +41,11 @@ interface ReconLogsDrawerProps {
   totalGroups?: number | null
 }
 
-export function ReconLogsDrawer({
+export const ReconLogsDrawer = memo(function ReconLogsDrawer({
   isOpen,
   onClose,
   logs,
+  earlier,
   currentPhase,
   currentPhaseNumber,
   status,
@@ -41,29 +54,49 @@ export function ReconLogsDrawer({
   onResume,
   onStop,
   title = 'Reconnaissance Logs',
-  phases = RECON_PHASES,
-  totalPhases = 7,
+  totalPhases = RECON_TOTAL_PHASES,
   errorMessage,
+  streamError = null,
+  statusError = null,
   hidePhaseProgress = false,
   currentGroup = null,
   groupNumber = null,
   totalGroups = null,
 }: ReconLogsDrawerProps) {
-  // Prefix every status line with the batch group, so a phase counter restarting
-  // reads as "next domain" rather than "the scan went backwards".
+  // Prefix every status line with the batch's scope group, so a phase counter
+  // restarting reads as "next scan root" rather than "the scan went backwards".
+  // The orchestrator's marker carries the group's scan root (one token).
   const groupPrefix = groupNumber && totalGroups
-    ? `Group ${groupNumber}/${totalGroups}${currentGroup ? ` (${currentGroup})` : ''} - `
+    ? `Scope group ${groupNumber}/${totalGroups}${currentGroup ? ` (scan root ${currentGroup})` : ''} - `
     : ''
+  const isLive = status === 'running' || status === 'starting' || status === 'paused'
+    || status === 'pausing' || status === 'stopping'
+  // A finished run closes its stream on purpose; only a live one has lost something.
+  const notices = [
+    statusError || null,
+    streamError && isLive ? `Log stream: ${streamError}` : null,
+  ].filter((n): n is string => !!n)
   const logsEndRef = useRef<HTMLDivElement>(null)
   const logsContainerRef = useRef<HTMLDivElement>(null)
+  const navigatorObstacleRef = useRef<HTMLDivElement>(null)
+  useNavigatorObstacle(navigatorObstacleRef, isOpen)
   const [autoScroll, setAutoScroll] = useState(true)
 
-  // Auto-scroll to bottom when new logs arrive
+  // Follow the end while open. A closed drawer draws no line, so there is nothing to scroll; a
+  // batch of lines (a frame's worth, a replay, an opening) jumps, since a smooth scroll per frame
+  // keeps the layout busy for as long as the scan writes.
+  const shownCount = useRef(0)
   useEffect(() => {
-    if (autoScroll && logsEndRef.current) {
-      logsEndRef.current.scrollIntoView({ behavior: 'smooth' })
+    if (!isOpen) {
+      shownCount.current = 0
+      return
     }
-  }, [logs, autoScroll])
+    const added = logs.length - shownCount.current
+    shownCount.current = logs.length
+    if (autoScroll && logsEndRef.current) {
+      logsEndRef.current.scrollIntoView({ behavior: added === 1 ? 'smooth' : 'auto' })
+    }
+  }, [logs, autoScroll, isOpen])
 
   // Detect manual scroll to disable auto-scroll
   const handleScroll = () => {
@@ -122,7 +155,9 @@ export function ReconLogsDrawer({
   const handleDownloadLogs = () => {
     if (logs.length === 0) return
 
-    const lines = logs.map(log => {
+    const all = earlier && earlier.count > 0 ? [...earlier.load(earlier.count), ...logs] : logs
+    const dropped = earlier?.dropped ?? 0
+    const lines = all.map(log => {
       const ts = new Date(log.timestamp).toISOString()
       const level = log.level.toUpperCase().padEnd(7)
       const phase = log.phase ? ` [${log.phase}]` : ''
@@ -135,7 +170,9 @@ export function ReconLogsDrawer({
       `# Status: ${status}`,
       `# Phase: ${currentPhase || 'N/A'} (${currentPhaseNumber || 0}/${totalPhases})`,
       `# Exported: ${new Date().toISOString()}`,
-      `# Total lines: ${logs.length}`,
+      `# Total lines: ${all.length}`,
+      // Lines the browser no longer holds: the file starts after them.
+      ...(dropped > 0 ? [`# Dropped: ${dropped} earliest lines`] : []),
       '',
     ]
 
@@ -151,35 +188,8 @@ export function ReconLogsDrawer({
     URL.revokeObjectURL(url)
   }
 
-  const getLogClassName = (level: string) => {
-    switch (level) {
-      case 'error':
-        return styles.logError
-      case 'warning':
-        return styles.logWarning
-      case 'success':
-        return styles.logSuccess
-      case 'action':
-        return styles.logAction
-      default:
-        return styles.logInfo
-    }
-  }
-
-  // Highlight the union target-list breakdown emitted by build_target_urls
-  // (e.g. "[*][Targets] Merged 50 URLs: 2 additional httpx URLs + 48 unprobed
-  // subdomains"). Easy to spot when scrolling through verbose scan logs.
-  const isTargetsLine = (logText: string) =>
-    logText.includes('[Targets]') &&
-    (logText.includes('Merged ') || logText.includes('No targets'))
-
-  // Memory governor (Part 5): the pipeline emits "[RESOURCE-CAP] <tool> <PARAM>
-  // <env> -> <eff> ..." whenever it throttles a parameter to fit available RAM.
-  // Render those red so the user plainly sees when/what was capped.
-  const isResourceCapLine = (logText: string) => logText.includes('[RESOURCE-CAP]')
-
   return (
-    <div className={`${styles.drawer} ${isOpen ? styles.drawerOpen : ''}`}>
+    <div ref={navigatorObstacleRef} className={`${styles.drawer} ${isOpen ? styles.drawerOpen : ''}`}>
       {/* Header */}
       <div className={styles.header}>
         <div className={styles.titleContainer}>
@@ -241,27 +251,12 @@ export function ReconLogsDrawer({
         </div>
       </div>
 
-      {/* Phase progress (hidden for single-phase partial recon) */}
-      {!hidePhaseProgress && (
-        <div className={styles.phaseProgress}>
-          {phases.map((phase, index) => {
-            const phaseNum = index + 1
-            const isActive = currentPhaseNumber === phaseNum
-            const isCompleted = currentPhaseNumber !== null && phaseNum < currentPhaseNumber
-            const isPending = currentPhaseNumber === null || phaseNum > currentPhaseNumber
-
-            return (
-              <div
-                key={phase}
-                className={`${styles.phaseItem} ${isActive ? styles.phaseActive : ''} ${isCompleted ? styles.phaseCompleted : ''} ${isPending ? styles.phasePending : ''}`}
-                title={phase}
-              >
-                <span className={styles.phaseNumber}>{phaseNum}</span>
-              </div>
-            )
-          })}
+      {notices.map(notice => (
+        <div key={notice} className={styles.streamNotice} role="alert">
+          <AlertCircle size={12} />
+          <span>{notice}</span>
         </div>
-      )}
+      ))}
 
       {/* Logs container */}
       <div
@@ -269,26 +264,14 @@ export function ReconLogsDrawer({
         className={styles.logsContainer}
         onScroll={handleScroll}
       >
-        {logs.length === 0 ? (
+        {!isOpen ? null : logs.length === 0 ? (
           <div className={styles.emptyLogs}>
             <Terminal size={24} />
             <p>Waiting for logs...</p>
           </div>
         ) : (
           <>
-            {logs.map((log, index) => (
-              <div
-                key={index}
-                className={`${styles.logLine} ${getLogClassName(log.level)}${
-                  isTargetsLine(log.log) ? ` ${styles.logTargets}` : ''
-                }${isResourceCapLine(log.log) ? ` ${styles.logResourceCap}` : ''}`}
-              >
-                <span className={styles.logTimestamp}>
-                  {new Date(log.timestamp).toLocaleTimeString()}
-                </span>
-                <span className={styles.logMessage}>{log.log}</span>
-              </div>
-            ))}
+            <PagedLogLines lines={logs} earlier={earlier} />
             <div ref={logsEndRef} />
           </>
         )}
@@ -308,6 +291,22 @@ export function ReconLogsDrawer({
       )}
     </div>
   )
-}
+})
+
+/**
+ * The drawer of a stream held in a StreamBuffer (useReconSSE): the lines reach it at most once per
+ * frame, and none while it is closed, so the component holding the stream never re-renders per line.
+ */
+export const StreamedLogsDrawer = memo(function StreamedLogsDrawer({
+  logBuffer,
+  ...props
+}: Omit<ReconLogsDrawerProps, 'logs' | 'earlier'> & { logBuffer: StreamBuffer<ReconLogEvent> }) {
+  const view = useStreamBufferView(logBuffer, { paused: !props.isOpen })
+  const earlier = useMemo(
+    () => ({ count: view.earlierCount, dropped: view.droppedCount, load: view.loadEarlier }),
+    [view],
+  )
+  return <ReconLogsDrawer {...props} logs={view.items} earlier={earlier} />
+})
 
 export default ReconLogsDrawer

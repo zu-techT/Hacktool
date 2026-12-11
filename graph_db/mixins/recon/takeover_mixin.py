@@ -26,12 +26,21 @@ Properties written on each Vulnerability:
     evidence               raw response / fingerprint hit excerpt
     tool_raw               JSON-encoded raw output per tool
     first_seen, last_seen  ISO timestamps
+    cert_issuer            certificate issuer (Phase 3 cert signals)
+    cert_subject_cn        certificate subject CN
+    cert_name_match        the cert names this host (proves legit customer)
+    cert_provider          the edge a cert SAN names, else the issuer's family;
+                           recorded only: an issuer never names or contradicts
+                           takeover_provider (it says who signed, not who serves)
+    cert_expired, cert_self_signed, cert_mismatched   cert verdict booleans
 """
 
 from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+
+from graph_db.mixins.recon.scope import attach_roots, org_for_scan_root, root_for_host
 
 
 class TakeoverMixin:
@@ -53,11 +62,13 @@ class TakeoverMixin:
         if not findings:
             return stats
 
-        target_domain = (
-            recon_data.get("domain")
-            or recon_data.get("metadata", {}).get("target", "")
-            or ""
-        ).strip().lower()
+        # The write may cover several roots (a batch partial run, or the full
+        # pipeline's per-group write); a finding attaches to the root its host
+        # sits under.
+        roots = attach_roots(recon_data)
+        if not roots:
+            target = (recon_data.get("metadata", {}).get("target") or "").strip()
+            roots = [target] if target else []
 
         with self.driver.session() as session:
             for finding in findings:
@@ -111,6 +122,14 @@ class TakeoverMixin:
                         "is_dast_finding": False,
                         "tool_raw": tool_raw,
                         "last_seen": detected_at,
+                        # Certificate-derived takeover signals (Phase 3)
+                        "cert_issuer": finding.get("cert_issuer"),
+                        "cert_subject_cn": finding.get("cert_subject_cn"),
+                        "cert_name_match": finding.get("cert_name_match"),
+                        "cert_provider": finding.get("cert_provider"),
+                        "cert_expired": finding.get("cert_expired"),
+                        "cert_self_signed": finding.get("cert_self_signed"),
+                        "cert_mismatched": finding.get("cert_mismatched"),
                     }
                     # Remove None values so MERGE's SET += doesn't wipe existing props
                     vuln_props = {k: v for k, v in vuln_props.items() if v is not None}
@@ -119,12 +138,14 @@ class TakeoverMixin:
                     # first_seen only on create).
                     session.run(
                         """
-                        MERGE (v:Vulnerability {id: $id})
+                        MERGE (v:Vulnerability {id: $id, user_id: $uid,
+                                                project_id: $pid})
                         ON CREATE SET v.first_seen = $detected_at
                         SET v += $props,
                             v.updated_at = datetime()
                         """,
                         id=vuln_id, props=vuln_props, detected_at=detected_at,
+                        uid=user_id, pid=project_id,
                     )
                     stats["vulnerabilities_created"] += 1
 
@@ -133,7 +154,7 @@ class TakeoverMixin:
                     rel = session.run(
                         """
                         MATCH (s:Subdomain {name: $hostname, user_id: $uid, project_id: $pid})
-                        MATCH (v:Vulnerability {id: $id})
+                        MATCH (v:Vulnerability {id: $id, user_id: $uid, project_id: $pid})
                         MERGE (s)-[:HAS_VULNERABILITY]->(v)
                         RETURN count(*) AS matched
                         """,
@@ -143,15 +164,18 @@ class TakeoverMixin:
                         stats["relationships_created"] += 1
                         attached = True
 
-                    if not attached and target_domain and hostname == target_domain:
+                    # A finding on an org apex hangs off its Domain; one on a
+                    # deeper scan root falls through to that root's Subdomain.
+                    if not attached and hostname in {r.lower() for r in roots} \
+                            and org_for_scan_root(hostname, recon_data).lower() == hostname:
                         rel = session.run(
                             """
                             MATCH (d:Domain {name: $domain, user_id: $uid, project_id: $pid})
-                            MATCH (v:Vulnerability {id: $id})
+                            MATCH (v:Vulnerability {id: $id, user_id: $uid, project_id: $pid})
                             MERGE (d)-[:HAS_VULNERABILITY]->(v)
                             RETURN count(*) AS matched
                             """,
-                            domain=target_domain, uid=user_id, pid=project_id, id=vuln_id,
+                            domain=root_for_host(hostname, roots), uid=user_id, pid=project_id, id=vuln_id,
                         )
                         if rel.single()["matched"] > 0:
                             stats["relationships_created"] += 1
@@ -169,7 +193,7 @@ class TakeoverMixin:
                                           s.created_at = datetime()
                             SET s.updated_at = datetime()
                             WITH s
-                            MATCH (v:Vulnerability {id: $id})
+                            MATCH (v:Vulnerability {id: $id, user_id: $uid, project_id: $pid})
                             MERGE (s)-[:HAS_VULNERABILITY]->(v)
                             """,
                             hostname=hostname, uid=user_id, pid=project_id, id=vuln_id,

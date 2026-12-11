@@ -5,6 +5,7 @@
  */
 
 import { describe, test, expect } from 'vitest'
+import { renderHook } from '@testing-library/react'
 import {
   WORKFLOW_TOOLS,
   UNIVERSAL_DATA_NODES,
@@ -28,6 +29,7 @@ import {
   INPUT_NODE_WIDTH,
   INPUT_NODE_HEIGHT,
 } from './workflowLayout'
+import { useWorkflowGraph, applyEdgeSelection } from './useWorkflowGraph'
 
 
 // ---------------------------------------------------------------------------
@@ -317,6 +319,27 @@ describe('workflowLayout / computeLayout', () => {
     }
   })
 
+  test('a crowded data band does not push its tool column away from its neighbours', () => {
+    const { nodes } = buildLayoutNodes()
+    const positions = computeLayout(nodes)
+    const posMap = new Map(positions.map(p => [p.id, p]))
+
+    // One X per tool group, in pipeline order
+    const groupXs = [...new Set(WORKFLOW_TOOLS.map(t => t.group))]
+      .sort((a, b) => a - b)
+      .map(group => ({ group, x: posMap.get(`tool-${WORKFLOW_TOOLS.find(t => t.group === group)!.id}`)!.x }))
+
+    // A band that wraps keeps every column within a data node of the previous
+    // one; a band laid out in a single line (six nodes under JS Recon) does not.
+    for (let i = 1; i < groupXs.length; i++) {
+      const gap = groupXs[i].x - (groupXs[i - 1].x + TOOL_NODE_WIDTH)
+      expect(
+        gap,
+        `Gap between group ${groupXs[i - 1].group} and group ${groupXs[i].group} is ${gap}px`,
+      ).toBeLessThan(DATA_NODE_WIDTH)
+    }
+  })
+
   test('no two nodes overlap (same position with same dimensions)', () => {
     const { nodes } = buildLayoutNodes()
     const positions = computeLayout(nodes)
@@ -591,5 +614,124 @@ describe('workflow graph logic', () => {
       const groups = new Set(consumers.map(t => t.group))
       expect(groups.size, 'Domain should be consumed by tools in multiple groups').toBeGreaterThanOrEqual(3)
     })
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// useWorkflowGraph edges
+// ---------------------------------------------------------------------------
+
+describe('useWorkflowGraph edges', () => {
+  test('every edge is inert so the canvas can be dragged from anywhere', () => {
+    const formData = Object.fromEntries(WORKFLOW_TOOLS.map(t => [t.enabledField, true]))
+    const { result } = renderHook(() => useWorkflowGraph(formData))
+
+    expect(result.current.edges.length).toBeGreaterThan(0)
+    // React Flow puts `nopan` and a pointer cursor on a selectable edge, and a
+    // tab stop on a focusable one. Both must be off explicitly: undefined
+    // falls back to the selectable/focusable defaults.
+    for (const edge of result.current.edges) {
+      expect(edge.selectable, `${edge.id} is selectable`).toBe(false)
+      expect(edge.focusable, `${edge.id} is focusable`).toBe(false)
+    }
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// Edge animation: static until a node is selected
+// ---------------------------------------------------------------------------
+
+describe('applyEdgeSelection', () => {
+  // Only Naabu is on, so its edges flow and Masscan's (same inputs) do not.
+  const formData = { naabuEnabled: true, masscanEnabled: false }
+  const graphEdges = () => renderHook(() => useWorkflowGraph(formData)).result.current.edges
+  const animated = (edges: ReturnType<typeof applyEdgeSelection>) =>
+    edges.filter(e => (e.data as { shouldAnimate?: boolean }).shouldAnimate)
+  const touching = (edges: ReturnType<typeof applyEdgeSelection>, nodeId: string) =>
+    new Set(edges.filter(e => e.source === nodeId || e.target === nodeId).map(e => e.id))
+
+  test('with nothing selected no edge animates, flowing or not', () => {
+    const edges = graphEdges()
+    expect(edges.some(e => (e.data as { flowing?: boolean }).flowing)).toBe(true)
+    expect(animated(applyEdgeSelection(edges, new Set(), false))).toEqual([])
+  })
+
+  test('selecting an enabled tool animates exactly its own edges', () => {
+    const edges = graphEdges()
+    const ids = touching(edges, 'tool-Naabu')
+    expect(ids.size).toBeGreaterThan(0)
+    const moving = animated(applyEdgeSelection(edges, ids, true))
+    expect(new Set(moving.map(e => e.id))).toEqual(ids)
+  })
+
+  test('the edges of a selected but disabled tool stay static', () => {
+    const edges = graphEdges()
+    const ids = touching(edges, 'tool-Masscan')
+    expect(ids.size).toBeGreaterThan(0)
+    expect(animated(applyEdgeSelection(edges, ids, true))).toEqual([])
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// Discovery & OSINT column
+// ---------------------------------------------------------------------------
+
+describe('Discovery & OSINT column', () => {
+  const COLUMN = ['SubdomainDiscovery', 'Urlscan', 'Shodan', 'OsintEnrichment']
+
+  test('Uncover has no node of its own (its settings live in OSINT Enrichment)', () => {
+    expect(WORKFLOW_TOOLS.some(t => t.id === 'Uncover')).toBe(false)
+  })
+
+  test('the four tools stack top to bottom in one column', () => {
+    const { result } = renderHook(() => useWorkflowGraph({}))
+    const pos = COLUMN.map(id => result.current.nodes.find(n => n.id === `tool-${id}`)!.position)
+    expect(new Set(pos.map(p => p.x)).size).toBe(1)
+    for (let i = 1; i < pos.length; i++) expect(pos[i].y).toBeGreaterThan(pos[i - 1].y)
+  })
+
+  test('no other tool shares that column', () => {
+    const { result } = renderHook(() => useWorkflowGraph({}))
+    const x = result.current.nodes.find(n => n.id === 'tool-Urlscan')!.position.x
+    const inColumn = result.current.nodes
+      .filter(n => n.type === 'toolNode' && n.position.x === x)
+      .map(n => (n.data as { toolId: string }).toolId)
+    expect(inColumn).toEqual(COLUMN)
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// useWorkflowGraph: an enabled tool with nothing to work on
+// ---------------------------------------------------------------------------
+
+describe('useWorkflowGraph idle tools', () => {
+  // OpenAPI is the only true source of Endpoint and Parameter in this form.
+  const base = { openapiEnabled: true, openapiAutoDiscover: false }
+  const node = (nodes: { id: string; data: Record<string, unknown> }[], id: string) =>
+    nodes.find(n => n.id === id)!.data
+
+  test('an idle OpenAPI is shown as Idle and feeds nothing', () => {
+    const { result } = renderHook(() => useWorkflowGraph({ ...base, openapiSources: [] }))
+    expect(node(result.current.nodes, 'tool-OpenAPI')).toMatchObject({ enabled: true, idle: true })
+    expect(node(result.current.nodes, 'data-Endpoint').status).toBe('starved')
+    expect(node(result.current.nodes, 'data-Parameter').status).toBe('starved')
+  })
+
+  test('configuring a document wakes it, without a toggle changing', () => {
+    let formData: Record<string, unknown> = { ...base, openapiSources: [] }
+    const { result, rerender } = renderHook(() => useWorkflowGraph(formData))
+    formData = { ...base, openapiSources: [{ url: 'https://docs.example.com/openapi.json' }] }
+    rerender()
+    expect(node(result.current.nodes, 'tool-OpenAPI').idle).toBe(false)
+    expect(node(result.current.nodes, 'data-Endpoint').status).toBe('active')
+  })
+
+  test('a disabled tool is never idle', () => {
+    const { result } = renderHook(() => useWorkflowGraph({ openapiEnabled: false, openapiSources: [] }))
+    expect(node(result.current.nodes, 'tool-OpenAPI')).toMatchObject({ enabled: false, idle: false })
   })
 })

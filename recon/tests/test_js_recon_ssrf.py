@@ -49,11 +49,11 @@ class GuardPolicy(unittest.TestCase):
 
 
 try:
-    from recon.main_recon_modules.js_recon import _validate_extracted_endpoints
+    from recon.main_recon_modules.js_recon import _ProbeScope, _validate_extracted_endpoints
     _HAVE = True
 except Exception:
     try:
-        from js_recon import _validate_extracted_endpoints  # type: ignore
+        from js_recon import _ProbeScope, _validate_extracted_endpoints  # type: ignore
         _HAVE = True
     except Exception:
         _HAVE = False
@@ -67,7 +67,8 @@ class _Spy:
         self.urls.append(url)
 
         class _R:
-            status_code = 200
+            # A real server 404s the catch-all control's made-up path.
+            status_code = 404 if "/rdm-" in url else 200
         return _R()
 
 
@@ -79,14 +80,17 @@ class ProbeSkipsSSRF(unittest.TestCase):
             {"full_url": METADATA, "method": "GET"},
             {"full_url": PUBLIC, "method": "GET"},
         ]
+        # Both hosts in scope, so only the SSRF guard decides.
+        scope = _ProbeScope(hosts=frozenset({"169.254.169.254", "93.184.216.34"}))
         _validate_extracted_endpoints(
-            endpoints, {"JS_RECON_VALIDATE_ENDPOINTS": True}, request_func=spy
+            endpoints, {"JS_RECON_VALIDATE_ENDPOINTS": True}, scope, request_func=spy
         )
         by_url = {e["full_url"]: e for e in endpoints}
         # Metadata: blocked, never sent to the requester.
         self.assertEqual(by_url[METADATA]["validation_status"], "unvalidated")
         self.assertEqual(by_url[METADATA]["validation_error"], "ssrf_blocked")
         self.assertNotIn(METADATA, spy.urls)
+        self.assertFalse([u for u in spy.urls if "169.254.169.254" in u])   # nor its control
         # Public: probed normally.
         self.assertIn(PUBLIC, spy.urls)
         self.assertEqual(by_url[PUBLIC]["validation_status"], "hittable")

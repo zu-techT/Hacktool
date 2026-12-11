@@ -10,6 +10,8 @@ import prisma from '@/lib/prisma'
 import { getGraphSession, neo4j } from './neo4j'
 import { GRAPH_PERF_DEBUG, GRAPH_MAX_RECORDS } from './config'
 import { formatGraphRecords, type FormattedGraphData } from './format'
+import { ALL_GRAPH_LABELS } from '@/app/graph/unseen/registry'
+import { isSafeLabel } from '@/app/graph/unseen/counts'
 
 
 /**
@@ -36,8 +38,10 @@ export async function reconcileOrphanChains(
 
     // NOTE: when liveSessionIds is empty, `NOT chain_id IN []` is true for every
     // chain node, so all chains for the project are purged - correct, since no
-    // live conversation means every chain is an orphan. Nodes with a null
-    // chain_id evaluate to null (not true) and are left untouched.
+    // live conversation means every chain is an orphan. A node without a
+    // chain_id goes too (`null IN []` is false), but survives a non-empty list
+    // (`null IN [...]` is null). The agent always writes chain_id, so only a
+    // chain node made by hand can tell the two apart.
     const res = await session.run(
       `MATCH (n)
        WHERE n.project_id = $projectId
@@ -57,6 +61,20 @@ export async function reconcileOrphanChains(
   }
 }
 
+/**
+ * The labels the first arm starts from: every label a scan writes into a project's graph, which
+ * registry.test.ts holds equal to the tenant indexes and tenant keys of graph_db/schema.py. A
+ * label-free `MATCH (n)` read every node of the database (every project, the knowledge-base corpus,
+ * the global CVE catalogue) to keep this project's; a label disjunction scans only these labels.
+ * A node whose only label is outside the schema (one an older release wrote and no migration
+ * renamed) keeps its incoming edges but no longer starts a row of this arm.
+ */
+const PROJECT_LABELS = (() => {
+  const unsafe = ALL_GRAPH_LABELS.filter(label => !isSafeLabel(label))
+  if (unsafe.length) throw new Error(`[graph] not a bare label: ${unsafe.join(', ')}`)
+  return ALL_GRAPH_LABELS.join('|')
+})()
+
 /** The project subgraph query used by the graph screen. */
 export const LIVE_GRAPH_QUERY = `
       // BOUNDED AT THE DATABASE. Truncating in Node after the fact still made
@@ -65,9 +83,13 @@ export const LIVE_GRAPH_QUERY = `
       // that OOM-killed the container in the first place. LIMIT here means the
       // rows never leave Neo4j.
       CALL {
-        // Get direct relationships from project nodes
-        MATCH (n)-[r]->(m)
+        // Get direct relationships from project nodes. The target must be this
+        // project's or carry no project (a global CVE / MITRE / CAPEC node), as
+        // in the chain branches below: an edge into another project's node is
+        // never read, whatever wrote it.
+        MATCH (n:${PROJECT_LABELS})-[r]->(m)
         WHERE n.project_id = $projectId
+          AND (m.project_id = $projectId OR m.project_id IS NULL)
         RETURN n, r, m
 
         UNION
@@ -114,49 +136,76 @@ export const LIVE_GRAPH_QUERY = `
 
         UNION
 
-        // Get GVM Vulnerability -> CVE chain (for CVE enrichment from GVM findings)
-        MATCH (v:Vulnerability {project_id: $projectId})-[r9:HAS_CVE]->(c:CVE)
+        // Vulnerability -> CVE: nmap NSE findings link HAS_CVE; nuclei and the
+        // passive CVE sources (Shodan, InternetDB, Netlas, CriminalIP) link INCLUDES_CVE
+        MATCH (v:Vulnerability {project_id: $projectId})-[r9:HAS_CVE|INCLUDES_CVE]->(c:CVE)
         RETURN v as n, r9 as r, c as m
 
         UNION
 
-        // Get CVE -> CWE -> CAPEC chain from GVM-linked CVEs
-        MATCH (v:Vulnerability {project_id: $projectId})-[:HAS_CVE]->(c:CVE)-[r10:HAS_CWE]->(cwe:MitreData)
+        // ...and that CVE's CWE -> CAPEC chain, read like the Technology one above.
+        // CVE and MitreData are global nodes, so only a branch anchored on the
+        // project's finding reaches them. These rows never return v, so the
+        // union's mute filter cannot see it: without NOT v:Muted a muted
+        // finding's CVE would still show, cut loose with its chain.
+        MATCH (v:Vulnerability {project_id: $projectId})-[:HAS_CVE|INCLUDES_CVE]->(c:CVE)-[r10:HAS_CWE]->(cwe:MitreData)
+        WHERE NOT v:Muted
         RETURN c as n, r10 as r, cwe as m
 
         UNION
 
-        MATCH (v:Vulnerability {project_id: $projectId})-[:HAS_CVE]->(c:CVE)-[:HAS_CWE]->(cwe:MitreData)-[r11:HAS_CAPEC]->(cap:Capec)
+        MATCH (v:Vulnerability {project_id: $projectId})-[:HAS_CVE|INCLUDES_CVE]->(c:CVE)-[:HAS_CWE]->(cwe:MitreData)-[r11:HAS_CAPEC]->(cap:Capec)
+        WHERE NOT v:Muted
         RETURN cwe as n, r11 as r, cap as m
 
         UNION
 
-        // Get TLS Certificates linked to BaseURLs
+        // Get TLS Certificates linked to BaseURLs (httpx)
         MATCH (u:BaseURL {project_id: $projectId})-[r12:HAS_CERTIFICATE]->(c:Certificate)
         RETURN u as n, r12 as r, c as m
 
         UNION
 
-        // Get AttackChain nodes and their relationships (HAS_STEP, CHAIN_TARGETS)
+        // Get TLS Certificates linked to IPs (tlsx / OSINT / GVM, incl. non-HTTP TLS)
+        MATCH (ip:IP {project_id: $projectId})-[r12b:HAS_CERTIFICATE]->(c:Certificate)
+        RETURN ip as n, r12b as r, c as m
+
+        UNION
+
+        // Certificate -[:COVERS_HOST]-> Subdomain (tlsx SAN coverage)
+        MATCH (c:Certificate {project_id: $projectId})-[r12c:COVERS_HOST]->(s:Subdomain)
+        RETURN c as n, r12c as r, s as m
+
+        UNION
+
+        // Get AttackChain nodes and their relationships (HAS_STEP, CHAIN_TARGETS).
+        // In this and the three chain branches below, a target carrying a
+        // project_id must be this project's (a global CVE carries none): a run of
+        // another project that named this project's chain id (the browser's
+        // session id) once linked its own nodes here.
         MATCH (ac:AttackChain {project_id: $projectId})-[r16]->(target)
+        WHERE target.project_id IS NULL OR target.project_id = $projectId
         RETURN ac as n, r16 as r, target as m
 
         UNION
 
         // Get ChainStep relationships (NEXT_STEP, PRODUCED, FAILED_WITH, LED_TO, STEP_TARGETED, STEP_EXPLOITED)
         MATCH (s:ChainStep {project_id: $projectId})-[r17]->(target)
+        WHERE target.project_id IS NULL OR target.project_id = $projectId
         RETURN s as n, r17 as r, target as m
 
         UNION
 
         // Get ChainFinding bridge relationships (FOUND_ON, FINDING_RELATES_CVE, CREDENTIAL_FOR)
         MATCH (f:ChainFinding {project_id: $projectId})-[r18]->(target)
+        WHERE target.project_id IS NULL OR target.project_id = $projectId
         RETURN f as n, r18 as r, target as m
 
         UNION
 
         // Get ChainDecision outgoing relationships (DECISION_PRECEDED -> ChainStep)
         MATCH (d:ChainDecision {project_id: $projectId})-[r19]->(target)
+        WHERE target.project_id IS NULL OR target.project_id = $projectId
         RETURN d as n, r19 as r, target as m
       }
       // Mute enforcement, applied ONCE to the union rather than inside each

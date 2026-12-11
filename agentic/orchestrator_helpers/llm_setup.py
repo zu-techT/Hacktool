@@ -1,6 +1,10 @@
 """LLM initialization and project settings helpers."""
 
+import hashlib
+import json
 import logging
+from collections import OrderedDict
+from functools import reduce
 
 from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
@@ -8,11 +12,78 @@ from langchain_core.language_models import BaseChatModel
 
 from project_settings import load_project_settings
 from agent_context import set_llm_context
-from orchestrator_helpers.llm_url_guard import validate_llm_base_url
+from orchestrator_helpers.llm_url_guard import llm_guarded_clients, validate_llm_base_url
+from llm_builder import (
+    INSTANCE_MODEL_PREFIX,
+    NON_CHAT_PROVIDER_TYPES,
+    InstanceProviderUnavailable,
+    instance_build_args,
+)
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_REASONING_EFFORTS = frozenset({"low", "medium", "high", "max"})
+
+
+def _stream_usage(reports):
+    """One usage for a streamed response from the usage its chunks reported.
+
+    Reports in which no count ever falls are running totals (vLLM's continuous
+    usage stats, or a final usage sent twice) and are counted once, by the last.
+    The input may rise too: a server can leave the prompt count at 0 until its
+    final chunk. Anything else is summed, as LangChain does.
+    """
+    # Imported here, not at module level: test_execute_nodes, test_tool_confirmation
+    # and test_tool_stop replace langchain_core.messages with a plain module before
+    # importing this one, and a module-level import of its .ai submodule then fails.
+    from langchain_core.messages.ai import add_usage
+
+    if not reports:
+        return None
+    running_totals = all(
+        cur["input_tokens"] >= prev["input_tokens"] and cur["output_tokens"] >= prev["output_tokens"]
+        for prev, cur in zip(reports, reports[1:])
+    )
+    return reports[-1] if running_totals else reduce(add_usage, reports)
+
+
+class StreamUsageChatOpenAI(ChatOpenAI):
+    """ChatOpenAI for streamed OpenAI-compatible servers (issue #242).
+
+    LangChain sums usage_metadata over the chunks it aggregates, which suits
+    the OpenAI spec (usage once, in the final chunk) but inflates a server that
+    reports running totals on every chunk by roughly the chunk count on input
+    and its square on output. The usage is taken off each chunk and the
+    resolved total put on the last one.
+    """
+
+    @staticmethod
+    def _hold_usage(chunk, reports):
+        if chunk.message.usage_metadata:
+            reports.append(chunk.message.usage_metadata)
+            chunk.message.usage_metadata = None
+        return chunk
+
+    def _stream(self, *args, **kwargs):
+        reports, held = [], None
+        for chunk in super()._stream(*args, **kwargs):
+            if held is not None:
+                yield held
+            held = self._hold_usage(chunk, reports)
+        if held is not None:
+            held.message.usage_metadata = _stream_usage(reports)
+            yield held
+
+    async def _astream(self, *args, **kwargs):
+        reports, held = [], None
+        async for chunk in super()._astream(*args, **kwargs):
+            if held is not None:
+                yield held
+            held = self._hold_usage(chunk, reports)
+        if held is not None:
+            held.message.usage_metadata = _stream_usage(reports)
+            yield held
+
 
 # Anthropic models that reject the `temperature` parameter (HTTP 400
 # "temperature is deprecated for this model"). Anthropic deprecated the param
@@ -42,6 +113,48 @@ def _anthropic_supports_temperature(model_id: str) -> bool:
     if model_id in ANTHROPIC_NO_TEMPERATURE_MODELS:
         return False
     return not any(model_id.startswith(p) for p in ANTHROPIC_NO_TEMPERATURE_PREFIXES)
+
+
+def _anthropic_sdk_refuses_sampling() -> bool:
+    """True when the installed `anthropic` SDK sends API version 2026-10-21.
+
+    The SDK picks the version: 2.0.0 and later send `anthropic-version:
+    2026-10-21`, on which every model answers `temperature`, `top_p` or `top_k`
+    with a 400 ("temperature: Extra inputs are not permitted"); 1.x sends
+    2023-06-01, where the lists above decide. The webapp's preset generator
+    sends 2023-06-01 itself, so those lists stay its rule too.
+    """
+    import anthropic
+    try:
+        return int(str(anthropic.__version__).split(".")[0]) >= 2
+    except ValueError:
+        return True
+
+
+def _anthropic_sends_temperature(model_id: str) -> bool:
+    return not _anthropic_sdk_refuses_sampling() and _anthropic_supports_temperature(model_id)
+
+
+# OpenAI reasoning families accept only the default temperature (1) and reject
+# 0 with HTTP 400 "Only the default (1) value is supported". Matched by prefix
+# so dated/variant ids (gpt-6-luna, o3-mini-2025-01-31) are covered. Like the
+# Anthropic list this is the fast path: it saves the rejected first request,
+# and the call sites that run ainvoke() without retry_llm_call's self-heal
+# (CypherFix, the report summarizer, the /llm/* endpoints) depend on it.
+OPENAI_NO_TEMPERATURE_PREFIXES = (
+    "o1", "o3", "o4",
+    "gpt-5", "gpt-6",
+)
+# gpt-5-chat-* is the non-reasoning ChatGPT snapshot and still takes temperature.
+OPENAI_TEMPERATURE_EXCEPTIONS = ("gpt-5-chat",)
+
+
+def _openai_supports_temperature(model_id: str) -> bool:
+    # Custom/OpenRouter-style ids may carry a vendor prefix ("openai/gpt-6-luna").
+    name = model_id.rsplit("/", 1)[-1].lower()
+    if name.startswith(OPENAI_TEMPERATURE_EXCEPTIONS):
+        return True
+    return not name.startswith(OPENAI_NO_TEMPERATURE_PREFIXES)
 
 
 def _resolve_reasoning_effort(custom_llm_config: dict) -> str | None:
@@ -79,6 +192,11 @@ def parse_model_provider(model_name: str) -> tuple[str, str]:
       - "qwen/<model>"        → ("qwen", "<model>")
       - "xai/<model>"         → ("xai", "<model>")
       - "mistral/<model>"     → ("mistral", "<model>")
+      - "loop/<name>"         → ("loop", "<name>")  Agent in the Loop, not a provider:
+                                an external MCP client answers, no key is involved
+      - "instance/<id>/<model>" → ("instance", "<id>/<model>")  an administrator's
+                                provider (GV-15); built only from its own row
+                                (llm_builder.instance_build_args), never sent on
       - "claude-*"            → ("anthropic", "claude-*")
       - anything else         → ("openai", "<model>")
 
@@ -107,10 +225,26 @@ def parse_model_provider(model_name: str) -> tuple[str, str]:
         return ("xai", model_name[len("xai/"):])
     elif model_name.startswith("mistral/"):
         return ("mistral", model_name[len("mistral/"):])
+    elif model_name.startswith("loop/"):
+        return ("loop", model_name[len("loop/"):])
+    elif model_name.startswith(INSTANCE_MODEL_PREFIX):
+        return ("instance", model_name[len(INSTANCE_MODEL_PREFIX):])
     elif model_name.startswith("claude-"):
         return ("anthropic", model_name)
     else:
         return ("openai", model_name)
+
+
+def _guard_anthropic_http(llm) -> None:
+    """A custom Anthropic endpoint's clients follow no redirect and judge the peer of every
+    connection (llm_url_guard). ChatAnthropic builds its httpx clients itself, in cached
+    properties with no parameter for them, so these take their place before first use."""
+    import anthropic
+
+    sync_http, async_http = llm_guarded_clients()
+    params = llm._client_params
+    llm.__dict__["_client"] = anthropic.Client(**params, http_client=sync_http)
+    llm.__dict__["_async_client"] = anthropic.AsyncClient(**params, http_client=async_http)
 
 
 def setup_llm(
@@ -137,11 +271,31 @@ def setup_llm(
     """Initialize and return the LLM based on model name (detect provider from prefix).
 
     For custom/ models, custom_llm_config must contain the UserLlmProvider fields.
+    For instance/ models, custom_llm_config must be the exact instance row the id
+    names (llm_builder.exact_model_provider); anything else is refused with
+    InstanceProviderUnavailable, and the keys passed here are never used for it.
     For built-in providers, the relevant API key must be supplied.
     """
     logger.info(f"Setting up LLM: {model_name}")
 
     provider, api_model = parse_model_provider(model_name)
+
+    if provider == "instance":
+        native_model, build_kwargs = instance_build_args(model_name, custom_llm_config)
+        from llm_budget import attach_instance_budget
+        # The daily budget (GV-12) is asked before every call; the row names its list's owner.
+        return attach_instance_budget(setup_llm(native_model, **build_kwargs),
+                                      owner_id=str(custom_llm_config.get("userId") or ""),
+                                      provider_id=str(custom_llm_config.get("id") or ""))
+
+    if provider == "loop":
+        from agent_in_the_loop import loop_enabled
+        if not loop_enabled():
+            raise ValueError(
+                "Agent in the Loop is turned off on this deployment (AGENT_IN_THE_LOOP_ENABLED)."
+            )
+        from agent_in_the_loop.model import LoopChatModel
+        return LoopChatModel()
 
     if provider == "custom":
         if not custom_llm_config:
@@ -150,6 +304,12 @@ def setup_llm(
                 "Configure the provider in Global Settings."
             )
         ptype = custom_llm_config.get("providerType", "openai_compatible")
+        if ptype in NON_CHAT_PROVIDER_TYPES:
+            # The default branch below would send this key to api.openai.com.
+            raise ValueError(
+                f"Provider type '{ptype}' is not a chat model provider and "
+                f"cannot serve model '{model_name}'."
+            )
 
         if ptype == "anthropic":
             anth_model = custom_llm_config.get("modelIdentifier", api_model)
@@ -172,9 +332,10 @@ def setup_llm(
                 # user value win, so we keep only the configurable one).
                 max_retries=5,
             )
-            if _anthropic_supports_temperature(anth_model):
+            if _anthropic_sends_temperature(anth_model):
                 anth_kwargs["temperature"] = custom_llm_config.get("temperature", 0)
             llm = ChatAnthropic(**anth_kwargs)
+            _guard_anthropic_http(llm)
         elif ptype == "bedrock":
             from langchain_aws import ChatBedrockConverse
             bedrock_kwargs = dict(
@@ -193,20 +354,23 @@ def setup_llm(
             llm = ChatBedrockConverse(**bedrock_kwargs)
         else:
             # openai_compatible (default) — also handles openai/openrouter custom entries
+            oai_model = custom_llm_config.get("modelIdentifier", api_model)
             kwargs = dict(
-                model=custom_llm_config.get("modelIdentifier", api_model),
+                model=oai_model,
                 api_key=custom_llm_config.get("apiKey") or "ollama",
-                temperature=custom_llm_config.get("temperature", 0),
                 max_tokens=custom_llm_config.get("maxTokens", 16384),
             )
+            if _openai_supports_temperature(oai_model):
+                kwargs["temperature"] = custom_llm_config.get("temperature", 0)
             if ptype == "openai_compatible":
                 # Consume OpenAI-compatible responses as SSE while preserving
                 # the existing ainvoke() contract. Long-running cloud-backed
                 # runtimes such as Ollama can otherwise leave a non-streaming
                 # request silent until the full completion is ready, causing
                 # an intermediary/read timeout even though generation is
-                # healthy. stream_usage keeps token accounting intact when
-                # ChatOpenAI aggregates the chunks into one AIMessage.
+                # healthy. stream_usage asks for token usage on the stream;
+                # StreamUsageChatOpenAI, built below, counts a server's running
+                # totals once instead of summing every chunk's report.
                 kwargs["streaming"] = True
                 kwargs["stream_usage"] = True
                 reasoning_effort = _resolve_reasoning_effort(custom_llm_config)
@@ -225,11 +389,11 @@ def setup_llm(
             timeout = custom_llm_config.get("timeout")
             if timeout:
                 kwargs["timeout"] = float(timeout)
-            if not ssl_verify:
-                import httpx
-                kwargs["http_client"] = httpx.Client(verify=False)
-                kwargs["http_async_client"] = httpx.AsyncClient(verify=False)
-            llm = ChatOpenAI(**kwargs)
+            # The baseUrl check above judges one DNS answer: these clients follow no
+            # redirect and judge the peer of every connection (llm_url_guard).
+            kwargs["http_client"], kwargs["http_async_client"] = llm_guarded_clients(verify=bool(ssl_verify))
+            chat_class = StreamUsageChatOpenAI if ptype == "openai_compatible" else ChatOpenAI
+            llm = chat_class(**kwargs)
 
     elif provider == "openai_compat":
         # Legacy: openai_compat/ prefix (env-var based)
@@ -240,7 +404,7 @@ def setup_llm(
             )
         # Operator-set env baseUrl; guard it too for defense in depth (I15).
         validate_llm_base_url(openai_compat_base_url)
-        llm = ChatOpenAI(
+        llm = StreamUsageChatOpenAI(
             model=api_model,
             api_key=openai_compat_api_key or "ollama",
             base_url=openai_compat_base_url,
@@ -260,7 +424,7 @@ def setup_llm(
             base_url="https://openrouter.ai/api/v1",
             temperature=0,
             default_headers={
-                "HTTP-Referer": "https://redamon.dev",
+                "HTTP-Referer": "https://www.redamon.org",
                 "X-Title": "RedAmon Agent",
             },
         )
@@ -395,7 +559,7 @@ def setup_llm(
             max_retries=5,
             default_request_timeout=300.0,
         )
-        if _anthropic_supports_temperature(api_model):
+        if _anthropic_sends_temperature(api_model):
             anth_kwargs["temperature"] = 0
         llm = ChatAnthropic(**anth_kwargs)
 
@@ -404,11 +568,10 @@ def setup_llm(
             raise ValueError(
                 f"OpenAI API key is required for model '{model_name}'"
             )
-        llm = ChatOpenAI(
-            model=api_model,
-            api_key=openai_api_key,
-            temperature=0,
-        )
+        oai_kwargs = dict(model=api_model, api_key=openai_api_key)
+        if _openai_supports_temperature(api_model):
+            oai_kwargs["temperature"] = 0
+        llm = ChatOpenAI(**oai_kwargs)
 
     logger.info(f"LLM provider: {provider}, model: {api_model}")
     return llm
@@ -425,8 +588,126 @@ def _resolve_provider_key(
     return None
 
 
+# Every setup_llm refusal for a missing key or provider row says this, and only those do.
+_MISSING_CREDENTIALS_MARKER = " is required for model "
+
+
+def llm_setup_failure(model: str, exc: BaseException) -> dict:
+    """Why `model` could not be built, in the words an error frame may carry.
+
+    A missing key or provider row is `llm_not_configured`: the person has to add
+    one. Anything else (an SDK refusing its arguments, a non-chat provider row,
+    a bad option) is `llm_setup_failed` with the exception's class, never its
+    text: a client constructor's validation error can echo the key it was given.
+    An `instance/` model the owner's list does not hold is
+    `instance_provider_unavailable`: only an administrator can change that.
+    """
+    if isinstance(exc, InstanceProviderUnavailable):
+        return {"code": InstanceProviderUnavailable.code, "model": model}
+    if isinstance(exc, ValueError) and _MISSING_CREDENTIALS_MARKER in str(exc):
+        return {"code": "llm_not_configured", "model": model}
+    return {"code": "llm_setup_failed", "model": model, "error_class": type(exc).__name__}
+
+
+class LlmClientCache:
+    """The agent's model clients, one per (model id, provider fingerprint, owner).
+
+    Each run is bound to the client built from its own owner's providers (RBAC T17,
+    F-16). The single slot this replaces was rebuilt only when the model id changed,
+    so a second owner on the same model id ran on the first owner's key. Least
+    recently used out; a key holds a SHA-256, never a credential.
+    """
+
+    MAX_ENTRIES = 32
+
+    def __init__(self):
+        self._entries: "OrderedDict[tuple[str, str, str], BaseChatModel]" = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def keys(self) -> list:
+        return list(self._entries)
+
+    def get_or_build(self, key: tuple[str, str, str], build) -> BaseChatModel:
+        llm = self._entries.get(key)
+        if llm is not None:
+            self._entries.move_to_end(key)
+            return llm
+        llm = build()
+        self._entries[key] = llm
+        while len(self._entries) > self.MAX_ENTRIES:
+            self._entries.popitem(last=False)
+        return llm
+
+
+def provider_fingerprint(providers: list, custom_config: dict | None) -> str:
+    """SHA-256 of everything a client is built from: a changed key, base URL or
+    header is a different client."""
+    blob = json.dumps({"providers": providers or [], "custom": custom_config or None},
+                      sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def credential_owner(providers: list) -> str:
+    """The account whose provider rows these are (the webapp sends each row's userId)."""
+    for p in providers or []:
+        if isinstance(p, dict) and p.get("userId"):
+            return str(p["userId"])
+    return ""
+
+
+def _build_llm_from_settings(model: str, settings: dict) -> BaseChatModel:
+    """Build `model` from the providers in this run's settings (DB-driven, no env-var fallback)."""
+    user_providers = settings.get('USER_LLM_PROVIDERS', []) or []
+    openai_p = _resolve_provider_key(user_providers, "openai")
+    anthropic_p = _resolve_provider_key(user_providers, "anthropic")
+    openrouter_p = _resolve_provider_key(user_providers, "openrouter")
+    bedrock_p = _resolve_provider_key(user_providers, "bedrock")
+    deepseek_p = _resolve_provider_key(user_providers, "deepseek")
+    gemini_p = _resolve_provider_key(user_providers, "gemini")
+    glm_p = _resolve_provider_key(user_providers, "glm")
+    kimi_p = _resolve_provider_key(user_providers, "kimi")
+    qwen_p = _resolve_provider_key(user_providers, "qwen")
+    xai_p = _resolve_provider_key(user_providers, "xai")
+    mistral_p = _resolve_provider_key(user_providers, "mistral")
+    return setup_llm(
+        model,
+        openai_api_key=(openai_p or {}).get("apiKey"),
+        anthropic_api_key=(anthropic_p or {}).get("apiKey"),
+        openrouter_api_key=(openrouter_p or {}).get("apiKey"),
+        deepseek_api_key=(deepseek_p or {}).get("apiKey"),
+        gemini_api_key=(gemini_p or {}).get("apiKey"),
+        glm_api_key=(glm_p or {}).get("apiKey"),
+        kimi_api_key=(kimi_p or {}).get("apiKey"),
+        qwen_api_key=(qwen_p or {}).get("apiKey"),
+        xai_api_key=(xai_p or {}).get("apiKey"),
+        mistral_api_key=(mistral_p or {}).get("apiKey"),
+        aws_access_key_id=(bedrock_p or {}).get("awsAccessKeyId"),
+        aws_secret_access_key=(bedrock_p or {}).get("awsSecretKey"),
+        aws_bearer_token=(bedrock_p or {}).get("awsBearerToken"),
+        aws_region=(bedrock_p or {}).get("awsRegion") or "us-east-1",
+        custom_llm_config=settings.get('CUSTOM_LLM_CONFIG'),
+    )
+
+
+def _client_cache(orchestrator) -> LlmClientCache:
+    cache = getattr(orchestrator, "_llm_cache", None)
+    if not isinstance(cache, LlmClientCache):
+        cache = LlmClientCache()
+        orchestrator._llm_cache = cache
+    return cache
+
+
 def apply_project_settings(orchestrator, project_id: str) -> None:
-    """Load project settings from webapp API and reconfigure LLM if model changed."""
+    """Load the project's settings and bind THIS run's model client to the task.
+
+    The client is the cache entry of the run's own model id, provider fingerprint
+    and owner. A run whose model cannot be built gets no client, never another
+    run's, and `llm_setup_failure` says why. apply_project_settings is fully
+    synchronous, so the binding is atomic for this task; nodes, Fireteam members
+    and text-to-Cypher read it through `current_llm`.
+    """
     settings = load_project_settings(project_id)
 
     # HTTP traffic capture (Phase 1): the per-project routing gate is now read
@@ -434,72 +715,20 @@ def apply_project_settings(orchestrator, project_id: str) -> None:
     # time (tools.py), so concurrent sessions can't clobber a shared flag. No
     # per-turn mutation of the shared tool_executor is needed here anymore.
 
-    new_model = settings.get('OPENAI_MODEL', 'claude-opus-4-6')
+    model = settings.get('OPENAI_MODEL', 'claude-opus-4-6')
+    providers = settings.get('USER_LLM_PROVIDERS', []) or []
+    key = (model, provider_fingerprint(providers, settings.get('CUSTOM_LLM_CONFIG')),
+           credential_owner(providers))
+    try:
+        llm = _client_cache(orchestrator).get_or_build(
+            key, lambda: _build_llm_from_settings(model, settings))
+    except Exception as e:
+        logger.error(f"LLM setup failed for {model}: {type(e).__name__}: {e}")
+        llm = None
+        orchestrator.llm_setup_failure = llm_setup_failure(model, e)
+    else:
+        orchestrator.llm_setup_failure = None
 
-    # Re-run LLM setup if model changed OR if LLM is None (previous setup failed)
-    model_changed = new_model != orchestrator.model_name
-    need_setup = model_changed or orchestrator.llm is None
-    if need_setup:
-        if model_changed:
-            logger.info(f"Model changed: {orchestrator.model_name} -> {new_model}")
-        else:
-            logger.info(f"Retrying LLM setup for {new_model} (previous attempt failed)")
-        orchestrator.model_name = new_model
-
-        # Resolve keys from user's LLM providers (DB-driven)
-        user_providers = settings.get('USER_LLM_PROVIDERS', [])
-        custom_config = settings.get('CUSTOM_LLM_CONFIG')
-
-        # Build kwargs from DB providers (no env-var fallback)
-        openai_p = _resolve_provider_key(user_providers, "openai")
-        anthropic_p = _resolve_provider_key(user_providers, "anthropic")
-        openrouter_p = _resolve_provider_key(user_providers, "openrouter")
-        bedrock_p = _resolve_provider_key(user_providers, "bedrock")
-        deepseek_p = _resolve_provider_key(user_providers, "deepseek")
-        gemini_p = _resolve_provider_key(user_providers, "gemini")
-        glm_p = _resolve_provider_key(user_providers, "glm")
-        kimi_p = _resolve_provider_key(user_providers, "kimi")
-        qwen_p = _resolve_provider_key(user_providers, "qwen")
-        xai_p = _resolve_provider_key(user_providers, "xai")
-        mistral_p = _resolve_provider_key(user_providers, "mistral")
-
-        try:
-            orchestrator.llm = setup_llm(
-                new_model,
-                openai_api_key=(openai_p or {}).get("apiKey"),
-                anthropic_api_key=(anthropic_p or {}).get("apiKey"),
-                openrouter_api_key=(openrouter_p or {}).get("apiKey"),
-                deepseek_api_key=(deepseek_p or {}).get("apiKey"),
-                gemini_api_key=(gemini_p or {}).get("apiKey"),
-                glm_api_key=(glm_p or {}).get("apiKey"),
-                kimi_api_key=(kimi_p or {}).get("apiKey"),
-                qwen_api_key=(qwen_p or {}).get("apiKey"),
-                xai_api_key=(xai_p or {}).get("apiKey"),
-                mistral_api_key=(mistral_p or {}).get("apiKey"),
-                aws_access_key_id=(bedrock_p or {}).get("awsAccessKeyId"),
-                aws_secret_access_key=(bedrock_p or {}).get("awsSecretKey"),
-                aws_bearer_token=(bedrock_p or {}).get("awsBearerToken"),
-                aws_region=(bedrock_p or {}).get("awsRegion") or "us-east-1",
-                custom_llm_config=custom_config,
-            )
-        except (ValueError, Exception) as e:
-            logger.error(f"LLM setup failed for {new_model}: {type(e).__name__}: {e}")
-            orchestrator.llm = None
-            set_llm_context(None)
-            return
-
-        # Update Neo4j tool's LLM for text-to-Cypher queries
-        if orchestrator.neo4j_manager:
-            orchestrator.neo4j_manager.llm = orchestrator.llm
-            logger.info("Updated Neo4j tool LLM")
-
-    # Store user settings on orchestrator for other components (Tavily key)
-    user_settings = settings.get('USER_SETTINGS', {})
-    if user_settings:
-        orchestrator._user_settings = user_settings
-
-    # Bind THIS session's resolved LLM to the current asyncio task so concurrent
-    # sessions for different projects each read their own model at run time
-    # instead of a shared, race-prone orchestrator.llm. apply_project_settings is
-    # fully synchronous, so this capture is atomic for this task.
-    set_llm_context(orchestrator.llm)
+    # On AgentOrchestrator `llm` is this task's view of current_llm, not a shared slot.
+    orchestrator.llm = llm
+    set_llm_context(llm)

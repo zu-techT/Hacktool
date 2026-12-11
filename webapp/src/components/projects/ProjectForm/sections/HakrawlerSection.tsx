@@ -7,6 +7,10 @@ import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { FileImportButton } from '../FileImportButton'
+import { AiToggleLabel } from '../AiToggleLabel'
+import { JevEngineControl } from '../JevEngineControl'
+import { useHasJevProvider } from '@/hooks/useHasJevProvider'
+import { numericDefault } from '../formDefaults'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -18,9 +22,10 @@ interface HakrawlerSectionProps {
 
 export function HakrawlerSection({ data, updateField, onRun }: HakrawlerSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
+  const jevStatus = useHasJevProvider()
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Bug size={16} />
@@ -34,13 +39,7 @@ export function HakrawlerSection({ data, updateField, onRun }: HakrawlerSectionP
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Hakrawler Web Crawler"
             >
               <Play size={10} /> Run partial recon
@@ -125,8 +124,8 @@ export function HakrawlerSection({ data, updateField, onRun }: HakrawlerSectionP
                   <input
                     type="number"
                     className="textInput"
-                    value={data.hakrawlerParallelism ?? 4}
-                    onChange={(e) => updateField('hakrawlerParallelism', parseInt(e.target.value) || 4)}
+                    value={data.hakrawlerParallelism ?? numericDefault('hakrawlerParallelism')}
+                    onChange={(e) => updateField('hakrawlerParallelism', parseInt(e.target.value) || numericDefault('hakrawlerParallelism'))}
                     min={1}
                     max={10}
                   />
@@ -156,6 +155,28 @@ export function HakrawlerSection({ data, updateField, onRun }: HakrawlerSectionP
                     onChange={(checked) => updateField('hakrawlerInsecure', checked)}
                   />
                 </div>
+                <div className={styles.toggleRow} style={{ alignItems: 'center', gap: 'var(--space-2)' }}>
+                  <AiToggleLabel
+                    label="Order seeds with Jev"
+                    tooltip={
+                      'Hakrawler crawls its seeds in list order and stops at Max URLs, so under a tight ' +
+                      'cap late-alphabet hosts are never crawled. Jev is asked, per probed host, whether ' +
+                      'it has a rich web application surface, and Hakrawler crawls in that order ' +
+                      '(alphabetical when Jev is unavailable). Ordering only, never a dropped seed; ' +
+                      'partial recon keeps the alphabetical order. Same switch as in the Target tab AI ' +
+                      'panel. ' +
+                      (!data.aiInPipeline ? 'Enable "AI in Pipeline" in the Target tab to use this.' : '')
+                    }
+                  />
+                  <JevEngineControl
+                    variant="jevOnly"
+                    value={data.hakrawlerJevSeedOrder}
+                    enabled={data.aiInPipeline}
+                    jevStatus={jevStatus}
+                    disabledHint='Enable "AI in Pipeline" in the Target tab to turn this on.'
+                    onSelect={(on) => updateField('hakrawlerJevSeedOrder', on)}
+                  />
+                </div>
               </div>
 
               <div className={styles.subSection}>
@@ -178,16 +199,6 @@ export function HakrawlerSection({ data, updateField, onRun }: HakrawlerSectionP
                   </div>
                   <span className={styles.fieldHint}>One header per line (e.g., Cookie: value). Sent with every request</span>
                 </div>
-              </div>
-
-              <div className={styles.fieldGroup}>
-                <label className={styles.fieldLabel}>Docker Image</label>
-                <input
-                  type="text"
-                  className="textInput"
-                  value={data.hakrawlerDockerImage}
-                  disabled
-                />
               </div>
             </>
           )}

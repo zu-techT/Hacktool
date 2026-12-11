@@ -13,11 +13,31 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
 
 | Action | Skill |
 | ------ | ----- |
+| Adding a Tradecraft setting, table or column | `tradecraft-library` |
 | Adding a node label, relationship, or property to the graph schema | `graph-db-writes` |
+| Adding a path a project collaborator can reach, or a ticket, token or job that carries a tenant and an actor | `rbac-authz` |
+| Adding a tool AI Navigator can call | `navigator` |
+| Adding an agent model call site, a retry loop, or a path that builds an LLM from a model id | `agent-in-the-loop` |
 | Adding or editing a test file in any section | `redamon-testing` |
+| Adding, cleaning or refreshing a wordlist (mcp/kali-sandbox/wordlists, tooling/scripts/wordlists) | `wordlist-catalog` |
+| Changing how a triage score, review or verdict is computed or written | `priority-board-triage` |
+| Changing how plugin services, networks or the plugins overlay are started by redamon.sh or compose | `plugin-platform` |
 | Changing test tiers, conftest.py, pytest.ini, or the runner in redamon.sh | `redamon-testing` |
 | Checking or ratcheting a coverage floor | `redamon-testing` |
+| Editing AI Navigator (agentic/navigator, lib/navigator, the navigator routes or components) | `navigator` |
+| Editing Tradecraft (agentic/tradecraft, lib/tradecraft, the tradecraft routes or components) | `tradecraft-library` |
+| Editing the Agent in the Loop broker, adapter, routes or loop MCP tools | `agent-in-the-loop` |
+| Editing the Logs tab, its routes, lib/logs or a logging setting | `logs-management` |
+| Editing the Priority Board, the triage graph mixin, or the MCP triage tools | `priority-board-triage` |
+| Editing the agent's log routing or levels, or a scan's detail writer (tool_log.py, detail_log.py) | `logs-management` |
+| Editing the caller-supplied Cypher filters (injectProjectFilter.ts, graph_db/tenant_filter.py) | `rbac-authz` |
+| Editing the log archive, the logs file service or the sweeper (recon_orchestrator/log_archive) | `logs-management` |
+| Editing the plugin platform: the plugins lib or routes, the plugin runner, or the Gateway | `plugin-platform` |
+| Editing the wordlists tool, wl, wordlists_lib or the wordlist map | `wordlist-catalog` |
+| Editing webapp/src/lib/authz, a route's permission guard, or the route manifest | `rbac-authz` |
 | Investigating a red, skipped or xfailed test | `redamon-testing` |
+| Naming a wordlist path in a prompt, skill or tool description | `wordlist-catalog` |
+| Removing a scan container, or editing _discard, in recon_orchestrator/container_manager.py | `logs-management` |
 | Writing to the Neo4j graph or editing a graph_db mixin | `graph-db-writes` |
 
 ---
@@ -65,15 +85,21 @@ runtime are content, not code comments - size them for the model, not this rule.
 
 ## TECH STACK
 
-Polyglot monorepo orchestrated by Docker Compose. Python 3.11 services (the
-agent, recon pipeline, recon orchestrator, MCP/kali-sandbox, scan tools) + a
-Next.js 16 / React 19 / TypeScript / Prisma webapp + Neo4j graph DB + Postgres. `redamon.sh`
-(bash) is the control plane for build/run/test.
+Polyglot monorepo orchestrated by Docker Compose. Python services on 3.11 (the
+agent, recon pipeline, recon orchestrator, plugin runner, the two supply-chain
+images) and 3.12 (the gvm, github-hunt, trufflehog, baddns, ai-attack-surface and
+capture-proxy scanners, the docker broker); the MCP/kali-sandbox runs whatever
+Python `kalilinux/kali-rolling:latest` ships, in `/opt/venv`, so check a pin
+against that, not 3.11. Plus a Next.js 16 / React 19 / TypeScript / Prisma
+webapp, Neo4j graph DB and Postgres. `redamon.sh` (bash) is the control plane
+for build/run/test.
 
 ## PROJECT STRUCTURE
 
-Only the roots an agent needs to place a file. Each component root carries its
-own `AGENTS.md`.
+Only the roots an agent needs to place a file. `agentic/`, `recon/`,
+`recon_orchestrator/` and `webapp/` carry their own `AGENTS.md` (so do
+`scanners/capture_proxy/` and `scanners/supply_chain_scan/`); the other roots
+follow this file alone.
 
 ```
 agentic/              Python - the LangGraph agent (baked into redamon-agent image)
@@ -90,7 +116,8 @@ scanners/             the 11 scan tools, each its own container image
   capture_proxy/        mitmproxy HTTP capture
   ai_attack_surface_scan/  LLM/AI attack-surface scanning
   gvm_scan/  github_secret_hunt/  trufflehog_scan/  baddns_scan/  wcvs/  codefix_sandbox/
-services/             supporting services (docker_broker, knowledge_base, postgres_db)
+services/             supporting services (docker_broker, knowledge_base, postgres_db,
+                      plugin_runner: the plugin runner + plugin-gateway proxy image)
 testing/              e2e/ (Playwright) + guinea_pigs/ (vulnerable targets)
 tooling/              scripts/ (e.g. pytest_isolated.py), hooks/, deploy/
 docs/                 readmes/ (prose docs) + assets/ (media)
@@ -98,6 +125,10 @@ docs/                 readmes/ (prose docs) + assets/ (media)
 
 A scanner's container-side paths stay `/app/<scanner>`; only host-side paths
 carry the `scanners/` prefix.
+
+`redamon-plugins/`, if present at the root, is a separate git repository (the plugins
+and their signed catalog, public as `samugit83/redamon-plugins`), ignored by
+`.gitignore`: never commit it here, and never put plugin logic in this repository.
 
 Prose docs live in `docs/readmes/` (architecture, `README.<SUBSYSTEM>.md`, and
 `docs/readmes/coding_agent_prompts/` "how to add X" guides) and `redamon.wiki/`
@@ -123,6 +154,27 @@ cd webapp && npm run test     # vitest run --no-file-parallelism
 cd webapp && npm run type-check && npm run lint
 ```
 
+## CREDENTIALS
+
+Never write a credential value into a tracked file (this one is public on GitHub)
+and never echo one: read it inline, into the command that needs it.
+
+- **Local stack**: repo-root `.env` (gitignored). For UI / browser e2e tests sign
+  in with `UI_LOGIN_USERNAME` / `UI_LOGIN_PASSWORD`. For the inbound MCP server
+  send `MCP_SERVER_TOKEN` as `Authorization: Bearer` to
+  `http://localhost:3000/api/mcp-server` (the port is `WEBAPP_PORT` if changed).
+- **GitHub (`gh`)**: the maintainer's `.env.local` (gitignored, may be absent)
+  holds fine-grained PATs: `GH_TOKEN_REDAMON` for `samugit83/redamon`,
+  `GH_TOKEN_REDAMON_PLUGINS` for `samugit83/redamon-plugins`. Its comments record
+  what each token was verified to allow; read them before a write.
+
+```bash
+curl -s -H "Authorization: Bearer $(grep -m1 '^MCP_SERVER_TOKEN=' .env | cut -d= -f2-)" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' http://localhost:3000/api/mcp-server
+GH_TOKEN="$(grep -m1 '^GH_TOKEN_REDAMON=' .env.local | cut -d= -f2-)" gh pr list
+```
+
 ## QA CHECKLIST
 
 - [ ] `./redamon.sh test unit` is green (Docker gate, not host pytest).
@@ -141,7 +193,7 @@ Maintained by hand (not touched by `sync.sh`). One row per skill.
 | --- | --- | --- |
 | `redamon-testing` | How tests run + how to author them: the per-file Docker gate, tiers, and green-run-that-lies failure modes | [SKILL.md](skills/redamon-testing/SKILL.md) |
 | `agentic-tool-integration` | Wiring a new tool the agent can call: registry, phase map, dispatch chokepoint, duplicated exec paths | [SKILL.md](skills/agentic-tool-integration/SKILL.md) |
-| `builtin-agent-skill` | Adding a built-in attack skill across its 9 layers (incl. the KNOWN_ATTACK_PATHS gate + silent drawer layers) | [SKILL.md](skills/builtin-agent-skill/SKILL.md) |
+| `builtin-agent-skill` | Adding a built-in attack skill across its 10 layers (incl. the KNOWN_ATTACK_PATHS gate, the skill-part registry + silent drawer layers) | [SKILL.md](skills/builtin-agent-skill/SKILL.md) |
 | `project-settings-cascade` | Changing/adding a project default across Prisma + two Python modules + /defaults + frontend + existing rows | [SKILL.md](skills/project-settings-cascade/SKILL.md) |
 | `graph-db-writes` | Writing the Neo4j graph: the tenant-isolation MERGE key, mixin placement, schema-sync | [SKILL.md](skills/graph-db-writes/SKILL.md) |
 | `recon-ai-enrichment` | Wiring an LLM into a recon tool: never-raise, per-target cache, full+partial, two toggles one field | [SKILL.md](skills/recon-ai-enrichment/SKILL.md) |
@@ -152,3 +204,12 @@ Maintained by hand (not touched by `sync.sh`). One row per skill.
 | `supply-chain-scan` | Supply-chain scanner: offline OSV DB (not scan-bootstrapped), world-readable DB, soft-error markers | [SKILL.md](skills/supply-chain-scan/SKILL.md) |
 | `add-community-skill` | Importable .md attack workflow: real tool names only, no rebuild, stay classifiable, per-user | [SKILL.md](skills/add-community-skill/SKILL.md) |
 | `add-partial-recon` | Partial-recon support: graph-sourced inputs, MERGE dedup, the input-node modal, mirror the right ref impl | [SKILL.md](skills/add-partial-recon/SKILL.md) |
+| `mcp-server-tools` | Inbound MCP server tools: regenerate the wiki API reference, spec-accurate destructiveHint, runnable example calls | [SKILL.md](skills/mcp-server-tools/SKILL.md) |
+| `priority-board-triage` | Priority Board layers: nobody writes a score (combine_layers only), one layer per writer, never updated_at, legacy-tolerant readers | [SKILL.md](skills/priority-board-triage/SKILL.md) |
+| `plugin-platform` | Plugin platform: no plugin logic in the base, plugin services only via plugins_converge, overlay-only webapp wiring, every Gateway call re-authorized, plugins only propose | [SKILL.md](skills/plugin-platform/SKILL.md) |
+| `agent-in-the-loop` | Agent in the Loop (an external MCP client answers the agent's model calls): only inside its own run scope, never retried, refused on every session-less builder, a driver token holds read scopes only, a person picks the brain and answers every approval | [SKILL.md](skills/agent-in-the-loop/SKILL.md) |
+| `navigator` | AI Navigator, the read-only docs and project-data chat: every project read is a webapp callback re-authorized fresh, the person's own model only, no write tool, each tool declares its permissions, exact MCP scopes and level, nothing a chat calls takes a process-wide resource | [SKILL.md](skills/navigator/SKILL.md) |
+| `tradecraft-library` | Tradecraft, each account's library of knowledge sites: every page-store statement keyed by owner and resource, reads never write, page text always untrusted, a login only to its own host and its owner's runs, one catalog policy, model calls labelled and never retried, settings only in the generated spec | [SKILL.md](skills/tradecraft-library/SKILL.md) |
+| `rbac-authz` | Authorization: every check through lib/authz (the helper per case), the read views for non-owners, the Cypher allowlists, tenant vs actor in every hop, onAccessReduced on every access loss, audit inside auditedTransaction, a switch with its flags-off test, the route manifest | [SKILL.md](skills/rbac-authz/SKILL.md) |
+| `wordlist-catalog` | The Kali sandbox's wordlist catalog: licensed lists only, no payloads, breach corpora or real data (checked by an independent scan), catalog.yaml the source of truth with every prompt path required, the index after the last package install, a read-only companion tool that sees only the run's project | [SKILL.md](skills/wordlist-catalog/SKILL.md) |
+| `logs-management` | The per-project logs in ./logs: detail never on a scan's stdout, every container removal through `_discard`, ids walked by descriptor (injective route keys, exact names), the database decides who reads a chat's log, the two redaction copies identical, no detail redacted or served while its scan runs, logging settings closed to MCP, the agent's policy never from `get_setting`, a group off writes nothing, diff the schema before a webapp rebuild | [SKILL.md](skills/logs-management/SKILL.md) |

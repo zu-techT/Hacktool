@@ -102,6 +102,7 @@ Use \`API Security Audit\` if you also need heavy REST endpoint discovery via Ki
 
     // --- httpx: aggressive tech + response capture for GraphQL detection ---
     httpxEnabled: true,
+    ipAttributionEnabled: true,
     httpxThreads: 50,
     httpxTimeout: 15,
     httpxRetries: 2,
@@ -180,6 +181,8 @@ Use \`API Security Audit\` if you also need heavy REST endpoint discovery via Ki
     jsReconMaxFiles: 500,
     jsReconTimeout: 900,
     jsReconConcurrency: 10,
+    jsReconTrufflehogEnabled: true,
+    jsReconTrufflehogResults: ['verified', 'unknown', 'unverified'],
     jsReconExtractEndpoints: true,   // extracts /graphql paths from compiled JS
     jsReconRegexPatterns: true,
     jsReconSourceMaps: true,         // exposed source maps may include full schema

@@ -16,10 +16,15 @@ const h = vi.hoisted(() => ({ read: vi.fn(), cached: vi.fn(), setCached: vi.fn()
 vi.mock('./liveRead', () => ({ readLiveGraph: (...a: unknown[]) => h.read(...a) }))
 vi.mock('./cache', () => ({
   getCached: (...a: unknown[]) => h.cached(...a),
-  setCached: (...a: unknown[]) => h.setCached(...a),
+  // A miss reads through, and the ETag is the cache layer's.
+  loadGraph: async (projectId: string, read: () => Promise<{ data: unknown; info?: unknown }>) => {
+    const { data, info } = await read()
+    return { data, info, etag: h.setCached(projectId, data, info), timestamp: Date.now(), elements: 0 }
+  },
   invalidateCache: vi.fn(),
 }))
 vi.mock('./neo4j', () => ({ getGraphSession: () => ({ run: vi.fn(), close: vi.fn() }) }))
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overEffectiveUser()))
 vi.mock('@/lib/access', () => ({
   requireEffectiveUser: async () => ({ userId: 'owner' }),
   requireProjectAccess: async () => ({ project: { id: 'p1', userId: 'owner' } }),

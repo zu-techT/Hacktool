@@ -1,30 +1,12 @@
 /**
- * S2/E2 — internal-key route allowlist (middleware scoping).
+ * S2/E2 — internal-key route allowlist (middleware scoping): what the key must
+ * NOT open. That every route the Python services call IS open is computed from
+ * their source in middleware.internalCallers.test.ts.
  * Run: npx vitest run src/middleware.allowlist.test.ts
  * @vitest-environment node
  */
 import { describe, test, expect } from 'vitest'
 import { internalKeyRouteAllowed, scannerKeyRouteAllowed } from './middleware'
-
-describe('internalKeyRouteAllowed — enumerated internal routes pass', () => {
-  test.each([
-    ['GET', '/api/users/abc/llm-providers'],
-    ['GET', '/api/users/abc/settings'],
-    ['GET', '/api/users/abc/tradecraft-resources'],
-    ['GET', '/api/projects/p1'],
-    ['POST', '/api/internal/codefix-sandbox/job1/exec'],
-    ['POST', '/api/internal/supply-chain/guarddog'],  // agent-driven L3 GuardDog passthrough
-    ['GET', '/api/internal/capture-config'],       // orchestrator polls the DB->file config
-    ['GET', '/api/conversations/by-session/s1'],
-    ['POST', '/api/conversations/by-session/s1/messages'],
-    ['POST', '/api/remediations'],
-    ['POST', '/api/remediations/batch'],
-    ['PATCH', '/api/remediations/r1'],
-    ['GET', '/api/global/tunnel-config'],
-  ])('%s %s → allowed', (method, path) => {
-    expect(internalKeyRouteAllowed(method, path)).toBe(true)
-  })
-})
 
 describe('internalKeyRouteAllowed — off-allowlist routes are NOT allowed', () => {
   test.each([
@@ -43,14 +25,45 @@ describe('internalKeyRouteAllowed — off-allowlist routes are NOT allowed', () 
   })
 })
 
-describe('scannerKeyRouteAllowed — S3/E6 scoped scanner token', () => {
+// The agent reads a node-filter run, heartbeats it and records its end with the
+// internal key. If the middleware blocked any of the three, every apply would
+// die as agent_lost while the UI waited on it.
+describe('node-filter apply runs: the three agent callbacks and nothing else', () => {
   test.each([
-    ['GET', '/api/users/abc/settings'],   // OSINT keys recon needs
-    ['GET', '/api/projects/p1'],          // project config
-  ])('%s %s → allowed for scanner', (method, path) => {
-    expect(scannerKeyRouteAllowed(method, path)).toBe(true)
+    ['GET', '/api/internal/node-filter-runs/run1', true],
+    ['POST', '/api/internal/node-filter-runs/run1/heartbeat', true],
+    ['POST', '/api/internal/node-filter-runs/run1/finish', true],
+    ['POST', '/api/internal/node-filter-runs/run1', false],
+    ['DELETE', '/api/internal/node-filter-runs/run1', false],
+    ['GET', '/api/internal/node-filter-runs/run1/heartbeat', false],
+    ['GET', '/api/internal/node-filter-runs/run1/finish', false],
+    ['POST', '/api/internal/node-filter-runs', false],
+    ['POST', '/api/internal/node-filter-runs/run1/finish/../../../users/x', false],
+  ])('%s %s → %s', (method, path, allowed) => {
+    expect(internalKeyRouteAllowed(method, path)).toBe(allowed)
+    // Scan containers hold the scanner key; a run's rules are not theirs.
+    expect(scannerKeyRouteAllowed(method, path)).toBe(false)
   })
+})
 
+// The agent reads a run's tradecraft catalog when the run starts (T1.12). The route checks the key
+// itself; the allowlist opens exactly that GET, and the scanner key never.
+describe('the tradecraft run catalog: one GET for the agent', () => {
+  test.each([
+    ['GET', '/api/internal/agent/tradecraft/catalog', true],
+    ['POST', '/api/internal/agent/tradecraft/catalog', false],
+    ['GET', '/api/internal/agent/tradecraft/catalog/extra', false],
+    ['GET', '/api/internal/agent/tradecraft', false],
+    ['GET', '/api/internal/agent/tradecraft/catalog/../../../users/x/settings', false],
+    // The 1.x run fetch's unmasked list left at the cut-over (T9.3): the key opens it no more.
+    ['GET', '/api/users/abc/tradecraft-resources', false],
+  ])('%s %s → %s', (method, path, allowed) => {
+    expect(internalKeyRouteAllowed(method, path)).toBe(allowed)
+    expect(scannerKeyRouteAllowed(method, path)).toBe(false)
+  })
+})
+
+describe('scannerKeyRouteAllowed — S3/E6 scoped scanner token', () => {
   test.each([
     ['GET', '/api/users/abc/llm-providers'],       // key harvest — MUST be blocked
     ['GET', '/api/users/abc/tradecraft-resources'],

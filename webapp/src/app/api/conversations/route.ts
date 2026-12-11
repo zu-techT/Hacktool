@@ -1,13 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { internalError } from '@/lib/routeErrors'
 import prisma from '@/lib/prisma'
-import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
+import { conversationListScope } from '@/lib/authz/conversationAccess'
+import { CONVERSATION_LIST_LIMIT } from '@/lib/conversationList'
 
-// GET /api/conversations?projectId=X (conversations are scoped to the effective
-// user; the client-supplied userId is ignored as an auth input).
+// GET /api/conversations?projectId=X: the effective user's own conversations (the client-supplied userId
+// is ignored as an auth input) and, with write sharing in force, the others' they may read, each with its
+// `access` view (step 5.8, conversationAccess.ts). `&running=1` answers only the rows with an agent running,
+// in the same shape: the toolbar's 5 s poll, and what mounts the closed chat drawer for a run. `&id=` or
+// `&sessionId=` answers the one row of the list with it, however old: the list answers only its newest
+// CONVERSATION_LIST_LIMIT rows, and a reader looking for an older one asks for it by itself.
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url)
     const projectId = searchParams.get('projectId')
+    const runningOnly = searchParams.get('running') === '1'
+    const id = searchParams.get('id')
+    const sessionId = searchParams.get('sessionId')
 
     if (!projectId) {
       return NextResponse.json(
@@ -16,15 +26,22 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
-    const access = await requireProjectAccess(eff, projectId)
-    if (access instanceof NextResponse) return access
+    const auth = await requirePermission(request, 'agent:chat', { projectId })
+    const scope = await conversationListScope(request, projectId, auth)
+    if (scope instanceof NextResponse) return scope
+
+    // Each narrows the list's own scope, never widens it: the same project, the same rows the person may read.
+    const narrowed: Array<typeof scope.where> = []
+    if (runningOnly) narrowed.push({ agentRunning: true })
+    if (id) narrowed.push({ id })
+    if (sessionId) narrowed.push({ sessionId })
 
     const conversations = await prisma.conversation.findMany({
-      where: { projectId, userId: eff.userId },
+      where: narrowed.length ? { AND: [scope.where, ...narrowed] } : scope.where,
       orderBy: { updatedAt: 'desc' },
+      take: CONVERSATION_LIST_LIMIT,
       select: {
+        ...scope.select,
         id: true,
         sessionId: true,
         title: true,
@@ -35,17 +52,12 @@ export async function GET(request: NextRequest) {
         activeSkillId: true,
         createdAt: true,
         updatedAt: true,
-        _count: { select: { messages: true } },
       },
     })
 
-    return NextResponse.json(conversations)
+    return NextResponse.json(scope.present(conversations))
   } catch (error) {
-    console.error('Failed to fetch conversations:', error)
-    return NextResponse.json(
-      { error: 'Failed to fetch conversations' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to fetch conversations')
   }
 }
 
@@ -62,10 +74,9 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
-    const access = await requireProjectAccess(eff, projectId)
-    if (access instanceof NextResponse) return access
+    const auth = await requirePermission(request, 'agent:chat', { projectId })
+    if (auth instanceof NextResponse) return auth
+    const eff = auth.effective
 
     // Owner is the effective user, never a client-supplied body value.
     const conversation = await prisma.conversation.create({
@@ -74,10 +85,6 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(conversation, { status: 201 })
   } catch (error) {
-    console.error('Failed to create conversation:', error)
-    return NextResponse.json(
-      { error: 'Failed to create conversation' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to create conversation')
   }
 }

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { memo, useState, useEffect, useRef, useCallback } from 'react'
 import {
   Brain,
   Wrench,
@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   XCircle,
   AlertCircle,
+  AlertTriangle,
   ChevronRight,
   GitPullRequest,
   ExternalLink,
@@ -20,8 +21,11 @@ import { DiffBlock as DiffBlockComponent } from './DiffBlock'
 import type { ActivityEntry, DiffBlockPayload, FixPlanPayload, PRCreatedPayload } from '@/lib/cypherfix-types'
 import styles from './ActivityLog.module.css'
 
+// Module-level, so a memoized entry's Markdown sees the same plugin list on every render.
+const REMARK_PLUGINS = [remarkGfm]
+
 interface ActivityLogProps {
-  entries: ActivityEntry[]
+  entries: readonly ActivityEntry[]
   diffBlocks: DiffBlockPayload[]
   onAcceptBlock: (blockId: string) => void
   onRejectBlock: (blockId: string, reason?: string) => void
@@ -91,7 +95,7 @@ export function ActivityLog({ entries, diffBlocks, onAcceptBlock, onRejectBlock 
 
 /* ── Phase separator ─────────────────────────────────── */
 
-function PhaseEntry({ phase, description }: { phase: string; description: string }) {
+const PhaseEntry = memo(function PhaseEntry({ phase, description }: { phase: string; description: string }) {
   const label = description || phase.replace(/_/g, ' ')
   return (
     <div className={styles.phaseEntry}>
@@ -100,11 +104,13 @@ function PhaseEntry({ phase, description }: { phase: string; description: string
       <div className={styles.phaseLine} />
     </div>
   )
-}
+})
 
 /* ── Thinking block ─────────────────────────────────── */
 
-function ThinkingEntry({ text }: { text: string }) {
+// CFX-2: memoized on its text, so a new entry (or a chunk that extends the newest one) parses only
+// the Markdown that changed, not every reasoning entry of the run.
+const ThinkingEntry = memo(function ThinkingEntry({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false)
   const lineCount = text.split('\n').length
   const isLong = lineCount > 3 || text.length > 300
@@ -116,7 +122,7 @@ function ThinkingEntry({ text }: { text: string }) {
         Reasoning
       </div>
       <div className={`${styles.thinkingText} ${expanded ? styles.thinkingTextExpanded : ''}`}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{text}</ReactMarkdown>
       </div>
       {isLong && (
         <button className={styles.thinkingToggle} onClick={() => setExpanded(!expanded)}>
@@ -125,11 +131,11 @@ function ThinkingEntry({ text }: { text: string }) {
       )}
     </div>
   )
-}
+})
 
 /* ── Tool call card ─────────────────────────────────── */
 
-function ToolEntry({
+const ToolEntry = memo(function ToolEntry({
   name,
   args,
   status,
@@ -176,7 +182,7 @@ function ToolEntry({
       )}
     </div>
   )
-}
+})
 
 function summarizeToolArgs(name: string, args: Record<string, unknown>): string {
   if (name === 'github_read' || name === 'github_edit' || name === 'github_write') {
@@ -206,7 +212,7 @@ function summarizeToolArgs(name: string, args: Record<string, unknown>): string 
 
 /* ── Diff block (wraps existing DiffBlock component) ── */
 
-function DiffBlockEntry({
+const DiffBlockEntry = memo(function DiffBlockEntry({
   block,
   diffBlocks,
   onAccept,
@@ -232,11 +238,11 @@ function DiffBlockEntry({
       />
     </div>
   )
-}
+})
 
 /* ── Fix plan card ─────────────────────────────────── */
 
-function PlanEntry({ plan }: { plan: FixPlanPayload }) {
+const PlanEntry = memo(function PlanEntry({ plan }: { plan: FixPlanPayload }) {
   const [expanded, setExpanded] = useState(true)
 
   return (
@@ -265,7 +271,7 @@ function PlanEntry({ plan }: { plan: FixPlanPayload }) {
       )}
     </div>
   )
-}
+})
 
 /* ── PR created card ─────────────────────────────────── */
 
@@ -305,10 +311,14 @@ function ErrorEntry({ message }: { message: string }) {
 
 /* ── Complete entry ─────────────────────────────────── */
 
+/** The endings of a run that finished; `incomplete` (nothing pushed) and `error` are not one. */
+const FINISHED_STATUSES = new Set(['completed', 'pr_created', 'no_fix'])
+
 function CompleteEntry({ status }: { status: string }) {
+  const finished = FINISHED_STATUSES.has(status)
   return (
-    <div className={styles.completeEntry}>
-      <CheckCircle2 size={14} />
+    <div className={finished ? styles.completeEntry : styles.unfinishedEntry}>
+      {finished ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} aria-label="not finished" />}
       CodeFix {status === 'completed' ? 'completed successfully' : status}
     </div>
   )

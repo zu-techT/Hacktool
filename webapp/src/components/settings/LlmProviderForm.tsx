@@ -1,14 +1,18 @@
 'use client'
 
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { Loader2, CheckCircle, XCircle, Plus, Trash2, Eye, EyeOff, ExternalLink, AlertTriangle, RefreshCw } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
 import { useToast } from '@/components/ui'
+import { StepUpModal } from '@/components/auth/StepUpModal'
 import { useAgentHealth } from '@/hooks/useAgentHealth'
 import { useDirtyState } from '@/hooks/useDirtyState'
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard'
-import { PROVIDER_TYPES, OPENAI_COMPAT_PRESETS } from '@/lib/llmProviderPresets'
+import { invalidateProviderReads } from '@/hooks/useLlmProviders'
+import { PROVIDER_TYPES, OPENAI_COMPAT_PRESETS, NON_CHAT_PROVIDER_TYPES, JEV_MODEL, JEV_BACKENDS, isJevProvider } from '@/lib/llmProviderPresets'
 import type { ProviderType } from '@/lib/llmProviderPresets'
 import { REASONING_EFFORTS } from '@/lib/llmReasoning'
+import { fetchJson, readApiError, toApiError, type ApiError } from '@/lib/apiError'
 import type { ReasoningEffort } from '@/lib/llmReasoning'
 import styles from './Settings.module.css'
 
@@ -20,6 +24,17 @@ interface LlmProviderFormProps {
   onCancel: () => void
   /** Reports unsaved-changes state to the parent (drives the tab-switch guard). */
   onDirtyChange?: (dirty: boolean) => void
+  /**
+   * Opens a new provider of this type with no type picker. Non-chat types
+   * (Jev) are only reachable this way: the generic picker never lists them.
+   */
+  lockedType?: 'jev' | 'jev_openrouter'
+  /**
+   * Rendered inside another panel (the project form's AI panel): no frame, no
+   * title, no Cancel, and the pinned-model block shortened to a hint, because the
+   * host panel already says what this is.
+   */
+  embedded?: boolean
 }
 
 export interface ProviderData {
@@ -44,6 +59,17 @@ export interface ProviderData {
 
 type BedrockAuthMethod = 'iam' | 'bearer'
 
+/** The secret field a save or test was refused for: its endpoint changed (HD-24). */
+interface Reentry { field: string; message: string }
+
+/** The refusal's field for a kept Extra Headers value: `defaultHeaders.<name>`. */
+const HEADER_FIELD = 'defaultHeaders.'
+
+function reentryOf(err: ApiError): Reentry | null {
+  const field = err.body?.field
+  return err.code === 'secret_reentry_required' && typeof field === 'string' ? { field, message: err.reason } : null
+}
+
 const EMPTY_PROVIDER: ProviderData = {
   providerType: '',
   name: '',
@@ -63,11 +89,15 @@ const EMPTY_PROVIDER: ProviderData = {
   awsBearerToken: '',
 }
 
-export function LlmProviderForm({ userId, provider, existingProviderTypes = [], onSave, onCancel, onDirtyChange }: LlmProviderFormProps) {
+export function LlmProviderForm({ userId, provider, existingProviderTypes = [], onSave, onCancel, onDirtyChange, lockedType, embedded = false }: LlmProviderFormProps) {
   const isEditing = !!provider?.id
   const toast = useToast()
+  const queryClient = useQueryClient()
   const [form, setForm] = useState<ProviderData>(() => ({
     ...EMPTY_PROVIDER,
+    ...(lockedType && !provider
+      ? { providerType: lockedType, name: JEV_BACKENDS[lockedType].name, modelIdentifier: JEV_BACKENDS[lockedType].modelIdentifier }
+      : {}),
     ...(provider || {}),
     defaultHeaders: provider?.defaultHeaders || {},
     reasoningEnabled: provider?.reasoningEnabled ?? false,
@@ -101,10 +131,32 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
   const [bedrockAuth, setBedrockAuth] = useState<BedrockAuthMethod>(
     () => (form.awsBearerToken ? 'bearer' : 'iam'),
   )
+  // A changed base URL or type with a kept (masked) key is refused by the server:
+  // the message goes under that key's input, which takes the focus. A kept header value
+  // (`defaultHeaders.<name>`) goes under Extra Headers, with the header named and its
+  // value field focused, so adding it again replaces the masked one.
+  const [reentry, setReentry] = useState<Reentry | null>(null)
+  const secretInputs = useRef<Record<string, HTMLInputElement | null>>({})
+  const secretRef = (field: string) => (el: HTMLInputElement | null) => { secretInputs.current[field] = el }
+  const headerValueInput = useRef<HTMLInputElement | null>(null)
+  const reentryHeader = reentry?.field.startsWith(HEADER_FIELD) ? reentry.field.slice(HEADER_FIELD.length) : null
+  useEffect(() => {
+    if (!reentry) return
+    if (reentry.field.startsWith(HEADER_FIELD)) headerValueInput.current?.focus()
+    else secretInputs.current[reentry.field]?.focus()
+  }, [reentry])
+  const showReentry = useCallback((r: Reentry | null) => {
+    setReentry(r)
+    if (r?.field.startsWith(HEADER_FIELD)) setHeaderKey(r.field.slice(HEADER_FIELD.length))
+  }, [])
+  const reentryHint = (field: string) => reentry?.field === field && (
+    <span className="formHint" role="alert" style={{ color: 'var(--text-error)' }}>{reentry.message}</span>
+  )
 
   const updateForm = useCallback(<K extends keyof ProviderData>(field: K, value: ProviderData[K]) => {
     setForm(prev => ({ ...prev, [field]: value }))
     setTestResult(null)
+    setReentry(prev => (prev?.field === field ? null : prev))
   }, [])
 
   const selectType = useCallback((type: ProviderType) => {
@@ -120,13 +172,15 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
   }, [])
 
   const addHeader = useCallback(() => {
-    if (headerKey.trim()) {
+    const key = headerKey.trim()
+    if (key) {
       setForm(prev => ({
         ...prev,
-        defaultHeaders: { ...prev.defaultHeaders, [headerKey.trim()]: headerValue },
+        defaultHeaders: { ...prev.defaultHeaders, [key]: headerValue },
       }))
       setHeaderKey('')
       setHeaderValue('')
+      setReentry(prev => (prev?.field === HEADER_FIELD + key ? null : prev))
     }
   }, [headerKey, headerValue])
 
@@ -136,63 +190,97 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
       delete headers[key]
       return { ...prev, defaultHeaders: headers }
     })
+    setReentry(prev => (prev?.field === HEADER_FIELD + key ? null : prev))
   }, [])
+
+  // A Jev row carries only its backend, name and key: the server pins the model and
+  // refuses any base URL or header, so none is sent.
+  const requestBody = useCallback(
+    () => isJevProvider(form)
+      ? { providerType: form.providerType, name: form.name, apiKey: form.apiKey }
+      : form,
+    [form],
+  )
 
   const handleTest = useCallback(async () => {
     setTesting(true)
     setTestResult(null)
     try {
       const providerId = provider?.id || 'unsaved'
-      const resp = await fetch(`/api/users/${userId}/llm-providers/${providerId}/test`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
-      })
-      const result = await resp.json()
+      const result = await fetchJson<{ success?: boolean; response_text?: string; error?: string }>(
+        `/api/users/${userId}/llm-providers/${providerId}/test`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(requestBody()),
+        },
+        'The provider test failed',
+      )
       setTestResult({
-        success: result.success,
+        success: result.success === true,
         text: result.response_text,
-        error: result.error,
+        error: result.error || (result.success === true ? undefined : 'The provider test failed'),
       })
     } catch (err) {
-      setTestResult({ success: false, error: String(err) })
+      const apiErr = toApiError(err, 'The provider test failed')
+      setTestResult({ success: false, error: apiErr.message })
+      showReentry(reentryOf(apiErr))
     } finally {
       setTesting(false)
     }
-  }, [userId, provider?.id, form])
+  }, [userId, provider?.id, requestBody, showReentry])
+
+  const [stepUpOpen, setStepUpOpen] = useState(false)
+  const sendSave = useCallback((stepUpPassword?: string) => fetch(
+    isEditing ? `/api/users/${userId}/llm-providers/${provider!.id}` : `/api/users/${userId}/llm-providers`,
+    {
+      method: isEditing ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(stepUpPassword ? { ...requestBody(), stepUpPassword } : requestBody()),
+    },
+  ), [isEditing, userId, provider, requestBody])
+  const saved = useCallback(() => {
+    toast.success(isEditing ? 'Provider updated' : 'Provider added')
+    setBaseline(form)
+    // Every list and picker reading this account's providers or models, on any screen.
+    void invalidateProviderReads(queryClient, userId)
+    onSave()
+  }, [isEditing, form, onSave, setBaseline, queryClient, userId])
 
   const handleSave = useCallback(async () => {
     setSaving(true)
     try {
-      const url = isEditing
-        ? `/api/users/${userId}/llm-providers/${provider!.id}`
-        : `/api/users/${userId}/llm-providers`
-      const method = isEditing ? 'PUT' : 'POST'
-
-      const resp = await fetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
-      })
-
+      const resp = await sendSave()
       if (!resp.ok) {
-        const err = await resp.json().catch(() => null)
-        throw new Error(err?.error || `Failed to save provider (HTTP ${resp.status})`)
+        const apiErr = await readApiError(resp, 'Failed to save provider')
+        // A new base URL or type asks for the signed-in person's password (ID-25): the
+        // dialog sends it with the same save.
+        if (apiErr.code === 'step_up_required') {
+          setStepUpOpen(true)
+          return
+        }
+        throw apiErr
       }
-
-      toast.success(isEditing ? 'Provider updated' : 'Provider added')
-      setBaseline(form)
-      onSave()
+      saved()
     } catch (err) {
       console.error('Failed to save provider:', err)
       // Show what the server actually said. The blanket message hid the real
       // cause of issue #173 (a write against a user id that no longer exists)
       // behind an unactionable "Failed to save provider".
-      toast.error(err instanceof Error && err.message ? err.message : 'Failed to save provider')
+      const apiErr = toApiError(err, 'Failed to save provider')
+      toast.error(apiErr.message)
+      showReentry(reentryOf(apiErr))
     } finally {
       setSaving(false)
     }
-  }, [isEditing, userId, provider, form, onSave, setBaseline])
+  }, [sendSave, saved, showReentry])
+
+  const confirmStepUp = useCallback(async (password: string) => {
+    const resp = await sendSave(password)
+    // Thrown, the dialog stays open and shows why (a wrong password, a lockout).
+    if (!resp.ok) throw await readApiError(resp, 'Failed to save provider')
+    saved()
+  }, [sendSave, saved])
 
   // Step 1: Choose provider type
   if (step === 'type') {
@@ -200,10 +288,10 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
       <div className={styles.formSection}>
         <h3 className={styles.formTitle}>Choose Provider Type</h3>
         <div className={styles.providerTypeGrid}>
-          {PROVIDER_TYPES.map(pt => {
+          {PROVIDER_TYPES.filter(pt => !NON_CHAT_PROVIDER_TYPES.has(pt.id)).map(pt => {
             const alreadyAdded = pt.id !== 'openai_compatible' && existingProviderTypes.includes(pt.id)
             return (
-              <button
+              <button type="button"
                 key={pt.id}
                 className={styles.providerTypeCard}
                 onClick={() => selectType(pt.id)}
@@ -223,7 +311,7 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
           })}
         </div>
         <div className={styles.formActions}>
-          <button className="secondaryButton" onClick={() => guardedNavigate(onCancel)}>Cancel</button>
+          <button type="button" className="secondaryButton" onClick={() => guardedNavigate(onCancel)}>Cancel</button>
         </div>
       </div>
     )
@@ -235,18 +323,43 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
   const isKeyBased = ['openai', 'anthropic', 'openrouter', 'deepseek', 'gemini', 'glm', 'kimi', 'qwen', 'xai', 'mistral'].includes(ptype)
   const isBedrock = ptype === 'bedrock'
   const isCompat = ptype === 'openai_compatible'
+  const isJev = isJevProvider(form)
   const apiKeyUrl = providerDef?.apiKeyUrl
   const apiKeyLinkLabel = isBedrock ? 'Get AWS credentials' : 'Get API key'
+  const saveButton = (
+    <button type="button"
+      className="primaryButton"
+      onClick={handleSave}
+      disabled={
+        saving ||
+        !isDirty ||
+        !form.name.trim() ||
+        (!isCompat && !form.apiKey && !isBedrock) ||
+        (isBedrock && bedrockAuth === 'iam' && (!form.awsAccessKeyId || !form.awsSecretKey)) ||
+        (isBedrock && bedrockAuth === 'bearer' && !form.awsBearerToken) ||
+        (isCompat && (!form.baseUrl || !form.modelIdentifier))
+      }
+    >
+      {saving ? <Loader2 size={14} className={styles.spin} /> : null}
+      {embedded ? 'Save token' : `${isEditing ? 'Update' : 'Save'} Provider`}
+    </button>
+  )
   return (
-    <div className={styles.formSection}>
-      <div className={styles.formHeader}>
-        <h3 className={styles.formTitle}>
-          {isEditing ? 'Edit' : 'Add'} {providerDef?.name || ptype} Provider
-        </h3>
-        {!isEditing && (
-          <button className="textButton" onClick={() => setStep('type')}>Change type</button>
-        )}
-      </div>
+    <div className={embedded ? styles.formEmbedded : styles.formSection}>
+      {!embedded && (
+        <div className={`${styles.formHeader} ${styles.stickyHeader}`}>
+          <h3 className={styles.formTitle}>
+            {isEditing ? 'Edit' : 'Add'} {providerDef?.name || ptype} Provider
+          </h3>
+          <div className={styles.sectionHeaderActions}>
+            {!isEditing && !lockedType && (
+              <button type="button" className="textButton" onClick={() => setStep('type')}>Change type</button>
+            )}
+            <button type="button" className="secondaryButton" onClick={() => guardedNavigate(onCancel)}>Cancel</button>
+            {saveButton}
+          </div>
+        </div>
+      )}
       {apiKeyUrl && (
         <a
           href={apiKeyUrl}
@@ -258,28 +371,49 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
         </a>
       )}
 
-      {/* Name */}
-      <div className="formGroup">
-        <label className="formLabel formLabelRequired">Display Name</label>
-        <input
-          className="textInput"
-          value={form.name}
-          onChange={e => updateForm('name', e.target.value)}
-          placeholder="e.g., My OpenAI Key"
-        />
-      </div>
+      {isJev && (
+        <div className="formGroup">
+          <label className="formLabel" htmlFor="jev-backend">Jev backend</label>
+          <select id="jev-backend" className="select" value={ptype} disabled={isEditing}
+            onChange={e => {
+              const type = e.target.value as 'jev' | 'jev_openrouter'
+              setForm(prev => ({ ...prev, providerType: type, apiKey: '', modelIdentifier: JEV_BACKENDS[type].modelIdentifier }))
+              setTestResult(null)
+            }}>
+            {Object.entries(JEV_BACKENDS).map(([type, backend]) => <option key={type} value={type}>{backend.name}</option>)}
+          </select>
+          <span className="formHint">The backend is locked after saving. Create a separate named entry to use another backend.</span>
+        </div>
+      )}
+      {(
+        <div className="formGroup">
+          <label className="formLabel formLabelRequired">Display Name</label>
+          <input
+            className="textInput"
+            value={form.name}
+            onChange={e => updateForm('name', e.target.value)}
+            onKeyDown={e => { if (embedded && e.key === 'Enter') e.preventDefault() }}
+            aria-label="Display Name"
+            placeholder={isJev ? "e.g., Recon Jev production" : "e.g., My OpenAI Key"}
+          />
+        </div>
+      )}
 
       {/* Key-based providers: just API key */}
-      {isKeyBased && (
+      {(isKeyBased || isJev) && (
         <div className="formGroup">
           <label className="formLabel formLabelRequired">API Key</label>
           <div className={styles.secretInputWrapper}>
             <input
+              ref={secretRef('apiKey')}
               className="textInput"
               type={showApiKey ? 'text' : 'password'}
               value={form.apiKey}
               onChange={e => updateForm('apiKey', e.target.value)}
-              placeholder="sk-..."
+              // Inside the project form, Enter would submit the whole project.
+              onKeyDown={e => { if (e.key === 'Enter') e.preventDefault() }}
+              aria-label={isJev ? `${ptype === 'jev_openrouter' ? 'OpenRouter' : 'TypeSafe'} Jev API key` : 'API key'}
+              placeholder={ptype === 'jev' ? 'apikey_...' : 'sk-...'}
             />
             <button
               className={styles.secretToggle}
@@ -289,6 +423,17 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
               {showApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
             </button>
           </div>
+          {reentryHint('apiKey')}
+        </div>
+      )}
+
+      {isJev && !embedded && (
+        <div className="formGroup">
+          <label className="formLabel">Model</label>
+          <div className={styles.readonlyValue} data-testid="jev-model">{JEV_BACKENDS[ptype as 'jev' | 'jev_openrouter'].modelIdentifier}</div>
+          <span className="formHint">
+            Pinned: the recon AI hooks are calibrated against this version.
+          </span>
         </div>
       )}
 
@@ -344,20 +489,24 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
               <div className="formGroup">
                 <label className="formLabel formLabelRequired">AWS Access Key ID</label>
                 <input
+                  ref={secretRef('awsAccessKeyId')}
                   className="textInput"
                   type="password"
                   value={form.awsAccessKeyId}
                   onChange={e => updateForm('awsAccessKeyId', e.target.value)}
                 />
+                {reentryHint('awsAccessKeyId')}
               </div>
               <div className="formGroup">
                 <label className="formLabel formLabelRequired">AWS Secret Access Key</label>
                 <input
+                  ref={secretRef('awsSecretKey')}
                   className="textInput"
                   type="password"
                   value={form.awsSecretKey}
                   onChange={e => updateForm('awsSecretKey', e.target.value)}
                 />
+                {reentryHint('awsSecretKey')}
               </div>
             </>
           )}
@@ -365,12 +514,14 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
             <div className="formGroup">
               <label className="formLabel formLabelRequired">Bedrock API Key</label>
               <input
+                ref={secretRef('awsBearerToken')}
                 className="textInput"
                 type="password"
                 value={form.awsBearerToken}
                 onChange={e => updateForm('awsBearerToken', e.target.value)}
                 placeholder="bedrock-api-key-..."
               />
+              {reentryHint('awsBearerToken')}
               <span className="formHint">Generate in AWS Bedrock console: API keys -&gt; Long-term API keys.</span>
             </div>
           )}
@@ -421,13 +572,17 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
           <div className="formGroup">
             <label className="formLabel">API Key</label>
             <input
+              ref={secretRef('apiKey')}
               className="textInput"
               type="password"
               value={form.apiKey}
               onChange={e => updateForm('apiKey', e.target.value)}
               placeholder="Optional (leave empty for Ollama)"
+              aria-label="API key"
             />
-            <span className="formHint">Leave empty for local servers that don&apos;t require auth</span>
+            {reentryHint('apiKey') || (
+              <span className="formHint">Leave empty for local servers that don&apos;t require auth</span>
+            )}
           </div>
 
           <div className={styles.reasoningControl}>
@@ -466,7 +621,7 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
               <div key={k} className={styles.headerRow}>
                 <code className={styles.headerKey}>{k}</code>
                 <code className={styles.headerValue}>{v}</code>
-                <button className={styles.headerRemove} onClick={() => removeHeader(k)}>
+                <button type="button" className={styles.headerRemove} onClick={() => removeHeader(k)}>
                   <Trash2 size={12} />
                 </button>
               </div>
@@ -480,16 +635,20 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
                 style={{ flex: 1 }}
               />
               <input
+                ref={headerValueInput}
                 className="textInput"
                 value={headerValue}
                 onChange={e => setHeaderValue(e.target.value)}
                 placeholder="Value"
                 style={{ flex: 1 }}
               />
-              <button className="secondaryButton" onClick={addHeader} disabled={!headerKey.trim()}>
+              <button type="button" className="secondaryButton" onClick={addHeader} disabled={!headerKey.trim()}>
                 <Plus size={12} />
               </button>
             </div>
+            {reentryHeader !== null && (
+              <span className="formHint" role="alert" style={{ color: 'var(--text-error)' }}>{reentry?.message}</span>
+            )}
           </div>
 
           {/* Advanced params */}
@@ -541,6 +700,7 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
         </>
       )}
 
+      {isJev && <p className="formHint">Free key/model metadata check only. It does not prove billed Jev decision access or available credit.</p>}
       {/* Test connection */}
       {agentHealth.status === 'offline' && (
         <div className={styles.agentOfflineBanner} role="status">
@@ -555,7 +715,7 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
         </div>
       )}
       <div className={styles.testSection}>
-        <button
+        <button type="button"
           className="secondaryButton"
           onClick={handleTest}
           // Never gate on 'unknown': a slow probe must not block a working setup.
@@ -565,8 +725,9 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
             : undefined}
         >
           {testing ? <Loader2 size={14} className={styles.spin} /> : null}
-          {testing ? 'Testing...' : 'Test Connection'}
+          {testing ? 'Testing...' : isJev ? 'Check key (free)' : 'Test Connection'}
         </button>
+        {embedded && saveButton}
         {testResult && (
           <div className={`${styles.testResult} ${testResult.success ? styles.testSuccess : styles.testError}`}>
             {testResult.success ? <CheckCircle size={14} /> : <XCircle size={14} />}
@@ -574,27 +735,16 @@ export function LlmProviderForm({ userId, provider, existingProviderTypes = [], 
           </div>
         )}
       </div>
-
-      {/* Actions */}
-      <div className={styles.formActions}>
-        <button className="secondaryButton" onClick={() => guardedNavigate(onCancel)}>Cancel</button>
-        <button
-          className="primaryButton"
-          onClick={handleSave}
-          disabled={
-            saving ||
-            !isDirty ||
-            !form.name ||
-            (!isCompat && !form.apiKey && !isBedrock) ||
-            (isBedrock && bedrockAuth === 'iam' && (!form.awsAccessKeyId || !form.awsSecretKey)) ||
-            (isBedrock && bedrockAuth === 'bearer' && !form.awsBearerToken) ||
-            (isCompat && (!form.baseUrl || !form.modelIdentifier))
-          }
-        >
-          {saving ? <Loader2 size={14} className={styles.spin} /> : null}
-          {isEditing ? 'Update' : 'Save'} Provider
-        </button>
-      </div>
+      {stepUpOpen && (
+        <StepUpModal
+          isOpen
+          title="Confirm the new endpoint"
+          message="This provider's key, headers and your prompts will go to a new address. Enter your password to save the change."
+          confirmLabel="Save"
+          onConfirm={confirmStepUp}
+          onClose={() => setStepUpOpen(false)}
+        />
+      )}
     </div>
   )
 }

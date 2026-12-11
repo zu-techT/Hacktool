@@ -1,18 +1,19 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import Link from 'next/link'
 import {
   Building2, ChevronDown, FileText, Github, Loader2, PackageSearch, Trash2, Upload,
 } from 'lucide-react'
 import { WikiInfoButton } from '@/components/ui'
 import type { Project } from '@prisma/client'
 import styles from '../ProjectForm.module.css'
-import { SETTINGS_KEYS_HREF } from '@/lib/settingsLinks'
 import { CredentialShortcut } from '@/components/settings/CredentialShortcut'
 import { useCredentialKeys } from '@/hooks/useCredentialKeys'
 import { isValidGitRef, parseGithubRepo } from '@/lib/validation/supplyChainInput'
 import { GITHUB_DOT_COM, hostHint, parseOwnerTarget } from '@/lib/github/ownerTarget'
+import { RegistryFields } from '../RegistryFields'
+import { announceProjectWrite } from '@/lib/projectVersion'
+import { readApiError, toApiError } from '@/lib/apiError'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -86,6 +87,10 @@ export function SupplyChainScanSection({
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  // A failed listing says so where the file would be: "No file uploaded yet"
+  // would invite an upload over a file that is there, and a stale name would
+  // pass for the current input.
+  const [listError, setListError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const keys = useCredentialKeys()
 
@@ -103,12 +108,12 @@ export function SupplyChainScanSection({
     setLoading(true)
     try {
       const res = await fetch(`/api/supply-chain/${projectId}/upload`)
-      if (res.ok) {
-        const body = await res.json()
-        setFile((body.files || [])[0] || null)
-      }
-    } catch {
-      setError('Could not list the uploaded file')
+      if (!res.ok) throw await readApiError(res, 'Could not list the uploaded file')
+      const body = await res.json()
+      setFile((body.files || [])[0] || null)
+      setListError(null)
+    } catch (e) {
+      setListError(toApiError(e, 'Could not list the uploaded file').message)
     } finally {
       setLoading(false)
     }
@@ -129,18 +134,19 @@ export function SupplyChainScanSection({
       const form = new FormData()
       form.append('file', picked)
       const res = await fetch(`/api/supply-chain/${projectId}/upload`, { method: 'POST', body: form })
-      const body = await res.json().catch(() => ({}))
       if (!res.ok) {
-        setError(body.error || 'Upload failed')
+        setError((await readApiError(res, 'Upload failed')).message)
         return
       }
+      const body = await res.json().catch(() => ({}))
       // The upload route already recorded this as the scan input. Mirroring it
       // into the form is not cosmetic: saving the form afterwards would write
       // back the stale name it was loaded with and un-point the scan.
       setField(updateField, 'supplyChainSbomFile', body.filename ?? '')
+      announceProjectWrite(projectId, body.projectUpdatedAt)
       await loadFiles()
-    } catch {
-      setError('Upload failed')
+    } catch (err) {
+      setError(toApiError(err, 'Upload failed').message)
     } finally {
       setBusy(false)
     }
@@ -149,14 +155,23 @@ export function SupplyChainScanSection({
   const removeFile = async () => {
     if (!file || !projectId) return
     setBusy(true)
+    setError(null)
     try {
-      await fetch(
+      const res = await fetch(
         `/api/supply-chain/${projectId}/upload?filename=${encodeURIComponent(file.name)}`,
         { method: 'DELETE' })
+      // A failed delete leaves the file (and the project's pointer to it) in
+      // place, so the field must keep naming it.
+      if (!res.ok) {
+        setError((await readApiError(res, 'Could not remove the file')).message)
+        await loadFiles()
+        return
+      }
+      announceProjectWrite(projectId, (await res.json().catch(() => ({}))).projectUpdatedAt)
       setField(updateField, 'supplyChainSbomFile', '')
       await loadFiles()
-    } catch {
-      setError('Could not remove the file')
+    } catch (e) {
+      setError(toApiError(e, 'Could not remove the file').message)
     } finally {
       setBusy(false)
     }
@@ -169,7 +184,7 @@ export function SupplyChainScanSection({
   return (
     // id: scroll target for the Other Scans card's settings link. Keep it in
     // sync with PROJECT_SECTION_ANCHORS in lib/projectSettingsLinks.ts.
-    <div className={styles.section} id="supply-chain-scanner">
+    <div className={`${styles.section} ${styles.formSkin}`} id="supply-chain-scanner">
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <PackageSearch size={16} />
@@ -258,6 +273,8 @@ export function SupplyChainScanSection({
 
                     {loading ? (
                       <span className={styles.fieldHint}>Loading current input...</span>
+                    ) : listError ? (
+                      <span className={styles.fieldHintWarning} role="alert">{listError}</span>
                     ) : file ? (
                       <div className={styles.activeFile}>
                         <FileText size={13} />
@@ -265,8 +282,7 @@ export function SupplyChainScanSection({
                         <span>({formatSize(file.size)})</span>
                         <button
                           type="button"
-                          className={styles.inputSourceOption}
-                          style={{ flex: '0 0 auto', padding: '4px 8px' }}
+                          className={styles.removeButton}
                           disabled={busy}
                           onClick={() => void removeFile()}
                           aria-label={`Remove ${file.name}`}
@@ -282,11 +298,7 @@ export function SupplyChainScanSection({
                   <p className={styles.fieldHint}>
                     CycloneDX / SPDX SBOMs and lockfiles (package-lock.json, yarn.lock, poetry.lock,
                     go.sum, Gemfile.lock, ...). Max 10 MB. Uploading is immediate and a new upload
-                    replaces the current file. No API key is needed for an upload; keys and tokens
-                    live in{' '}
-                    <Link href={SETTINGS_KEYS_HREF} style={{ color: 'var(--accent-primary)', fontWeight: 500 }}>
-                      Global Settings
-                    </Link>.
+                    replaces the current file. No API key is needed for an upload.
                   </p>
                 </>
               )
@@ -318,14 +330,11 @@ export function SupplyChainScanSection({
                   </p>
                 </div>
                 <p className={styles.fieldHint}>
-                  What you type decides which credential is used, both set in{' '}
-                  <Link href={SETTINGS_KEYS_HREF} style={{ color: 'var(--accent-primary)', fontWeight: 500 }}>
-                    Global Settings
-                  </Link>:
+                  What you type decides which credential is used, both set under Credentials below:
                 </p>
                 <ul className={styles.inputHintList}>
                   <li>
-                    An org name or a github.com URL uses the GitHub Access Token. Public repos
+                    An org name or a github.com URL uses the Supply Chain GitHub Token. Public repos
                     don&apos;t need it; private repos do, and it lifts the anonymous rate limit.
                   </li>
                   <li>
@@ -345,46 +354,45 @@ export function SupplyChainScanSection({
               </>
             ) : (
               <>
-                <div className={styles.fieldGroup}>
-                  <label className={styles.fieldLabel} htmlFor="sc-repo-url">Repository</label>
-                  <input
-                    id="sc-repo-url"
-                    type="text"
-                    className="textInput"
-                    placeholder="owner/repo or https://github.com/owner/repo"
-                    value={repoUrl}
-                    onChange={(e) => setField(updateField, 'supplyChainRepoUrl', e.target.value)}
-                  />
-                  {repoInvalid && (
-                    <span className={styles.fieldHintWarning}>
-                      Must be a repository as owner/repo, or its https URL on github.com or a GitHub
-                      Enterprise host you configured in Global Settings.
-                    </span>
-                  )}
-                </div>
-                <div className={styles.fieldGroup}>
-                  <label className={styles.fieldLabel} htmlFor="sc-repo-ref">Branch / tag</label>
-                  <input
-                    id="sc-repo-ref"
-                    type="text"
-                    className="textInput"
-                    placeholder="default branch"
-                    value={repoRef}
-                    onChange={(e) => setField(updateField, 'supplyChainRepoRef', e.target.value)}
-                  />
-                  {refInvalid && (
-                    <span className={styles.fieldHintWarning}>
-                      Branch/tag contains characters git does not allow.
-                    </span>
-                  )}
+                <div className={styles.fieldRow}>
+                  <div className={styles.fieldGroup}>
+                    <label className={styles.fieldLabel} htmlFor="sc-repo-url">Repository</label>
+                    <input
+                      id="sc-repo-url"
+                      type="text"
+                      className="textInput"
+                      placeholder="owner/repo or https://github.com/owner/repo"
+                      value={repoUrl}
+                      onChange={(e) => setField(updateField, 'supplyChainRepoUrl', e.target.value)}
+                    />
+                    {repoInvalid && (
+                      <span className={styles.fieldHintWarning}>
+                        Must be a repository as owner/repo, or its https URL on github.com or a GitHub
+                        Enterprise host set as the GitHub Enterprise Host under Credentials below.
+                      </span>
+                    )}
+                  </div>
+                  <div className={styles.fieldGroup}>
+                    <label className={styles.fieldLabel} htmlFor="sc-repo-ref">Branch / tag</label>
+                    <input
+                      id="sc-repo-ref"
+                      type="text"
+                      className="textInput"
+                      placeholder="default branch"
+                      value={repoRef}
+                      onChange={(e) => setField(updateField, 'supplyChainRepoRef', e.target.value)}
+                    />
+                    {refInvalid && (
+                      <span className={styles.fieldHintWarning}>
+                        Branch/tag contains characters git does not allow.
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <p className={styles.fieldHint}>
                   The repository is cloned shallowly inside the scan sandbox and its lockfiles are
-                  audited. Public repos clone anonymously; private ones use the GitHub Access Token
-                  from{' '}
-                  <Link href={SETTINGS_KEYS_HREF} style={{ color: 'var(--accent-primary)', fontWeight: 500 }}>
-                    Global Settings
-                  </Link>.
+                  audited. Public repos clone anonymously; private ones use the Supply Chain GitHub
+                  Token, set under Credentials below.
                 </p>
               </>
             )}
@@ -410,6 +418,14 @@ export function SupplyChainScanSection({
               </div>
             </>
           )}
+
+          <RegistryFields
+            keys={['supplyChainDeepAnalysisEnabled', 'supplyChainEcosystems', 'supplyChainOrgDeepAnalysisEnabled', 'supplyChainOrgIncludeArchived', 'supplyChainOrgIncludeForks', 'supplyChainOrgMaxRepos', 'supplyChainOrgRef', 'supplyChainRepoScope']}
+            data={data}
+            updateField={updateField}
+            title="Advanced"
+            description="Settings this tool accepts that have no dedicated control. Bounds, options and descriptions come from the settings registry, so they are the same ones the API enforces."
+          />
         </div>
       )}
     </div>

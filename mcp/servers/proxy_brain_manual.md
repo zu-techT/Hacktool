@@ -39,21 +39,34 @@ DECODE / CRYPTO (pure, no traffic):
   `.forge(alg_none=True | secret="s" | claims={...}) -> str` (HS256 / alg:none).
 
 ACTIVE (LIVE TRAFFIC — see LIMITS below):
-- `redamon.replay(id, mutate=None) -> Response` — resend a captured request with
-  fields changed. mutate keys: method, path, query, param:{k:v}, headers:{k:v},
-  dropHeaders:[..], cookie, body. **host/scheme/port are PINNED to the origin and
-  CANNOT be changed** — a replay can only ever hit the origin host.
-- `redamon.batch(id, mutations, parallel=False) -> [Response]` — replay once per
-  mutation. `parallel=True` fires them CONCURRENTLY (real race window).
-- `redamon.fuzz(id, insertion_point, payloads) -> [Response]` — iterate payloads
-  over ONE query-param name; one Response per payload (server caps the count).
-  (For header/body/path/cookie fuzzing, loop `replay` yourself.)
-- `redamon.browser(id) -> Browser` — a real chromium PINNED to the host of txn
+- `redamon.replay(id, mutate=None, anonymous=False) -> Response` — resend a captured
+  request with fields changed. mutate keys: method, path, query, param:{k:v},
+  headers:{k:v}, dropHeaders:[..], cookie, body. **host/scheme/port are PINNED to the
+  origin and CANNOT be changed** — a replay can only ever hit the origin host.
+  AUTHENTICATED IDENTITY: if the project has an auth profile and the origin host
+  is in scope, the profile's session (cookie/bearer/headers) is attached
+  automatically UNDER the origin request's own headers and your `mutate`. So a
+  plain `replay` already carries the logged-in identity, while an explicit
+  `mutate` (a different `cookie`, or a swapped `headers`) still wins.
+  `anonymous=True` sends it with NO credential at all: no profile, and the origin's
+  Cookie, Authorization, Proxy-Authorization and every header the profile sets
+  (custom API-key headers included) are removed. Use it for every "does this work
+  logged out?" check; `dropHeaders` only removes the names you remember.
+  Every Response carries `.identity` ("anonymous" or "session").
+- `redamon.batch(id, mutations, parallel=False, anonymous=False) -> [Response]` —
+  replay once per mutation. `parallel=True` fires them CONCURRENTLY (real race window).
+- `redamon.fuzz(id, insertion_point, payloads, anonymous=False) -> [Response]` —
+  iterate payloads over ONE query-param name; one Response per payload (server caps
+  the count). (For header/body/path/cookie fuzzing, loop `replay` yourself.)
+- `redamon.browser(id, anonymous=False) -> Browser` — a real chromium PINNED to the host of txn
   `id`, for signals that only exist AFTER JavaScript runs (DOM XSS, SPA routes,
   JS-minted CSRF). Drive it: `.goto(path)` `.click(sel)` `.fill(sel,val)`
   `.submit(sel)` `.eval(js)` (budgeted actions); read `.dom()` `.text(sel)`
   `.alerts()` `.console()` `.url()` (free — the oracle). Always `.close()`.
   Read `manual("browser")` first. Do NOT drive it from a parallel `batch`.
+  AUTHENTICATED IDENTITY: if the project has an auth profile and the pinned host
+  is in scope, the browser context loads logged-in automatically (the session is
+  attached server-side; you never see it). So `.goto()` lands on post-login pages.
 
 RESULT:
 - `redamon.finding(kind, txn_id, evidence=None, severity="medium")` — record a finding.
@@ -238,7 +251,7 @@ for t in redamon.search(session="sess_owner"):
     base = redamon.replay(t.id, {})                        # owner baseline (a Response — same shape as below)
     if base.status not in (200, 201):
         continue                                           # only test requests that actually returned data
-    unauth = redamon.replay(t.id, {"dropHeaders": ["Cookie", "Authorization"]})
+    unauth = redamon.replay(t.id, {}, anonymous=True)        # no credential of any kind
     low    = redamon.replay(t.id, {"cookie": "session=<low_priv_cookie>"})
     for who, r in (("unauth", unauth), ("lowpriv", low)):
         if r.status == base.status and r.body == base.body:  # weaker identity got the SAME data
@@ -305,25 +318,56 @@ for t in redamon.search(method="POST"):
     if any(k in resp for k in ("via", "x-cache", "cf-ray", "x-served-by", "x-forwarded")):
         print("smuggling candidate (fronted):", t.id, "->", redamon.to_curl(t.id).splitlines()[-1])
 ```
-2) CONFIRM with a tool that preserves byte framing, run via `kali_shell` (NOT redamon):
-   a raw-socket Python script or `smuggler`, sending CL.TE / TE.CL probes directly. A
-   vulnerable back-end HANGS ~10s waiting for bytes the front-end already ended.
-   HTTP/2 front-ends that downgrade to HTTP/1.1 re-expose these.
+2) CONFIRM with a tool that preserves byte framing: a raw-socket Python script run via
+   `execute_code` (or `kali_shell`), sending CL.TE / TE.CL probes directly over one
+   keep-alive socket. (There is no `smuggler` binary in the sandbox image; write the
+   raw socket yourself.) A vulnerable back-end HANGS ~10s waiting for bytes the
+   front-end already ended. Rule out ordinary pipelining by reproducing the effect on a
+   SEPARATE connection before reporting. HTTP/2 front-ends that downgrade to HTTP/1.1
+   re-expose these. The `http_request_smuggling` built-in agent skill teaches this
+   raw-socket workflow end to end.
 
 ## cache — web cache poisoning & hidden inputs (Param Miner, in code)
 
 Unkeyed inputs (headers the cache ignores but the origin reflects) poison a shared
-response. Find them by diffing a reflected marker.
+response. Find them by diffing a reflected marker, then PROVE the poison is SERVED FROM
+CACHE before you report. Reflection alone is NOT poisoning: the value may never be
+cached. This mirrors what the recon cache engine already confirms.
 ```python
+import time
+def served_from_cache(r):
+    # same token set as recon cache_scan oracle.response_cache_state
+    h = {k.lower(): v.lower() for k, v in r.headers.items()}
+    if any(t in h.get("x-cache","")       for t in ("hit","stale")): return True
+    if any(t in h.get("x-cache-status","")for t in ("hit","stale")): return True
+    if "hit" in h.get("cf-cache-status",""):                          return True
+    xv = h.get("x-varnish","").split()
+    if len(xv) >= 2:                                                  return True  # two ids = hit
+    try:
+        if int(h.get("age","0")) > 0:                                return True
+    except ValueError:
+        pass
+    return False
+
 t = redamon.search(path="/")[0]
-base = redamon.replay(t.id, {})
 mark = "rdmn9z1"
 for h in ["X-Forwarded-Host","X-Forwarded-Scheme","X-Host","X-Original-URL",
           "X-Rewrite-URL","X-Forwarded-For","X-Forwarded-Server"]:
-    r = redamon.replay(t.id, {"headers": {h: f"{mark}.evil"}})
-    if mark in r.body and mark not in base.body:
-        print("REFLECTED unkeyed header:", h)                 # cache-poisoning lead
-        redamon.finding("cache-poisoning", t.id, evidence=r, severity="high")
+    cb = f"?rdmncb={mark}{int(time.time())}"          # isolate a fresh cache slot
+    tid = redamon.search(path="/"+cb)[0].id if False else t.id
+    base = redamon.replay(tid, {"path": "/"+cb})
+    poison = redamon.replay(tid, {"path": "/"+cb, "headers": {h: f"{mark}.evil"}})
+    if mark not in poison.body or mark in base.body:
+        continue
+    print("REFLECTED unkeyed header:", h, "-> checking cache-hit")
+    clean = redamon.replay(tid, {"path": "/"+cb})     # NO header, same busted slot
+    if clean is None or getattr(clean, "denied", False):
+        print("  egress guard blocked the send (NOT a not-vulnerable result)"); continue
+    if mark in clean.body and served_from_cache(clean):
+        print("  CONFIRMED served-from-cache poison via", h)
+        redamon.finding("cache-poisoning", tid, evidence=clean, severity="high")
+    else:
+        print("  reflected but NOT served from cache -> not a finding")
 ```
 Hidden-parameter mining: batch many candidate names into one request and diff vs
 baseline; when the response changes, binary-search the batch to isolate the live one
@@ -490,6 +534,10 @@ if acao == "https://evil.example" and acac.lower() == "true":
 r = redamon.replay(t.id, {"headers": {"Origin": "null"}})                          # sandboxed-iframe/data: trick
 if r.headers.get("access-control-allow-origin") == "null":
     redamon.finding("cors-null-origin", t.id, evidence=r, severity="medium")
+# A reflected origin only matters when the logged-in answer holds data the
+# anonymous one does not: compare the two before reporting.
+anon = redamon.replay(t.id, {"headers": {"Origin": "https://evil.example"}}, anonymous=True)
+print("personal" if anon.body != r.body else "same for everyone")
 ```
 
 ## xxe — XML external entity (in-band file read)
@@ -566,8 +614,19 @@ b.close()
 r = redamon.replay(t.id, {"param": {"csrf": token, "email": "attacker@evil.tld"}})
 ```
 
+```python
+# Client-side gating: render the SPA with NO session; a route the app hides
+# client-side whose API still answers is the finding.
+b = redamon.browser(t.id, anonymous=True)
+b.goto("/admin/dashboard")
+print(b.text("main")[:400])
+b.close()
+```
+
 Notes: a `.goto` off the pinned host is refused server-side; a click that navigates
-off-host aborts the run. Sub-resources the page loads are egress-guarded, not
-host-pinned. Everything the browser fetches is re-captured as
+off-host aborts the run. The session (when not anonymous) is sent to the pinned
+host only: cookies are scoped to it and auth headers are added only to its
+requests, never to a third-party script or image the page loads. Sub-resources are
+egress-guarded, not host-pinned. Everything the browser fetches is re-captured as
 `tool=proxy_brain_browser`, so you can `search(tool="proxy_brain_browser")` to see
 exactly what it generated and then `replay` any of it.

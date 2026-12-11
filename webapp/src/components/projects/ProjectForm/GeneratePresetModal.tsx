@@ -4,6 +4,10 @@ import { useState, useEffect } from 'react'
 import { Loader2, AlertTriangle, Sparkles, RotateCcw } from 'lucide-react'
 import { Modal } from '@/components/ui/Modal/Modal'
 import { useToast, WikiInfoButton } from '@/components/ui'
+import { FeatureModelLine, useFeatureModelGate } from '@/components/shared/FeatureModelGate'
+import { featureModelMessage, readFeatureModelCode } from '@/lib/llmFeatures'
+import { ApiError, readApiError, toApiError } from '@/lib/apiError'
+import { field, tool } from '@/lib/reconSettings/registry'
 import formStyles from './ProjectForm.module.css'
 import styles from './GeneratePresetModal.module.css'
 
@@ -12,7 +16,40 @@ interface GeneratePresetModalProps {
   onClose: () => void
   onSaved: () => void
   userId: string | null | undefined
-  model: string
+}
+
+// The registry names tools, not the feature toggles inside them, so a feature
+// is read off its key; these words would otherwise come out as "Ai", "Mcp".
+const ACRONYMS: Record<string, string> = {
+  Ai: 'AI', Db: 'DB', Mcp: 'MCP', Ns: 'NS', Openapi: 'OpenAPI', Rag: 'RAG', Sdk: 'SDK', Txt: 'TXT', Yara: 'YARA',
+}
+
+const capitalize = (w: string) => w.charAt(0).toUpperCase() + w.slice(1)
+const camelId = (id: string) => id.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())
+
+/**
+ * A readable name for a generated preset's `*Enabled` key, from the registry.
+ *
+ * A tool's own switch is the tool's title (`tlsxEnabled` -> "tlsx"); a feature
+ * toggle inside a tool is the title and the rest of the key
+ * (`nucleiTakeoversEnabled` -> "Nuclei: Takeovers"). A hand-kept map of names
+ * missed every tool added after it.
+ */
+export function enabledKeyLabel(key: string): string {
+  const bare = key.replace(/Enabled$/, '')
+  const spec = field(key)
+  const owner = spec ? tool(spec.tool) : undefined
+  if (!spec || !owner) return bare
+  const prefix = camelId(spec.tool)
+  if ((spec.runtime_key != null && spec.runtime_key === owner.enabled_key) || bare === prefix) {
+    return owner.title
+  }
+  const rest = bare.startsWith(prefix) ? bare.slice(prefix.length) : bare
+  const words = rest.match(/[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])/g) ?? [rest]
+  const feature = words
+    .map((w, i) => ACRONYMS[capitalize(w)] ?? (i === 0 ? capitalize(w) : w.toLowerCase()))
+    .join(' ')
+  return `${owner.title}: ${feature}`
 }
 
 /** Summarise the generated parameters for the review step. */
@@ -21,54 +58,9 @@ function buildSummary(params: Record<string, unknown>) {
   const disabled: string[] = []
   const tuned: string[] = []
 
-  // Tool name map for readable labels
-  const toolNames: Record<string, string> = {
-    naabuEnabled: 'Naabu',
-    masscanEnabled: 'Masscan',
-    nmapEnabled: 'Nmap',
-    httpxEnabled: 'httpx',
-    wappalyzerEnabled: 'Wappalyzer',
-    bannerGrabEnabled: 'Banner Grab',
-    katanaEnabled: 'Katana',
-    hakrawlerEnabled: 'Hakrawler',
-    zapAjaxSpiderEnabled: 'ZAP Ajax Spider',
-    jsluiceEnabled: 'jsluice',
-    jsReconEnabled: 'JS Recon',
-    ffufEnabled: 'ffuf',
-    arjunEnabled: 'Arjun',
-    gauEnabled: 'GAU',
-    paramspiderEnabled: 'ParamSpider',
-    kiterunnerEnabled: 'Kiterunner',
-    nucleiEnabled: 'Nuclei',
-    cveLookupEnabled: 'CVE Lookup',
-    mitreEnabled: 'MITRE',
-    securityCheckEnabled: 'Security Checks',
-    osintEnrichmentEnabled: 'OSINT Enrichment',
-    shodanEnabled: 'Shodan',
-    urlscanEnabled: 'URLScan',
-    censysEnabled: 'Censys',
-    fofaEnabled: 'FOFA',
-    otxEnabled: 'OTX',
-    netlasEnabled: 'Netlas',
-    virusTotalEnabled: 'VirusTotal',
-    zoomEyeEnabled: 'ZoomEye',
-    criminalIpEnabled: 'CriminalIP',
-    uncoverEnabled: 'Uncover',
-    subdomainDiscoveryEnabled: 'Subdomain Discovery',
-    crtshEnabled: 'crt.sh',
-    hackerTargetEnabled: 'HackerTarget',
-    knockpyReconEnabled: 'Knockpy',
-    subfinderEnabled: 'Subfinder',
-    amassEnabled: 'Amass',
-    purednsEnabled: 'PureDNS',
-    whoisEnabled: 'WHOIS',
-    dnsEnabled: 'DNS',
-    trufflehogEnabled: 'Trufflehog',
-  }
-
   for (const [key, value] of Object.entries(params)) {
     if (key.endsWith('Enabled') && typeof value === 'boolean') {
-      const name = toolNames[key] || key.replace(/Enabled$/, '')
+      const name = enabledKeyLabel(key)
       if (value) enabled.push(name)
       else disabled.push(name)
     } else if (!key.endsWith('Enabled')) {
@@ -84,9 +76,9 @@ export function GeneratePresetModal({
   onClose,
   onSaved,
   userId,
-  model,
 }: GeneratePresetModalProps) {
   const toast = useToast()
+  const { ensureFeatureModel, fetchWithFeatureModel } = useFeatureModelGate()
 
   // Step state
   const [step, setStep] = useState<'describe' | 'review'>('describe')
@@ -117,30 +109,36 @@ export function GeneratePresetModal({
   const handleGenerate = async () => {
     if (!prompt.trim() || !userId) return
 
-    setIsGenerating(true)
     setError(null)
     setErrorDetails([])
+    // The route runs the user's saved "Recon preset generator" model and takes
+    // none from the request; this only makes sure one is saved.
+    if (!(await ensureFeatureModel('preset_generator'))) return
+    setIsGenerating(true)
 
     try {
-      const res = await fetch('/api/presets/generate', {
+      const res = await fetchWithFeatureModel('preset_generator', () => fetch('/api/presets/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId, model, prompt: prompt.trim() }),
-      })
-
-      const data = await res.json()
+        body: JSON.stringify({ prompt: prompt.trim() }),
+      }))
 
       if (!res.ok) {
-        setError(data.error || 'Failed to generate preset')
-        if (data.details) setErrorDetails(data.details)
+        const err = await readApiError(res, 'Failed to generate preset')
+        const code = readFeatureModelCode(err.body)
+        // model_unavailable keeps the route's own text: for Bedrock it says why.
+        setError(code && code !== 'model_unavailable' ? featureModelMessage(code) : err.message)
+        if (err.details) setErrorDetails(err.details)
         return
       }
 
+      const data = await res.json().catch(() => null)
+      if (!data) throw new ApiError({ reason: 'Failed to generate preset', status: res.status, code: 'invalid_json' })
       setGeneratedParams(data.parameters)
       setDescription(prompt.trim())
       setStep('review')
-    } catch {
-      setError('Network error. Check your connection and try again.')
+    } catch (err) {
+      setError(toApiError(err, 'Network error. Check your connection and try again.').message)
     } finally {
       setIsGenerating(false)
     }
@@ -162,16 +160,13 @@ export function GeneratePresetModal({
         }),
       })
 
-      if (!res.ok) {
-        const data = await res.json()
-        throw new Error(data.error || 'Failed to save preset')
-      }
+      if (!res.ok) throw await readApiError(res, 'Failed to save preset')
 
       toast.success(`Preset "${name.trim()}" saved`, 'Preset Created')
       onSaved()
       onClose()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save preset')
+      toast.error(toApiError(err, 'Failed to save preset').message)
     } finally {
       setIsSaving(false)
     }
@@ -227,7 +222,7 @@ export function GeneratePresetModal({
         <div className={styles.promptArea}>
           <div className={styles.modelBadge}>
             <Sparkles size={12} />
-            Model: {model || 'Not configured'}
+            <FeatureModelLine featureId="preset_generator" />
           </div>
 
           <textarea

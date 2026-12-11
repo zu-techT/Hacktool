@@ -9,7 +9,7 @@ Output format (designed to be readable in the drawer's monospace terminal):
 
     [*][Naabu] Effective settings for this run:
     [*][Naabu]   # Docker image
-    [*][Naabu]   NAABU_DOCKER_IMAGE        = 'projectdiscovery/naabu:latest'
+    [*][Naabu]   NAABU_DOCKER_IMAGE        = 'projectdiscovery/naabu@sha256:...'
     [*][Naabu]   # Port configuration
     [*][Naabu]   NAABU_TOP_PORTS           = 1000
     [*][Naabu]   NAABU_CUSTOM_PORTS        = '21,22,80,443,3306,...' (47 chars)
@@ -50,6 +50,10 @@ def _format_value(key: str, value, masked: bool) -> str:
     """Render a setting value for the dump in a readable, bounded form."""
     if value is None:
         return "<unset>"
+    # A switch named after what it looks for (URLSCAN_SECRETS_IN_URLS) holds
+    # no credential: a boolean is never masked.
+    if isinstance(value, bool):
+        return repr(value)
     # Empty credentials should render as <unset> (not '') so the operator can
     # tell at a glance that the slot is empty. Only applies to masked keys --
     # for non-credential settings an empty string can be a legitimate value
@@ -85,6 +89,19 @@ def _format_value(key: str, value, masked: bool) -> str:
     return repr(value)
 
 
+def _ip_hostname_forced(settings: dict) -> dict:
+    """The keys the IP-mode hostname mode forces this run, so the dump says why
+    a toggle the operator switched on reads False. Never raises: a log line must
+    not stop the tool it describes."""
+    if not settings.get("IP_MODE"):
+        return {}
+    try:
+        from recon.project_settings import ip_hostname_overrides
+        return ip_hostname_overrides(settings)
+    except Exception:  # noqa: BLE001 - the marker is cosmetic, the override is not
+        return {}
+
+
 def print_effective_settings(
     tool_label: str,
     settings: dict,
@@ -113,6 +130,7 @@ def print_effective_settings(
                      values like "Total candidates per IP: 31")
     """
     explicit_redact = set(k.upper() for k in (redact or []))
+    forced = _ip_hostname_forced(settings)
     print(f"[*][{tool_label}] Effective settings for this run:")
     last_group: Optional[str] = None
     longest_key = max(
@@ -136,6 +154,8 @@ def print_effective_settings(
         value = settings.get(key, None)
         present = key in settings
         display = _format_value(key, value, masked) if present else "<unset>"
+        if key in forced:
+            display += f" (forced by Hostnames on target IPs: {settings.get('IP_HOSTNAME_MODE')})"
         print(f"[*][{tool_label}]   {key.ljust(pad)} = {display}")
 
     for line in (extra_lines or []):

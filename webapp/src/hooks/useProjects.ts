@@ -2,6 +2,11 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Project } from '@prisma/client'
+import { fetchJson, fetchOk } from '@/lib/apiError'
+import type { MyAccess } from '@/lib/authz/projectAccess'
+import { announceProjectWrite } from '@/lib/projectVersion'
+import { projectKeys, queryClass } from '@/lib/queryKeys'
+import { useProjectRow } from '@/hooks/useProjectRow'
 
 // Lighter type for project list
 export interface ProjectListItem {
@@ -11,6 +16,12 @@ export interface ProjectListItem {
   description: string | null
   targetDomain: string
   subdomainList?: string[]
+  /** The scope fields, when the list route sends them: a batch row's
+   *  targetDomain is empty, and its target is derived from domainBatchHosts. */
+  ipMode?: boolean
+  targetIps?: string[]
+  domainBatchMode?: boolean
+  domainBatchHosts?: string[]
   createdAt: string
   updatedAt: string
   user: {
@@ -18,6 +29,8 @@ export interface ProjectListItem {
     name: string
     email: string
   }
+  /** RBAC_SHARING_ENABLED on: the person's own access (owner, or a share at read); absent off. */
+  myAccess?: MyAccess
 }
 
 // Full project type
@@ -29,23 +42,13 @@ export type FullProject = Project & {
   }
 }
 
+// Every fetcher throws an ApiError, whose message carries the route's code and
+// the HTTP status, so the callers' `error.message` displays name the cause.
+
 // Fetch all projects or filter by userId
 async function fetchProjects(userId?: string): Promise<ProjectListItem[]> {
   const url = userId ? `/api/projects?userId=${userId}` : '/api/projects'
-  const response = await fetch(url)
-  if (!response.ok) {
-    throw new Error('Failed to fetch projects')
-  }
-  return response.json()
-}
-
-// Fetch a single project by ID
-async function fetchProject(projectId: string): Promise<FullProject> {
-  const response = await fetch(`/api/projects/${projectId}`)
-  if (!response.ok) {
-    throw new Error('Failed to fetch project')
-  }
-  return response.json()
+  return fetchJson<ProjectListItem[]>(url, undefined, 'Failed to fetch projects')
 }
 
 // Create a new project
@@ -58,71 +61,65 @@ async function createProject(data: {
 }): Promise<FullProject> {
   const { roeFile, ...projectData } = data
 
-  let response: Response
+  let init: RequestInit
   if (roeFile) {
     // Multipart: include the RoE document file
     const formData = new FormData()
     formData.append('data', JSON.stringify(projectData))
     formData.append('roeDocument', roeFile)
-    response = await fetch('/api/projects', {
+    init = {
       method: 'POST',
       body: formData,
-    })
+    }
   } else {
-    response = await fetch('/api/projects', {
+    init = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(projectData),
-    })
+    }
   }
 
-  if (!response.ok) {
-    const error = await response.json()
-    throw new Error(error.error || 'Failed to create project')
-  }
-  return response.json()
+  return fetchJson<FullProject>('/api/projects', init, 'Failed to create project')
 }
 
 // Update a project
 async function updateProject(projectId: string, data: Partial<Project>): Promise<FullProject> {
-  const response = await fetch(`/api/projects/${projectId}`, {
+  return fetchJson<FullProject>(`/api/projects/${projectId}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data)
-  })
-  if (!response.ok) {
-    const error = await response.json()
-    throw new Error(error.error || 'Failed to update project')
-  }
-  return response.json()
+  }, 'Failed to update project')
 }
 
 // Delete a project
 async function deleteProject(projectId: string): Promise<void> {
-  const response = await fetch(`/api/projects/${projectId}`, {
+  await fetchOk(`/api/projects/${projectId}`, {
     method: 'DELETE'
-  })
-  if (!response.ok) {
-    const error = await response.json()
-    throw new Error(error.error || 'Failed to delete project')
-  }
+  }, 'Failed to delete project')
 }
 
-// Hook to fetch all projects
-export function useProjects(userId?: string) {
+/**
+ * The effective user's project list. The header and the pages that list projects call it with
+ * ProjectProvider's `userId` and `enabled: !!userId`, so they share one key and one request: a
+ * caller that read before the session resolved asked `/api/projects` and then `?userId=` again.
+ */
+export function useProjects(userId?: string, { enabled = true }: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: ['projects', userId],
     queryFn: () => fetchProjects(userId),
+    enabled,
+    // Shares, transfers and MCP creations change it from outside this tab.
+    ...queryClass.project,
   })
 }
 
-// Hook to fetch a single project
+/**
+ * One project's row: useProjectRow's query, with its read (signal, no-answer retry) and its guard
+ * that a read older than the cached row never replaces it. A second queryFn on the same key would
+ * run without them whenever this observer triggered the read.
+ */
 export function useProjectById(projectId: string | null) {
-  return useQuery({
-    queryKey: ['project', projectId],
-    queryFn: () => fetchProject(projectId!),
-    enabled: !!projectId,
-  })
+  return useProjectRow(projectId)
 }
 
 // Hook for creating a project
@@ -137,16 +134,19 @@ export function useCreateProject() {
   })
 }
 
-// Hook for updating a project
+/**
+ * A save of the project. The PUT answers the whole row, which is announced (useProjectWriteSync puts
+ * it in `projectKeys.row`): every reader of the row takes the save without reading it again.
+ */
 export function useUpdateProject() {
   const queryClient = useQueryClient()
 
   return useMutation({
     mutationFn: ({ projectId, data }: { projectId: string; data: Partial<Project> }) =>
       updateProject(projectId, data),
-    onSuccess: (project) => {
-      queryClient.invalidateQueries({ queryKey: ['projects'] })
-      queryClient.invalidateQueries({ queryKey: ['project', project.id] })
+    onSuccess: (project, { projectId }) => {
+      void queryClient.invalidateQueries({ queryKey: projectKeys.lists() })
+      announceProjectWrite(projectId, project.updatedAt, project as unknown as Record<string, unknown>)
     }
   })
 }

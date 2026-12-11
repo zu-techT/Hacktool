@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { reportCountable } from '@/lib/triage/reportable'
+import { internalError } from '@/lib/routeErrors'
 
 /**
  * Supply-Chain SCA: the Package / MalPackageFinding / Vulnerability model that
@@ -16,7 +18,7 @@ import { notMuted } from '@/lib/graphMute'
  *   packages   - one row per Package, with rolled-up verdict + advisory counts
  *   advisories - one row per CVE/GHSA Vulnerability written by the OSV pass
  *
- * Every query is tenant-scoped on {project_id: $pid} behind guardProject.
+ * Every query is tenant-scoped on {project_id: $pid} behind requirePermission('graph:read').
  */
 
 type Neo4jRecord = { get: (key: string) => unknown }
@@ -58,8 +60,8 @@ const NOT_ANALYSED = `(coalesce(f.soft_error, false) OR coalesce(f.advisory_id, 
 
 export async function GET(request: NextRequest) {
   const pid = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(pid || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId: pid })
+  if (auth instanceof NextResponse) return auth
   if (!pid) return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
 
   // Row caps, now the one global cap shared with every other RedZone route.
@@ -75,9 +77,10 @@ export async function GET(request: NextRequest) {
     // --- verdicts: MalPackageFinding joined to its package + anchors ---------
     const verdicts = await session.run(
       `MATCH (p:Package {project_id: $pid})-[:FLAGGED_AS]->(f:MalPackageFinding {project_id: $pid})
-       WHERE ${notMuted('f')}
+       WHERE ${notMuted('f')} AND ${reportCountable('f')}
        WITH p, f,${ANCHORS}
-       RETURN f.finding_id      AS findingId,
+       RETURN toString(id(f))   AS nodeId,
+              f.finding_id      AS findingId,
               f.verdict         AS verdict,
               f.severity        AS severity,
               f.source_tool     AS sourceTool,
@@ -120,10 +123,11 @@ export async function GET(request: NextRequest) {
       `MATCH (p:Package {project_id: $pid})
        WITH p,${ANCHORS},
             [(p)-[:FLAGGED_AS]->(f:MalPackageFinding)
-              WHERE f.project_id = $pid AND ${notMuted('f')} | f] AS findings,
+              WHERE f.project_id = $pid AND ${notMuted('f')} AND ${reportCountable('f')} | f] AS findings,
             [(p)-[:HAS_VULNERABILITY]->(v:Vulnerability)
-              WHERE v.project_id = $pid AND ${notMuted('v')} | v] AS vulns
-       RETURN p.purl        AS purl,
+              WHERE v.project_id = $pid AND ${notMuted('v')} AND ${reportCountable('v')} | v] AS vulns
+       RETURN toString(id(p)) AS nodeId,
+              p.purl        AS purl,
               p.name        AS name,
               p.version     AS version,
               p.ecosystem   AS ecosystem,
@@ -150,9 +154,10 @@ export async function GET(request: NextRequest) {
     // nuclei and the GraphQL scanner also write into.
     const advisories = await session.run(
       `MATCH (p:Package {project_id: $pid})-[:HAS_VULNERABILITY]->(v:Vulnerability {project_id: $pid})
-       WHERE v.source = 'osv' AND ${notMuted('v')}
+       WHERE v.source = 'osv' AND ${notMuted('v')} AND ${reportCountable('v')}
        WITH p, v,${ANCHORS}
-       RETURN v.id           AS advisoryId,
+       RETURN toString(id(v)) AS nodeId,
+              v.id           AS advisoryId,
               v.severity     AS severity,
               v.cvss_metrics AS cvss,
               v.name         AS title,
@@ -180,12 +185,13 @@ export async function GET(request: NextRequest) {
 
     const verdictTotals = await session.run(
       `MATCH (:Package {project_id: $pid})-[:FLAGGED_AS]->(f:MalPackageFinding {project_id: $pid})
-       WHERE ${notMuted('f')}
+       WHERE ${notMuted('f')} AND ${reportCountable('f')}
        RETURN f.verdict AS verdict, ${NOT_ANALYSED} AS notAnalysed, count(*) AS c`,
       { pid })
 
     const sheets = {
       verdicts: verdicts.records.map((r: Neo4jRecord) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         findingId: (r.get('findingId') as string) || '',
         verdict: (r.get('verdict') as string) || 'unknown',
         severity: (r.get('severity') as string) || 'unknown',
@@ -217,6 +223,7 @@ export async function GET(request: NextRequest) {
         updatedAt: (r.get('updatedAt') as string) ?? null,
       })),
       packages: packages.records.map((r: Neo4jRecord) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         purl: (r.get('purl') as string) || '',
         name: (r.get('name') as string) ?? null,
         version: (r.get('version') as string) ?? null,
@@ -236,6 +243,7 @@ export async function GET(request: NextRequest) {
         updatedAt: (r.get('updatedAt') as string) ?? null,
       })),
       advisories: advisories.records.map((r: Neo4jRecord) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         advisoryId: (r.get('advisoryId') as string) || '',
         severity: (r.get('severity') as string) || 'unknown',
         cvss: (r.get('cvss') as string) ?? null,
@@ -304,9 +312,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Red-zone supplyChainSca error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' }, { status: 500 })
+    return internalError(error, 'Query failed', { log: 'Red-zone supplyChainSca error' })
   } finally {
     await session.close()
   }

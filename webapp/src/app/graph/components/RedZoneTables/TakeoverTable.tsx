@@ -11,6 +11,8 @@ import {
   UpdatedAtTh,
   useUpdatedAtSort,
 } from './updatedAt'
+import { NODE_ID_COLUMN, NodeIdCell, NodeIdTh } from './nodeId'
+import { MuteNodeButton } from '../MuteNode'
 import {
   SeverityBadge,
   Mono,
@@ -24,13 +26,18 @@ import { normalizeSeverity } from './types'
 import rowStyles from './RedZoneTableRow.module.css'
 
 interface TakeoverRow {
+  nodeId: string | null
   id: string
+  /** "takeover scan", "urlscan history" or "live check". */
+  foundBy: string
   hostname: string
   parentType: string
   cnameTarget: string | null
   provider: string
   method: string
   verdict: string
+  /** The problem-page outcome (likely_takeover, possible_takeover, dangling_dns). */
+  outcome: string | null
   confidence: number | null
   severity: string
   sources: string[]
@@ -47,7 +54,9 @@ const PAGE_SIZE = 100
 
 /** Module-level so the filter profiles are not rebuilt on every render. */
 const COLUMNS: RedZoneFilterColumn[] = [
+  NODE_ID_COLUMN,
   { key: 'hostname', header: 'Hostname' },
+  { key: 'foundBy', header: 'Found by' },
   { key: 'cnameTarget', header: 'CNAME Target' },
   { key: 'provider', header: 'Provider' },
   { key: 'method', header: 'Method' },
@@ -102,7 +111,7 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
 
   const meta =
     data?.meta && rows.length
-      ? `${(data.meta as any).confirmed ?? 0} confirmed / ${(data.meta as any).likely ?? 0} likely / ${(data.meta as any).manualReview ?? 0} manual`
+      ? `${data.meta.confirmed ?? 0} confirmed / ${data.meta.likely ?? 0} likely / ${data.meta.manualReview ?? 0} manual`
       : undefined
 
   return (
@@ -124,7 +133,9 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
       <table className={rowStyles.table}>
         <thead>
           <tr>
+            <NodeIdTh />
             <th>Hostname</th>
+            <th>Found by</th>
             <th>CNAME Target</th>
             <th>Provider</th>
             <th>Method</th>
@@ -135,12 +146,15 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
             <th>#</th>
             <th>Evidence</th>
             <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
+            <th />
           </tr>
         </thead>
         <tbody>
           {sliced.map((r, i) => (
             <tr key={r.id || `${r.hostname}-${i}`}>
+              <td><NodeIdCell value={r.nodeId} /></td>
               <td>{r.hostname ? <HostCell host={r.hostname} /> : <Truncated text={r.hostname} max={220} />}</td>
+              <td><Mono>{r.foundBy}</Mono></td>
               <td>{r.cnameTarget ? <HostCell host={r.cnameTarget} /> : <Truncated text={r.cnameTarget} max={220} />}</td>
               <td><Mono>{r.provider}</Mono></td>
               <td><Mono>{r.method}</Mono></td>
@@ -151,6 +165,7 @@ export const TakeoverTable = memo(function TakeoverTable({ projectId }: Props) {
               <td><NumCell value={r.confirmationCount} /></td>
               <td><Truncated text={r.evidence} max={260} /></td>
               <td><UpdatedAtCell value={r.updatedAt} /></td>
+              <td><MuteNodeButton name={r.hostname} graphId={r.nodeId} nodeId={r.id} label="Vulnerability" /></td>
             </tr>
           ))}
         </tbody>

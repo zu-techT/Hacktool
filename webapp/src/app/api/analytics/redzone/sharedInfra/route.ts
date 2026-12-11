@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
+import type { Record as Neo4jRecord } from 'neo4j-driver'
+import { internalError } from '@/lib/routeErrors'
+import { currentDns } from '@/lib/graph/forwardDns'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -10,8 +13,8 @@ function toNum(val: unknown): number {
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -33,8 +36,9 @@ export async function GET(request: NextRequest) {
        WITH cert, baseurlsClean,
             reduce(acc = [], x IN allHostsRaw | CASE WHEN x IN acc THEN acc ELSE acc + [x] END) AS allHosts
        WHERE size(allHosts) >= 2
-       RETURN 'certificate'                  AS clusterType,
-              coalesce(cert.subject_cn, toString(id(cert))) AS clusterKey,
+       RETURN toString(id(cert))             AS nodeId,
+              'certificate'                  AS clusterType,
+              coalesce(cert.cert_key, toString(id(cert))) AS clusterKey,
               cert.subject_cn                AS certCn,
               cert.issuer                    AS certIssuer,
               cert.not_after                 AS certNotAfter,
@@ -53,11 +57,12 @@ export async function GET(request: NextRequest) {
     )
 
     // Cluster type 2: ASN grouping
-    //   Subdomains resolving to IPs sharing the same ASN.
+    //   Subdomains resolving to IPs sharing the same ASN. Only addresses a name
+    //   resolves to NOW: an IP node can be history (urlscan's old visits) or an
+    //   origin candidate, and listing it here would present it as live.
     const asnResult = await session.run(
-      `MATCH (ip:IP {project_id: $pid})
-       WHERE ip.asn IS NOT NULL AND ip.asn <> ''
-       OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
+      `MATCH (sd:Subdomain)-[dnsr:RESOLVES_TO]->(ip:IP {project_id: $pid})
+       WHERE ${currentDns('dnsr')} AND ip.asn IS NOT NULL AND ip.asn <> ''
        WITH ip.asn AS asnKey,
             max(ip.updated_at)                                     AS asnUpdatedAt,
             collect(DISTINCT ip.country)                           AS countries,
@@ -70,7 +75,10 @@ export async function GET(request: NextRequest) {
             [x IN ipAddrs WHERE x IS NOT NULL]   AS ipsClean,
             [x IN subs WHERE x IS NOT NULL]      AS subsClean
        WHERE size(subsClean) >= 2
-       RETURN 'asn'                           AS clusterType,
+       // An ASN is a property shared by many IP nodes, not a node of its own,
+       // so the cluster has no single node to point at.
+       RETURN null                            AS nodeId,
+              'asn'                           AS clusterType,
               asnKey                          AS clusterKey,
               null                            AS certCn,
               null                            AS certIssuer,
@@ -92,11 +100,12 @@ export async function GET(request: NextRequest) {
     // Cluster type 3: Shared origin IP (>=2 subdomains pointing to same IP)
     const ipResult = await session.run(
       `MATCH (ip:IP {project_id: $pid})
-       OPTIONAL MATCH (sd:Subdomain)-[:RESOLVES_TO]->(ip)
+       OPTIONAL MATCH (sd:Subdomain)-[dnsr:RESOLVES_TO]->(ip) WHERE ${currentDns('dnsr')}
        WITH ip, collect(DISTINCT sd.name) AS subs
        WITH ip, [x IN subs WHERE x IS NOT NULL] AS subsClean
        WHERE size(subsClean) >= 2
-       RETURN 'ip'                            AS clusterType,
+       RETURN toString(id(ip))                AS nodeId,
+              'ip'                            AS clusterType,
               ip.address                      AS clusterKey,
               null                            AS certCn,
               null                            AS certIssuer,
@@ -115,7 +124,8 @@ export async function GET(request: NextRequest) {
       { pid: projectId }
     )
 
-    const mapRow = (r: any) => ({
+    const mapRow = (r: Neo4jRecord) => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       clusterType: r.get('clusterType') as string,
       clusterKey: (r.get('clusterKey') as string) || '',
       certCn: r.get('certCn') as string | null,
@@ -148,11 +158,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Red-zone sharedInfra error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Query failed', { log: 'Red-zone sharedInfra error' })
   } finally {
     await session.close()
   }

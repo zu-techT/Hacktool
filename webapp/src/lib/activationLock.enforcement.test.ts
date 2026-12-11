@@ -11,6 +11,7 @@ import { describe, test, expect, beforeEach, vi } from 'vitest'
 import { NextRequest, NextResponse } from 'next/server'
 
 const h = vi.hoisted(() => ({
+  nodeFilterWriter: vi.fn(async (..._a: unknown[]) => null as string | null),
   activating: vi.fn(),
   isActivating: vi.fn(),
   orchestratorFetch: vi.fn(),
@@ -24,18 +25,27 @@ vi.mock('@/lib/activationLock', () => ({
   // which asks the boolean form.
   isActivationInProgress: async () => h.isActivating(),
 }))
+vi.mock('@/lib/authz/guards', () => import('@/lib/authz/__testing__/routeGuardDoubles').then(m => m.overEffectiveUser()))
 vi.mock('@/lib/access', () => ({
   guardProject: async () => null,
   requireProjectAccess: async () => ({ project: { id: 'p1', userId: 'owner' } }),
   requireEffectiveUser: async () => ({ userId: 'owner' }),
 }))
-vi.mock('@/lib/session', () => ({ getEffectiveUser: async () => ({ userId: 'owner' }) }))
+vi.mock('@/lib/session', () => ({
+  getEffectiveUser: async () => ({ userId: 'owner' }),
+  getAuthzIdentity: async () => ({ session: { userId: 'owner', role: 'standard' }, principal: { id: 'owner', role: 'standard' }, actingAs: null }),
+}))
+// The agent ticket's approval permissions (step 3.9b) are agentCap.test.ts's; here only the lock matters.
+vi.mock('@/lib/authz/agentCap', () => ({ agentTicketCap: async () => [] }))
 vi.mock('@/lib/orchestrator', () => ({ orchestratorFetch: (...a: unknown[]) => h.orchestratorFetch(...a) }))
 // "is something already scanning?" is covered in graphWriters.test.ts and
 // startFullScan.test.ts; here the graph is free so only the LOCK can refuse.
 vi.mock('@/lib/graphWriters', () => ({ describeScanWriters: async () => null }))
+vi.mock('@/lib/nodeFilterRun', () => ({ describeNodeFilterWriter: (...a: unknown[]) => h.nodeFilterWriter(...a) }))
 vi.mock('@/lib/prisma', () => ({
   default: {
+    // A ticket's session that no conversation holds yet (5.3 review: sessionTicketRefusal).
+    conversation: { findUnique: async () => null },
     project: {
       findUnique: async () => ({ id: 'p1', userId: 'owner', targetDomain: 'x.tld', ipMode: false, targetIps: [] }),
     },
@@ -58,6 +68,11 @@ vi.mock('@/lib/auth', () => ({ createWsTicket: (...a: unknown[]) => h.createTick
 // GVM/GitHub-Hunt/TruffleHog start routes gate on a recon-output file; make it present
 // so the only thing that can refuse them here is the activation lock.
 vi.mock('fs', async orig => ({ ...(await orig<typeof import('fs')>()), existsSync: () => true }))
+// The old-model graph check has its own tests; here the graph is current.
+vi.mock('@/lib/legacyGraph', async orig => ({
+  ...(await orig<typeof import('@/lib/legacyGraph')>()),
+  legacyGraphDomains: async () => [],
+}))
 vi.mock('@/lib/orchestratorError', () => ({
   normalizeOrchestratorStartError: (d: { error?: string }, fb: string) => ({ error: d?.error ?? fb }),
 }))
@@ -91,7 +106,7 @@ function scanReq() {
 }
 function partialReq() {
   return new NextRequest('http://x/api/recon/p1/partial', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"tool_id":"katana"}',
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"tool_id":"katana","graph_inputs":{"domains":["alpha.test"]}}',
   })
 }
 function ticketReq() {
@@ -132,6 +147,14 @@ describe('partial recon start', () => {
     const res = await startPartial(partialReq(), params)
     expect(res.status).toBe(200)
     expect(h.orchestratorFetch).toHaveBeenCalled()
+  })
+
+  test('refused while mute rules are being applied to the graph', async () => {
+    h.nodeFilterWriter.mockResolvedValueOnce('mute rules are being applied to the graph')
+    const res = await startPartial(partialReq(), params)
+    expect(res.status).toBe(409)
+    expect((await res.json()).error).toMatch(/mute rules are being applied/)
+    expect(h.orchestratorFetch).not.toHaveBeenCalled()
   })
 })
 

@@ -11,12 +11,17 @@ When performing these actions, ALWAYS invoke the corresponding skill FIRST:
 | Action | Skill |
 | ------ | ----- |
 | Adding a new tool to the recon pipeline | `recon-tool-integration` |
+| Adding an LLM \| Jev engine switch to a recon AI hook | `recon-ai-enrichment` |
 | Adding or editing a recon/helpers/ai_planner hook or its /llm endpoint | `recon-ai-enrichment` |
 | Adding partial-recon support for a recon tool | `add-partial-recon` |
 | Changing or adding a project setting or default value | `project-settings-cascade` |
 | Editing SECTION_INPUT_MAP or the partial-recon modal wiring | `add-partial-recon` |
 | Editing a Prisma @default, a Python settings default, or the /defaults endpoint | `project-settings-cascade` |
 | Editing recon execution groups, enrichment modules, or the recon image list | `recon-tool-integration` |
+| Editing the Logs tab, its routes, lib/logs or a logging setting | `logs-management` |
+| Editing the agent's log routing or levels, or a scan's detail writer (tool_log.py, detail_log.py) | `logs-management` |
+| Editing the log archive, the logs file service or the sweeper (recon_orchestrator/log_archive) | `logs-management` |
+| Removing a scan container, or editing _discard, in recon_orchestrator/container_manager.py | `logs-management` |
 | Wiring an LLM into a recon tool's decisions (AI in pipeline) | `recon-ai-enrichment` |
 
 ---
@@ -62,3 +67,4 @@ tests/                     pytest (redamon-recon image; sections `recon` + `root
 - [ ] New tool/feature works in BOTH the full pipeline AND partial recon.
 - [ ] Mirrored an existing module's pattern rather than inventing a new one.
 - [ ] AI-enrichment paths never raise (fall back to the user's current value).
+- [ ] A new external call (API, DNS, or a per-host loop) goes through `recon/helpers/circuit_breaker.py` (breaker + `KeyPool` for keys, `HostHealth` for hosts), declares what it cut via a `scope.finish(...)`, and never logs a key or response body (see the `recon-tool-integration` skill).

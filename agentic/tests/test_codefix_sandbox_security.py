@@ -336,6 +336,16 @@ class GitHubRepoHardening(unittest.TestCase):
 # ===========================================================================
 # 4. CONTAINER MANAGER SANDBOX
 # ===========================================================================
+class _AnyMember(type):
+    """A stub models class whose members resolve: container_manager builds
+    sets of ReconStatus / PartialReconStatus members at import."""
+
+    def __getattr__(cls, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return f"{cls.__name__}.{name}"
+
+
 def _install_orchestrator_stubs():
     # fake docker package
     docker = types.ModuleType("docker")
@@ -365,7 +375,7 @@ def _install_orchestrator_stubs():
               "SupplyChainState", "SupplyChainStatus", "SupplyChainLogEvent",
               "PartialReconState", "PartialReconStatus", "AiAttackSurfaceState",
               "AiAttackSurfaceStatus", "AiAttackSurfaceLogEvent"):
-        setattr(fake_models, n, type(n, (), {}))
+        setattr(fake_models, n, _AnyMember(n, (), {}))
     sys.modules["models"] = fake_models
     return NotFound, APIError
 
@@ -376,7 +386,7 @@ class _FakeContainer:
         self.removed = False
         self.exec_calls = []
         self._exec_result = (0, b"build-output")
-    def remove(self, force=False):
+    def remove(self, force=False, v=False):
         self.removed = True
     def exec_run(self, cmd, workdir=None, demux=False):
         self.exec_calls.append((cmd, workdir, demux))
@@ -577,7 +587,8 @@ class Smoke(unittest.TestCase):
         self.assertIn("sandbox_client.spawn", src)
         self.assertIn("sandbox_client.teardown", src)
         self.assertIn("[^a-zA-Z0-9_-]", src, "job_id sanitizer must forbid dots")
-        self.assertIn("list(self.state.files_modified)", src, "commit must be file-scoped")
+        self.assertIn("self.repo_manager.commit(title, staged)", src,
+                      "commit must stage only the reviewed files prepare_commit returns")
 
     def test_orchestrator_api_routes_present(self):
         src = (REPO_ROOT / "recon_orchestrator" / "api.py").read_text()

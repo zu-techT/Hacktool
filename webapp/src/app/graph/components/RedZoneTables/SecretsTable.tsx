@@ -11,6 +11,8 @@ import {
   UpdatedAtTh,
   useUpdatedAtSort,
 } from './updatedAt'
+import { NODE_ID_COLUMN, NodeIdCell, NodeIdTh } from './nodeId'
+import { MuteNodeButton } from '../MuteNode'
 import {
   SeverityBadge,
   Mono,
@@ -20,25 +22,40 @@ import {
   filterRowsByText,
 } from './formatters'
 import { normalizeSeverity } from './types'
-import { redactSecret } from './redact'
+import { SecretValue } from '@/components/ui'
 import rowStyles from './RedZoneTableRow.module.css'
+import { type ValidationTone, validationLabel, validationTone } from '@/lib/secrets/validationStatus'
 
 interface SecretRow {
+  nodeId: string | null
   origin: 'Secret' | 'JsReconFinding' | 'MultiscannerFinding'
     | 'GithubSecret' | 'GithubSensitiveFile' | 'ChainFinding' | string
   id: string
   secretType: string
+  /** A stored partial value (TruffleHog's and the GitHub hunt's redacted form). */
   valueSample: string | null
   matchedText: string | null
+  /** The full secret, shown as its last four characters with a copy button. */
+  secretValue?: string | null
+  /** The other half of a key pair (an AWS secret access key). */
+  pairedSecret?: string | null
+  /** The full link it was seen in, secret included (urlscan, web archives). */
+  unmaskedUrl?: string | null
   entropy: number | null
   confidence: string | number | null
   severity: string
   sourceModule: string | null
   sourceUrl: string | null
   secretBaseUrl: string | null
+  /** Where a urlscan or archive secret was seen, masked. Absent on other rows. */
+  maskedUrl?: string | null
+  valueLength?: number | null
   keyType: string | null
   detectionMethod: string | null
   validationStatus: string | null
+  /** A key that is public by design (a browser, publishable or analytics key),
+   *  shown at info. Absent on rows from an older server. */
+  publicClientKey?: boolean
   baseUrl: string | null
   subdomain: string | null
   jsFileUrl: string | null
@@ -50,39 +67,37 @@ interface SecretRow {
   updatedAt: unknown
 }
 
+/** The row node's label. A `JsReconFinding` origin is still a Secret node,
+ *  one the route reached through a JS file. */
+function secretNodeLabel(origin: string): string {
+  return origin === 'JsReconFinding' ? 'Secret' : origin
+}
+
 const PAGE_SIZE = 100
 
-const VALIDATION_CLASS: Record<string, string> = {
-  validated:        rowStyles.sevCritical,
-  format_validated: rowStyles.sevMedium,
-  // The verify call itself failed. NOT proof the credential is dead, so it must
-  // not share the muted styling of a checked-and-dead one.
-  verify_error:     rowStyles.sevMedium,
-  unvalidated:      rowStyles.sevInfo,
-  // Verification was switched off: nobody looked. Kept distinct from
-  // `unvalidated` because collapsing them would overstate the assurance.
-  unverified:       rowStyles.sevInfo,
-  skipped:          rowStyles.sevInfo,
-  invalid:          rowStyles.sevLow,
+// A check that got no verdict (a failed verify call, a timeout) must not share
+// the muted styling of a credential checked and dead.
+const TONE_CLASS: Record<ValidationTone, string> = {
+  live: rowStyles.sevCritical,
+  warn: rowStyles.sevMedium,
+  dead: rowStyles.sevLow,
+  none: rowStyles.sevInfo,
 }
 
-const VALIDATION_LABEL: Record<string, string> = {
-  validated: 'LIVE',
-  unvalidated: 'not live',
-  verify_error: 'verify error',
-  unverified: 'not checked',
-}
-
-function ValidationChip({ status }: { status: string | null }) {
+function ValidationChip({ status, origin }: { status: string | null; origin: string }) {
   if (!status) return <span className={rowStyles.nullCell}>-</span>
-  const cls = VALIDATION_CLASS[status] || rowStyles.sevInfo
-  const label = VALIDATION_LABEL[status] ?? status.replace('_', ' ')
-  return <span className={`${rowStyles.sevBadge} ${cls}`}>{label}</span>
+  return (
+    <span className={`${rowStyles.sevBadge} ${TONE_CLASS[validationTone(status, origin)]}`}>
+      {validationLabel(status, origin)}
+    </span>
+  )
 }
 
 /** Module-level: the filter profiles are keyed off these, and a fresh array
- *  literal per render would re-profile every row. */
+ *  literal per render would re-profile every row. No secret value is a filter
+ *  column: a filter lists a column's values, which would print every secret. */
 const COLUMNS: RedZoneFilterColumn[] = [
+  NODE_ID_COLUMN,
   { key: 'origin', header: 'Origin' },
   // TruffleHog scans 14 sources in parallel; without a per-source filter the
   // rows from a namespace-wide Docker scan bury everything else.
@@ -91,8 +106,7 @@ const COLUMNS: RedZoneFilterColumn[] = [
   { key: 'location', header: 'Location' },
   { key: 'secretType', header: 'Type' },
   { key: 'keyType', header: 'Category' },
-  { key: 'valueSample', header: 'Redacted Sample' },
-  { key: 'matchedText', header: 'Redacted Match' },
+  { key: 'valueSample', header: 'Stored Sample' },
   { key: 'entropy', header: 'Entropy' },
   { key: 'confidence', header: 'Confidence' },
   { key: 'severity', header: 'Severity' },
@@ -105,6 +119,44 @@ const COLUMNS: RedZoneFilterColumn[] = [
   { key: 'subdomain', header: 'Subdomain' },
   UPDATED_AT_COLUMN,
 ]
+
+/** The export carries every secret whole: it is the operator's own file. */
+const EXPORT_COLUMNS: RedZoneFilterColumn[] = [
+  ...COLUMNS.slice(0, COLUMNS.findIndex(c => c.key === 'valueSample')),
+  { key: 'secretValue', header: 'Secret' },
+  { key: 'pairedSecret', header: 'Paired Secret' },
+  ...COLUMNS.slice(COLUMNS.findIndex(c => c.key === 'valueSample')),
+]
+
+/** The value cell: the full secret as its last four characters with a copy
+ *  button; a scanner that stores only a partial value shows that, marked. */
+function SecretCell({ row }: { row: SecretRow }) {
+  if (row.secretValue) {
+    return (
+      <span className={rowStyles.secretStack}>
+        <SecretValue value={row.secretValue} />
+        {row.pairedSecret && <SecretValue label="secret" value={row.pairedSecret} />}
+      </span>
+    )
+  }
+  if (row.valueSample) {
+    return (
+      <span title="The scanner stores only a redacted form of this value">
+        <Mono>{row.valueSample}</Mono>{' '}
+        <span className={rowStyles.listChip}>partial</span>
+      </span>
+    )
+  }
+  if (row.maskedUrl) {
+    return (
+      <span title="Written before RedAmon kept the value: run the scan again to see it">
+        <span className={rowStyles.listChip}>masked</span>{' '}
+        <Mono>{row.valueLength != null ? `${row.valueLength} chars` : 'value not stored'}</Mono>
+      </span>
+    )
+  }
+  return <span className={rowStyles.nullCell}>-</span>
+}
 
 interface Props { projectId: string | null }
 
@@ -124,10 +176,10 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
   const exportConfig = useMemo<RedZoneExportConfig | undefined>(() =>
     rows.length > 0
       ? {
-          rows: sortedRows.map(r => ({ ...r, valueSample: redactSecret(r.valueSample), matchedText: redactSecret(r.matchedText) })),
+          rows: sortedRows,
           sheetName: 'Secrets',
           fileSlug: 'redzone-secrets',
-          columns: COLUMNS,
+          columns: EXPORT_COLUMNS,
         }
       : undefined,
     [sortedRows, rows.length],
@@ -152,9 +204,10 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
       <table className={rowStyles.table}>
         <thead>
           <tr>
+            <NodeIdTh />
             <th>Type</th>
             <th>Category</th>
-            <th>Redacted Sample</th>
+            <th>Secret</th>
             <th>Entropy</th>
             <th>Conf.</th>
             <th>Sev</th>
@@ -166,18 +219,28 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
             <th>Source URL</th>
             <th>Subdomain</th>
             <UpdatedAtTh dir={sortDir} onToggle={toggleSort} />
+            <th />
           </tr>
         </thead>
         <tbody>
           {sliced.map((r, i) => (
             <tr key={r.id || `${r.sourceUrl}-${i}`}>
-              <td><Mono>{r.secretType}</Mono></td>
+              <td><NodeIdCell value={r.nodeId} /></td>
+              <td>
+                <Mono>{r.secretType}</Mono>
+                {r.publicClientKey && (
+                  <span className={rowStyles.listChip}
+                    title="Public by design: it ships to every browser that loads the page. Check it is restricted to its intended use.">
+                    public key
+                  </span>
+                )}
+              </td>
               <td>{r.keyType ? <span className={rowStyles.listChip}>{r.keyType}</span> : <span className={rowStyles.nullCell}>-</span>}</td>
-              <td><Mono>{redactSecret(r.valueSample || r.matchedText)}</Mono></td>
+              <td><SecretCell row={r} /></td>
               <td>{r.entropy != null ? <span className={rowStyles.numCell}>{r.entropy.toFixed(2)}</span> : <span className={rowStyles.nullCell}>-</span>}</td>
               <td>{r.confidence != null ? <span className={rowStyles.numCell}>{String(r.confidence)}</span> : <span className={rowStyles.nullCell}>-</span>}</td>
               <td><SeverityBadge severity={normalizeSeverity(r.severity)} /></td>
-              <td><ValidationChip status={r.validationStatus} /></td>
+              <td><ValidationChip status={r.validationStatus} origin={r.origin} /></td>
               <td><span className={rowStyles.listChip}>{r.origin}</span></td>
               <td>{r.trufflehogSource || r.sourceModule
                 ? <span className={rowStyles.listChip}>{r.trufflehogSource || r.sourceModule}</span>
@@ -187,6 +250,7 @@ export const SecretsTable = memo(function SecretsTable({ projectId }: Props) {
               <td><UrlCell url={r.sourceUrl} max={260} /></td>
               <td>{r.subdomain ? <HostCell host={r.subdomain} /> : <Truncated text={r.subdomain} max={180} />}</td>
               <td><UpdatedAtCell value={r.updatedAt} /></td>
+              <td><MuteNodeButton name={r.secretType} graphId={r.nodeId} nodeId={r.id} label={secretNodeLabel(r.origin)} /></td>
             </tr>
           ))}
         </tbody>

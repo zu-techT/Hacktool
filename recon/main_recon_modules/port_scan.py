@@ -16,9 +16,10 @@ import json
 import subprocess
 import shutil
 import os
+import uuid
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import sys
 
 # Add project root to path for imports
@@ -105,14 +106,14 @@ def pull_naabu_docker_image(docker_image: str) -> bool:
     """Pull the Naabu Docker image if not present."""
     print(f"[*][Naabu] Checking Docker image: {docker_image}")
 
-    # Check if image exists
+    # `image inspect`, not `images -q`, which matches no repo@sha256 reference.
     result = subprocess.run(
-        ["docker", "images", "-q", docker_image],
+        ["docker", "image", "inspect", docker_image],
         capture_output=True,
         text=True
     )
 
-    if result.stdout.strip():
+    if result.returncode == 0:
         print(f"[✓][Naabu] Image already available")
         return True
 
@@ -136,9 +137,16 @@ def pull_naabu_docker_image(docker_image: str) -> bool:
 # Target Extraction
 # =============================================================================
 
-def extract_targets_from_recon(recon_data: dict) -> Tuple[Set[str], Set[str], Dict[str, List[str]]]:
+def extract_targets_from_recon(recon_data: dict, settings: dict = None) -> Tuple[Set[str], Set[str], Dict[str, List[str]]]:
     """
-    Extract IPs and hostnames from recon data.
+    Extract IPs and hostnames from recon data, through the RoE admission gate.
+
+    Under an RoE IP or CIDR exclusion naabu is handed addresses only: it
+    resolves a name itself, and its answer could be an address the gate never
+    saw. Each name still gets its ports, through ip_to_hostnames
+    (parse_naabu_output). IP mode does the same: the targets are the listed
+    addresses, each once (the gate keeps them to the target list and turns an
+    IP-mode label into its address, so no label reaches naabu or by_host).
 
     Returns:
         Tuple of (unique_ips, unique_hostnames, ip_to_hostnames_mapping)
@@ -149,11 +157,13 @@ def extract_targets_from_recon(recon_data: dict) -> Tuple[Set[str], Set[str], Di
 
     dns_data = recon_data.get("dns", {})
 
-    # Extract from root domain
+    # The scan root (and its addresses) only when it is a target: a `*`-only
+    # group must never port-scan its apex. A legacy file keeps the apex.
+    from recon.helpers.recon_scope import recon_scope
     domain_dns = dns_data.get("domain", {})
     domain_name = recon_data.get("domain", "")
 
-    if domain_name:
+    if domain_name and recon_scope(recon_data).include_root:
         domain_ips = domain_dns.get("ips", {})
         ipv4_list = domain_ips.get("ipv4", [])
         ipv6_list = domain_ips.get("ipv6", [])
@@ -186,6 +196,13 @@ def extract_targets_from_recon(recon_data: dict) -> Tuple[Set[str], Set[str], Di
                 if subdomain not in ip_to_hostnames[ip]:
                     ip_to_hostnames[ip].append(subdomain)
 
+    from recon.helpers.target_admission import admission_context, admit_host_targets
+    unique_ips, unique_hostnames, ip_to_hostnames = admit_host_targets(
+        settings, recon_data, unique_ips, unique_hostnames, ip_to_hostnames,
+        module="naabu", resolves_names=False)
+    context = admission_context(settings, recon_data)
+    if context.ip_rules or context.targets is not None:
+        unique_hostnames = set()
     return unique_ips, unique_hostnames, ip_to_hostnames
 
 
@@ -221,7 +238,8 @@ def get_host_path(container_path: str) -> str:
     return container_path
 
 
-def build_naabu_command(targets_file: str, output_file: str, settings: dict) -> List[str]:
+def build_naabu_command(targets_file: str, output_file: str, settings: dict,
+                        container_name: str = None) -> List[str]:
     """
     Build the Docker command for running Naabu.
 
@@ -229,12 +247,13 @@ def build_naabu_command(targets_file: str, output_file: str, settings: dict) -> 
         targets_file: Path to file containing targets (one per line)
         output_file: Path for JSON output
         settings: Settings dictionary from main.py
+        container_name: the name the run timeout kills the container by
 
     Returns:
         List of command arguments
     """
     # Extract settings from passed dict
-    NAABU_DOCKER_IMAGE = settings.get('NAABU_DOCKER_IMAGE', 'projectdiscovery/naabu:latest')
+    NAABU_DOCKER_IMAGE = settings.get('NAABU_DOCKER_IMAGE', 'projectdiscovery/naabu@sha256:67c120a669954b768354197fc04328e08027898dc821bc8f276b3e26cd21f6aa')
     NAABU_TOP_PORTS = settings.get('NAABU_TOP_PORTS', '1000')
     NAABU_CUSTOM_PORTS = settings.get('NAABU_CUSTOM_PORTS', '')
     NAABU_RATE_LIMIT = settings.get('NAABU_RATE_LIMIT', 1000)
@@ -260,15 +279,22 @@ def build_naabu_command(targets_file: str, output_file: str, settings: dict) -> 
     cmd = [
         "docker", "run", "--rm",
         "--net=host",  # Required for SYN scans
+    ]
+    if container_name:
+        cmd.extend(["--name", container_name])
+    cmd.extend([
         "-v", f"{targets_host_path}:/targets:ro",
         "-v", f"{output_host_path}:/output",
-    ]
+    ])
 
     # Add image
     cmd.append(NAABU_DOCKER_IMAGE)
 
     # Input/Output
     cmd.extend(["-list", f"/targets/{targets_filename}"])
+    # Resolve the hostnames as the DNS step did (recon/helpers/system_resolvers.py).
+    from recon.helpers.system_resolvers import resolver_args
+    cmd.extend(resolver_args())
     cmd.extend(["-o", f"/output/{output_filename}"])
     cmd.append("-json")
     cmd.append("-silent")
@@ -311,7 +337,33 @@ def build_naabu_command(targets_file: str, output_file: str, settings: dict) -> 
 # Result Parsing
 # =============================================================================
 
-def parse_naabu_output(output_file: str, settings: dict = None) -> Dict:
+def _add_port_detail(entry: dict, port: int, protocol: str, ip: Optional[str] = None) -> bool:
+    """Add an open port to a by_host entry; False when it is already there.
+
+    With ``ip`` (a domain run) the detail names the address the port was found
+    on, and a port is listed once per address: a name's addresses can have
+    different ports open, and the graph writer puts each detail under its own
+    ``ip``, else under the entry's first address. Without it (IP mode, whose
+    by_host is keyed by address) a port is listed once per entry.
+    """
+    details = entry["port_details"]
+    if ip:
+        if any(d.get("port") == port and d.get("ip") == ip for d in details):
+            return False
+    elif port in entry["ports"]:
+        return False
+    if port not in entry["ports"]:
+        entry["ports"].append(port)
+    detail = {"port": port, "protocol": protocol, "service": get_service_name(port)}
+    if ip:
+        detail["ip"] = ip
+    details.append(detail)
+    return True
+
+
+def parse_naabu_output(output_file: str, settings: dict = None,
+                       ip_to_hostnames: Optional[Dict[str, list]] = None, *,
+                       ip_mode: bool = False) -> Dict:
     """
     Parse Naabu JSON Lines output into structured format.
 
@@ -324,6 +376,14 @@ def parse_naabu_output(output_file: str, settings: dict = None) -> Dict:
         settings: Optional settings dict; when provided, AI surface recon
             port-catalogue annotation runs against each port_details entry
             (gated by PORT_SCAN_AI_PORT_CATALOG_ENABLED).
+
+        ip_to_hostnames: the run's own names per address (extract_targets_from_recon).
+            naabu 2.6 writes no "host" for any target, a hostname included, so
+            every name that resolves to a scanned address takes that address's
+            open ports: by_host is what httpx probes, and keyed by address alone
+            no virtual host is ever probed.
+        ip_mode: an IP-mode run. A domain run tags every port detail with the
+            address it was found on (_add_port_detail); IP mode keeps its shape.
 
     Returns:
         Structured dictionary with by_host, by_ip, and summary sections
@@ -368,11 +428,25 @@ def parse_naabu_output(output_file: str, settings: dict = None) -> Dict:
             if port:
                 all_ports.add(port)
 
+            # naabu omits "host" entirely when the target was a bare IP with no
+            # reverse DNS, and by_host is the ONLY source of Port/Service nodes
+            # (port_mixin reads by_ip for CDN fields alone). So an IP-mode scan of
+            # a PTR-less target used to produce an IP node with no ports at all,
+            # and every port-keyed consumer downstream -- Service enrichment,
+            # tlsx's tls_service_hint, the partial-recon input list -- had
+            # nothing to attach to. Key it by the IP, which is what the
+            # partial-recon path already does for user-supplied IPs.
+            #
+            # Deliberately a separate name: `host` stays empty so the IP is not
+            # appended to by_ip[...]["hostnames"], which callers read as real
+            # hostnames (SNI, cert subject matching, httpx vhosts).
+            host_key = host or ip
+
             # Organize by host
-            if host:
-                if host not in by_host:
-                    by_host[host] = {
-                        "host": host,
+            if host_key:
+                if host_key not in by_host:
+                    by_host[host_key] = {
+                        "host": host_key,
                         "ip": ip,
                         "ports": [],
                         "port_details": [],
@@ -380,16 +454,8 @@ def parse_naabu_output(output_file: str, settings: dict = None) -> Dict:
                         "is_cdn": bool(cdn or cdn_name)
                     }
 
-                if port and port not in by_host[host]["ports"]:
-                    by_host[host]["ports"].append(port)
-
-                    # Determine service based on common port mappings
-                    service = get_service_name(port)
-                    by_host[host]["port_details"].append({
-                        "port": port,
-                        "protocol": "tcp",
-                        "service": service
-                    })
+                if port:
+                    _add_port_detail(by_host[host_key], port, "tcp", None if ip_mode else ip)
 
             # Organize by IP
             if ip:
@@ -407,6 +473,19 @@ def parse_naabu_output(output_file: str, settings: dict = None) -> Dict:
 
                 if port and port not in by_ip[ip]["ports"]:
                     by_ip[ip]["ports"].append(port)
+
+    for ip, ip_entry in by_ip.items():
+        for name in (ip_to_hostnames or {}).get(ip) or []:
+            if not isinstance(name, str) or not name or name in by_host:
+                continue
+            by_host[name] = {
+                "host": name, "ip": ip, "ports": [], "port_details": [],
+                "cdn": ip_entry.get("cdn"), "is_cdn": ip_entry.get("is_cdn", False),
+            }
+            for p in ip_entry["ports"]:
+                _add_port_detail(by_host[name], p, "tcp", None if ip_mode else ip)
+            if name not in ip_entry["hostnames"]:
+                ip_entry["hostnames"].append(name)
 
     # Sort ports
     for host in by_host:
@@ -464,6 +543,35 @@ def fix_file_ownership(file_path: Path) -> None:
         pass  # Silently ignore if we can't change ownership
 
 
+def _targets_without_ports(targets: List[str], results: Dict) -> List[str]:
+    """The targets a cut naabu wrote no open port for: it did not finish them,
+    so they are not known to have none."""
+    found = set(results.get("by_host") or {}) | set(results.get("by_ip") or {})
+    return [t for t in targets if t not in found]
+
+
+def _note_naabu_cut(targets: List[str], unscanned: List[str], kept_ports: bool, reason: str) -> None:
+    """Record what a naabu run cut by its timeout did not port-scan. Never raises.
+
+    With the ports it did write kept, the downstream tools probe only those,
+    so no tool re-checked the hosts it left without one: they are cut for
+    every source. With nothing written there is no port data at all, as for a
+    failed scan: httpx falls back to the DNS names and the pipeline keeps
+    nmap's findings, so this is a coverage gap only.
+    """
+    try:
+        from recon.helpers import circuit_breaker
+        if kept_ports:
+            if unscanned:
+                circuit_breaker.note_degraded("port_scan", hosts=unscanned, host_source="naabu",
+                                              reason=reason)
+        else:
+            circuit_breaker.note_degraded("port_scan", entries=[
+                {"source": "naabu", "reason": reason, "skipped": len(targets)}])
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # =============================================================================
 # Main Scan Function
 # =============================================================================
@@ -505,6 +613,7 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             ("NAABU_THREADS", "Performance"),
             ("NAABU_TIMEOUT", "Performance"),
             ("NAABU_RETRIES", "Performance"),
+            ("NAABU_RUN_TIMEOUT", "Performance"),
             ("NAABU_SCAN_TYPE", "Behavior"),
             ("NAABU_EXCLUDE_CDN", "Behavior"),
             ("NAABU_DISPLAY_CDN", "Behavior"),
@@ -515,7 +624,7 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
     )
 
     # Extract settings from passed dict
-    NAABU_DOCKER_IMAGE = settings.get('NAABU_DOCKER_IMAGE', 'projectdiscovery/naabu:latest')
+    NAABU_DOCKER_IMAGE = settings.get('NAABU_DOCKER_IMAGE', 'projectdiscovery/naabu@sha256:67c120a669954b768354197fc04328e08027898dc821bc8f276b3e26cd21f6aa')
     NAABU_TOP_PORTS = settings.get('NAABU_TOP_PORTS', '1000')
     NAABU_CUSTOM_PORTS = settings.get('NAABU_CUSTOM_PORTS', '')
     NAABU_RATE_LIMIT = settings.get('NAABU_RATE_LIMIT', 1000)
@@ -539,9 +648,12 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
 
     # Extract targets
     print("[*][Naabu] Extracting targets from recon data...")
-    unique_ips, unique_hostnames, ip_to_hostnames = extract_targets_from_recon(recon_data)
+    unique_ips, unique_hostnames, ip_to_hostnames = extract_targets_from_recon(recon_data, settings)
 
-    # Combine targets - prefer hostnames for better accuracy
+    # Every name and every address. The filter removes nothing, because
+    # ip_to_hostnames is keyed by address, so an address is scanned even when
+    # a name of its is too. In IP mode (and under an RoE IP rule) there are no
+    # names here at all: the addresses only, each once.
     all_targets = list(unique_hostnames) + [ip for ip in unique_ips if ip not in [
         h_ip for h in unique_hostnames for h_ip in ip_to_hostnames.get(h, [])
     ]]
@@ -554,8 +666,9 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
     print(f"[*][Naabu] Total targets to scan: {len(all_targets)}")
 
     # Create temp directory for scan files
-    # Use /tmp/redamon to avoid spaces in paths (snap Docker issue)
-    scan_temp_dir = Path("/tmp/redamon/.naabu_temp")
+    # Use /tmp/redamon to avoid spaces in paths (snap Docker issue). One dir per
+    # run: concurrent scans share /tmp/redamon, and the cleanup below empties it.
+    scan_temp_dir = Path(f"/tmp/redamon/.naabu_temp_{uuid.uuid4().hex[:12]}")
     scan_temp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -567,9 +680,6 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
 
         # Set output file
         naabu_output = scan_temp_dir / "naabu_output.json"
-
-        # Build and run command
-        cmd = build_naabu_command(str(targets_file), str(naabu_output), settings)
 
         print(f"[*][Naabu] Starting scan...")
         print(f"[*][Naabu] Scan type: {'SYN' if NAABU_SCAN_TYPE == 's' else 'CONNECT'}")
@@ -588,18 +698,29 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
         start_time = datetime.now()
 
         # Execute scan with fallback mechanism
+        from recon.helpers import tool_log
+        from recon.helpers.docker_helpers import kill_container, tool_container_name
         scan_succeeded = False
+        timed_out = False
+        run_timeout = int(settings.get('NAABU_RUN_TIMEOUT', 1800))
         actual_scan_type = NAABU_SCAN_TYPE
 
         for attempt, scan_type in enumerate([NAABU_SCAN_TYPE, 'c'] if NAABU_SCAN_TYPE == 's' else [NAABU_SCAN_TYPE]):
+            # One name per attempt: a timeout kills the container by it.
+            container_name = tool_container_name("naabu")
             if attempt > 0:
                 # Retry with CONNECT scan after SYN scan failed
                 print(f"[*][Naabu] Retrying with CONNECT scan...")
                 settings_copy = settings.copy()
                 settings_copy['NAABU_SCAN_TYPE'] = 'c'
-                cmd = build_naabu_command(str(targets_file), str(naabu_output), settings_copy)
+                cmd = build_naabu_command(str(targets_file), str(naabu_output), settings_copy,
+                                          container_name=container_name)
                 actual_scan_type = 'c'
+            else:
+                cmd = build_naabu_command(str(targets_file), str(naabu_output), settings,
+                                          container_name=container_name)
 
+            attempt_start = datetime.now()
             process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -607,7 +728,29 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
                 text=True
             )
 
-            _, stderr = process.communicate(timeout=1800)  # 30 min timeout
+            try:
+                stdout, stderr = process.communicate(timeout=run_timeout)
+            except subprocess.TimeoutExpired:
+                # Killing the docker CLI alone leaves the container scanning.
+                # No CONNECT retry: the budget is spent.
+                print(f"[!][Naabu] Scan timed out after {run_timeout}s -- stopping it, "
+                      f"keeping the ports it wrote")
+                kill_container(container_name)
+                stdout = stderr = ""
+                try:
+                    process.kill()
+                    stdout, stderr = process.communicate(timeout=10)
+                except Exception:  # noqa: BLE001
+                    pass
+                timed_out = True
+                tool_log.record("naabu", cmd, rc=None,
+                                duration_s=(datetime.now() - attempt_start).total_seconds(),
+                                stdout=stdout, stderr=stderr, timed_out=True,
+                                files=[str(naabu_output)])
+                break
+            tool_log.record("naabu", cmd, rc=process.returncode,
+                            duration_s=(datetime.now() - attempt_start).total_seconds(),
+                            stdout=stdout, stderr=stderr, files=[str(naabu_output)])
 
             # Check for SIGSEGV crash (common in SYN mode)
             if 'SIGSEGV' in stderr or 'segmentation' in stderr.lower():
@@ -641,15 +784,29 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
         end_time = datetime.now()
         duration = (end_time - start_time).total_seconds()
 
-        if not scan_succeeded and not naabu_output.exists():
+        if not timed_out and not scan_succeeded and not naabu_output.exists():
             print(f"[!][Naabu] All scan attempts failed")
             return recon_data
 
         # Parse results
         print(f"[*][Naabu] Parsing results...")
-        results = parse_naabu_output(str(naabu_output), settings=settings)
+        results = parse_naabu_output(str(naabu_output), settings=settings,
+                                     ip_mode=bool((recon_data.get("metadata") or {}).get("ip_mode")),
+                                     ip_to_hostnames=ip_to_hostnames)
         if results.get("summary", {}).get("ai_ports_annotated"):
             print(f"[+][Naabu] AI port catalog matched {results['summary']['ai_ports_annotated']} port(s)")
+
+        unscanned = []
+        if timed_out:
+            unscanned = _targets_without_ports(all_targets, results)
+            _note_naabu_cut(all_targets, unscanned, bool(results["by_host"]),
+                            f"naabu timed out after {run_timeout}s")
+            if not results["by_host"]:
+                # An empty port list would read as "no open port anywhere".
+                print(f"[!][Naabu] Nothing was written before the timeout - no port data")
+                return recon_data
+            print(f"[!][Naabu] {len(unscanned)} of {len(all_targets)} target(s) got no port "
+                  f"before the timeout; their earlier findings are kept")
 
         # Build final structure
         naabu_results = {
@@ -672,10 +829,18 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
             "ip_to_hostnames": ip_to_hostnames,
             "summary": results["summary"]
         }
+        if timed_out:
+            # port_coverage reads these: a port of a target the cut run never
+            # reached is unknown, never closed. Listed here, before masscan's
+            # rows are merged into by_ip and hide which ones naabu wrote.
+            naabu_results["scan_metadata"].update(timed_out=True, unchecked_targets=unscanned)
 
         # Print summary
         summary = results["summary"]
-        print(f"[✓][Naabu] Scan completed in {duration:.1f} seconds")
+        if timed_out:
+            print(f"[!][Naabu] Scan cut at its {run_timeout}s timeout")
+        else:
+            print(f"[✓][Naabu] Scan completed in {duration:.1f} seconds")
         if actual_scan_type != NAABU_SCAN_TYPE:
             print(f"[*][Naabu] Note: Used CONNECT scan (SYN scan crashed)")
         print(f"[+][Naabu] Hosts with open ports: {summary['hosts_with_open_ports']}")
@@ -701,9 +866,6 @@ def run_port_scan(recon_data: dict, output_file: Path = None, settings: dict = N
 
         return recon_data
 
-    except subprocess.TimeoutExpired:
-        print("[!][Naabu] Scan timed out after 30 minutes")
-        return recon_data
     except Exception as e:
         print(f"[!][Naabu] Error during scan: {e}")
         return recon_data
@@ -763,7 +925,9 @@ def run_port_scan_isolated(recon_data: dict, settings: dict = None) -> dict:
         or empty dict if scan produced no results.
     """
     import copy
-    snapshot = copy.copy(recon_data)  # shallow copy — safe for read-only access
+    # Deep, not shallow: the fan-out hands every worker one shared copy, which
+    # a nested write would change under the others' copies.
+    snapshot = copy.deepcopy(recon_data)
     run_port_scan(snapshot, output_file=None, settings=settings)
     return snapshot.get("port_scan", {})
 

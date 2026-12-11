@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireUserAccess } from '@/lib/session'
 import prisma from '@/lib/prisma'
+import { internalError } from '@/lib/routeErrors'
+import { requireSelfPermission } from '@/lib/authz/selfService'
 
 interface RouteParams {
   params: Promise<{ id: string }>
@@ -33,6 +35,11 @@ const BUILT_IN_SKILLS = [
     description: 'RCE / command injection, SSTI across templating engines, deserialization gadget chains (ysoserial), eval / OGNL / SpEL injection, and media-pipeline RCE',
   },
   {
+    id: 'deserialization',
+    name: 'Insecure Deserialization',
+    description: 'Confirms recon serialized-object candidates (Java, PHP, Python, .NET, Ruby, polymorphic JSON/XML/YAML, Hessian) with a non-destructive oracle (out-of-band callback, timing or error differential), then escalates to a gated gadget chain',
+  },
+  {
     id: 'path_traversal',
     name: 'Path Traversal / LFI / RFI',
     description: 'Arbitrary file read via path traversal, Local File Inclusion, Remote File Inclusion, PHP wrapper chains (php://filter, data://, expect://), log poisoning, and Zip Slip archive-extraction tests',
@@ -41,6 +48,11 @@ const BUILT_IN_SKILLS = [
     id: 'access_control',
     name: 'Broken Access Control',
     description: 'Authorization bypass: forced browsing, IDOR / BOLA, vertical/horizontal privilege escalation, HTTP verb tampering, 401/403 path-normalization and trust-header bypass, hidden-field / role tampering, JWT attacks, and CORS/GraphQL authz flaws',
+  },
+  {
+    id: 'http_request_smuggling',
+    name: 'HTTP Request Smuggling / Desync',
+    description: 'Desync a front proxy / load balancer / CDN / cache from the back-end app via CL.TE / TE.CL / TE.TE, obfuscated Transfer-Encoding, and CL.0 framing disagreements to bypass front-enforced access controls, poison another user\'s request, or reach internal-only hosts',
   },
   {
     id: 'xxe',
@@ -73,8 +85,10 @@ const BUILT_IN_SKILLS = [
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
-    const __denied = await requireUserAccess(request, id)
+    const __denied = await requireUserAccess(request, id, { mode: 'read' })
     if (__denied) return __denied
+    const selfRefused = await requireSelfPermission(request, id, 'self:attack_skills')
+    if (selfRefused) return selfRefused
 
     const userSkills = await prisma.userAttackSkill.findMany({
       where: { userId: id },
@@ -87,10 +101,6 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       user: userSkills,
     })
   } catch (error) {
-    console.error('Failed to fetch available attack skills:', error)
-    return NextResponse.json(
-      { error: 'Failed to fetch available attack skills' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to fetch available attack skills')
   }
 }

@@ -22,12 +22,55 @@
 /** Added to a finding an operator suppressed; never a node's own type. */
 export const MUTED_LABEL = 'Muted'
 
-/** A WHERE fragment excluding suppressed findings bound to `variable`. */
+/**
+ * A WHERE fragment excluding findings that should not be counted or shown.
+ *
+ * Two things, because they mean the same thing to a reader: a finding an
+ * operator suppressed, and one a scanner has stopped reporting.
+ *
+ * The second is new with ingest-then-prune (X7). A muted or human-judged
+ * finding is no longer DELETED when its scanner stops finding it - deleting it
+ * took the operator's own verdict with it - so it is kept and stamped
+ * `stale_since` instead. Without this clause every one of the ~97 read sites
+ * would start counting resolved findings as live, which is the exact opposite
+ * of what a prune is for.
+ */
 export function notMuted(variable: string): string {
-  return `NONE(l IN labels(${variable}) WHERE l = '${MUTED_LABEL}')`
+  return (
+    `NONE(l IN labels(${variable}) WHERE l = '${MUTED_LABEL}') ` +
+    `AND ${variable}.stale_since IS NULL`
+  )
 }
 
 /** `notMuted` for several variables at once, ANDed together. */
 export function noneMuted(...variables: string[]): string {
   return variables.map(notMuted).join(' AND ')
+}
+
+/**
+ * The recon sources that write leads for the agent to confirm:
+ * `:Vulnerability {needs_agent_confirmation:true, severity:'info'}` nodes that
+ * only become real once an agent skill lands a CONFIRMS edge (serialized_scan
+ * for deserialization, route_exposure for unauthenticated routes and exposed
+ * data). route_exposure also writes signature-proven findings under the same
+ * source; those carry needs_agent_confirmation=false and pass the predicate.
+ */
+export const AGENT_CANDIDATE_SOURCES = ['serialized_scan', 'route_exposure'] as const
+
+/**
+ * A WHERE fragment excluding an UNCONFIRMED agent-confirmation candidate.
+ *
+ * The graph screen, Node Inspector and Priority Board intentionally keep
+ * showing these leads, but the client report and the Insights analytics are
+ * deliverable surfaces that must not count an unconfirmed `info` candidate as a
+ * real vulnerability (plan §12-D). This is NOT a mute: the candidate stays
+ * unmuted so the agent's `query_graph` can read it.
+ */
+export function agentCandidateConfirmedOrNA(variable: string): string {
+  const sources = AGENT_CANDIDATE_SOURCES.map(s => `'${s}'`).join(', ')
+  return (
+    `NOT (${variable}.source IN [${sources}] ` +
+    `AND coalesce(${variable}.needs_agent_confirmation, false) = true ` +
+    `AND NOT EXISTS { (:ChainFinding)-[:CONFIRMS]->(${variable}) })`
+  )
 }

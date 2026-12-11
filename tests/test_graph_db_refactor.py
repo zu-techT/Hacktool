@@ -40,6 +40,10 @@ _schema = _load("graph_db.schema",            "graph_db/schema.py")
 sys.modules.setdefault("graph_db", MagicMock())
 sys.modules["graph_db.schema"] = _schema
 sys.modules["graph_db.cpe_resolver"] = _cpe
+# base_mixin imports the prune keep-check from node_filters.guards (stdlib only);
+# with graph_db mocked it resolves only when the real module is pre-registered.
+sys.modules.setdefault("graph_db.node_filters", MagicMock())
+_load("graph_db.node_filters.guards", "graph_db/node_filters/guards.py")
 _base = _load("graph_db.mixins.base_mixin",   "graph_db/mixins/base_mixin.py")
 
 
@@ -65,6 +69,7 @@ class TestSyntax(unittest.TestCase):
         "graph_db/mixins/recon/resource_mixin.py",
         "graph_db/mixins/recon/js_recon_mixin.py",
         "graph_db/mixins/recon/user_input_mixin.py",
+        "graph_db/mixins/tenancy_mixin.py",
     ]
 
     def test_all_files_parse(self):
@@ -135,14 +140,25 @@ class TestSyntax(unittest.TestCase):
                                     )
 
     def test_no_bare_module_code_in_mixins(self):
-        """No if __name__ == '__main__' blocks inside mixin files."""
+        """No `if __name__ == '__main__'` block, and no module-level side effect.
+
+        It used to assert `'__name__' not in src`, which also banned
+        `logging.getLogger(__name__)` - the idiomatic module logger, and not a
+        side effect at all. Checked against the AST now, so it catches the
+        thing it names and nothing else.
+        """
         mixin_files = [f for f in self.FILES
                        if "mixin" in f and f.endswith(".py") and "__init__" not in f]
         for fpath in mixin_files:
             with self.subTest(file=fpath):
-                src = open(os.path.join(_REPO, fpath)).read()
-                self.assertNotIn('__name__', src,
-                                 f"__main__ block found in mixin {fpath}")
+                tree = ast.parse(open(os.path.join(_REPO, fpath)).read())
+                for node in tree.body:
+                    if not isinstance(node, ast.If):
+                        continue
+                    guard = ast.dump(node.test)
+                    self.assertNotIn(
+                        "__name__", guard,
+                        f"__main__ block found in mixin {fpath}")
 
 
 # ─── METHOD PRESENCE TESTS ────────────────────────────────────────────────────
@@ -194,6 +210,7 @@ class TestMethodPresence(unittest.TestCase):
                 "_extract_gvm_technologies", "_merge_gvm_technology",
                 "_parse_traceroute", "update_graph_from_gvm_scan",
             },
+            "graph_db/mixins/tenancy_mixin.py": {"retenant_project"},
             "graph_db/mixins/secret_mixin.py": {
                 "clear_github_hunt_data", "update_graph_from_github_hunt",
                 "clear_trufflehog_data", "update_graph_from_trufflehog",
@@ -236,7 +253,8 @@ class TestNeo4jClientOrchestrator(unittest.TestCase):
         bases = [b.id if isinstance(b, ast.Name) else b.attr for b in cls.bases]
         self.assertEqual(bases,
                          ["BaseMixin", "ReconMixin", "GvmMixin", "SecretMixin", "OsintMixin",
-                          "GraphQLMixin", "CacheMixin", "SupplyChainMixin"])
+                          "GraphQLMixin", "CacheMixin", "SupplyChainMixin", "NodeFilterMixin",
+                          "TenancyMixin"])
 
     def test_init_py_unchanged(self):
         src = open(os.path.join(_REPO, "graph_db/__init__.py")).read()

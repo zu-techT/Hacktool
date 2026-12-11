@@ -11,11 +11,61 @@ import os
 import logging
 import contextvars
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+
+# The engagement-limit derivation, shared with recon and the orchestrator so the
+# three services cannot disagree about whether a project's limits are live.
+from recon_settings.engagement import derive_roe_enabled
+import scope_groups as _scope_groups
 
 logger = logging.getLogger(__name__)
 
 INTERNAL_HEADERS = {"X-Internal-Key": os.environ.get("INTERNAL_API_KEY", "")}
+
+# =============================================================================
+# GRAPH COMPANION TOOLS — one switch for three verbs
+# =============================================================================
+# graph_schema and graph_summary are the support acts for query_graph: what the
+# graph MEANS and what this project actually HAS. The operator sees one tool;
+# enabling query_graph grants all three, and {"query_graph": []} turns all three
+# off. There is no second checkbox anywhere, and no Prisma, frontend or jsonb
+# change - which is the point, because a new TOOL_PHASE_MAP key would be
+# permanently disabled on every existing project until someone backfilled it.
+#
+# Neither belongs in DANGEROUS_TOOLS: both are read-only, send no target
+# traffic, and so have no stealth rule, RoE category or confirmation gate.
+GRAPH_COMPANION_TOOLS = frozenset({"graph_schema", "graph_summary"})
+
+# Tradecraft 2.0's search and the librarian follow tradecraft_lookup's phases, for the reasons
+# above, and only in a run whose catalog is 2.0; the librarian also only while its owner's
+# Librarian use is Agent decides (TRADECRAFT_ASK). That row defaults to every phase (owner
+# decision 2026-11-17): the three read only the run owner's library and its resources' own
+# sites, never the target, so none of them is dangerous in any phase. Projects that still held
+# the old default (exploitation and post-exploitation) are moved once by
+# webapp/scripts/backfill-tradecraft-phases.mjs; a row a person changed is kept.
+TRADECRAFT_COMPANION_TOOLS = frozenset({"tradecraft_search", "tradecraft_ask"})
+
+# `wordlists` (the read-only wordlist catalog search) rides on the tools that read wordlists:
+# it is offered in a phase when ANY of them is, so a project that turns kali_shell off but
+# keeps execute_ffuf still gets it and its map. Not a TOOL_PHASE_MAP key, for the reasons
+# above, and not dangerous: it reads local files in the sandbox and sends nothing.
+WORDLIST_CONSUMER_TOOLS = frozenset({
+    "kali_shell", "execute_ffuf", "execute_hydra", "execute_arjun", "execute_wpscan",
+    "execute_amass", "execute_nmap", "execute_nuclei", "metasploit_console", "execute_httpx",
+    "execute_code", "execute_playwright", "proxy_brain",
+})
+WORDLIST_COMPANION_TOOLS = frozenset({"wordlists"})
+
+# White-box code tools (code_intel/__init__.py CODE_TOOL_NAMES): `code_analyst` is the Tool Matrix
+# row and the ten primitives follow it, for the same reasons as the graph companions. Spelled out
+# here so this module imports nothing heavy; tests/test_code_intel_gate.py keeps the two equal.
+_CODE_TOOL_NAMES = frozenset({
+    "code_analyst", "code_brief", "code_routes", "code_locate", "code_tree", "code_find", "code_grep",
+    "code_read", "code_symbols", "code_definition", "code_references", "code_coverage",
+})
+#: The primitives that ride on the `code_analyst` row (the Tool Matrix and the RoE vocabulary
+#: name only the row, so forbidding it forbids them: roe_gate.companion_tools_by_parent).
+CODE_COMPANION_TOOLS = _CODE_TOOL_NAMES - {"code_analyst"}
 
 # =============================================================================
 # DANGEROUS TOOLS — require manual confirmation before execution
@@ -34,6 +84,18 @@ DANGEROUS_TOOLS = frozenset({
     # (registry egress). execute_osv_scanner is passive/offline -> NOT dangerous.
     'execute_guarddog',
 })
+
+
+def is_dangerous_call(tool_name: str | None, tool_args: Any = None) -> bool:
+    """Whether a call needs the person's confirmation: a dangerous tool, or a
+    `job_spawn` that would start one. The phase check and the RoE gate already
+    look through `job_spawn` (roe_gate._dispatched_tools); without this, any
+    dangerous tool ran unconfirmed as a background job."""
+    if tool_name in DANGEROUS_TOOLS:
+        return True
+    if tool_name == 'job_spawn' and isinstance(tool_args, dict):
+        return tool_args.get('tool_name') in DANGEROUS_TOOLS
+    return False
 
 # =============================================================================
 # FIRETEAM MUTEX GROUPS — tools with singleton state inside Kali sandbox
@@ -64,11 +126,21 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     # the agent's target-facing tools (same flag recon reads).
     'CAPTURE_PROXY_ENABLED': False,
 
+    # Unified authenticated-session profile (the whole ProjectAuthProfile row,
+    # or None). Fetched with the internal key, so it carries the plaintext
+    # authValue/extraHeaders; attached to in-scope replay/browser sends.
+    'AUTH_PROFILE': None,
+
     # Stealth Mode
     'STEALTH_MODE': False,
 
     # Agent Guardrail
     'AGENT_GUARDRAIL_ENABLED': True,
+
+    # A chain finding that names a weakness on a host recon knows also becomes
+    # a Vulnerability {source: "agent"} on the Priority Board. Off keeps chat
+    # findings as session history only; the ones already promoted stay.
+    'AGENT_VULN_PROMOTION': True,
 
     # Fireteam (multi-agent deployment). Gated by PERSISTENT_CHECKPOINTER=true.
     'PERSISTENT_CHECKPOINTER': True,             # master prerequisite for FIRETEAM_ENABLED
@@ -129,19 +201,6 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     'PAYLOAD_USE_HTTPS': False,
     'NGROK_TUNNEL_ENABLED': False,
     'CHISEL_TUNNEL_ENABLED': False,
-
-    # Tradecraft Lookup tool
-    # (Output truncation is delegated to the global TOOL_OUTPUT_MAX_CHARS so
-    # tradecraft results follow the same cap as every other tool.)
-    'TRADECRAFT_TOOL_ENABLED': True,
-    'TRADECRAFT_FETCH_TIMEOUT': 30,
-    'TRADECRAFT_DEFAULT_TTL_SEC': 86400,
-    'TRADECRAFT_TIER2_THRESHOLD_BYTES': 800,
-    'TRADECRAFT_SECTION_PICKER_MODEL': 'claude-haiku-4-5-20251001',
-    'TRADECRAFT_CRAWL_MAX_PAGES': 30,
-    'TRADECRAFT_CRAWL_MAX_LLM_CALLS': 20,
-    'TRADECRAFT_CRAWL_TIME_BUDGET_SEC': 180,
-    'TRADECRAFT_CRAWL_MAX_DEPTH': 3,
 
     # Agent Limits
     'MAX_ITERATIONS': 100,
@@ -247,11 +306,18 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     # Logging
     'LOG_MAX_MB': 10,
     'LOG_BACKUP_COUNT': 5,
+    # The chat's log switch and level (normal | verbose | debug), per project and
+    # read every turn into the run's LogPolicy. `debug` also overrides
+    # LOG_LLM_VERBOSE and LOG_TOOL_OUTPUT_MAX_CHARS in that run's settings only.
+    'LOG_AGENT_ENABLED': True,
+    'LOG_AGENT_LEVEL': 'normal',
     # Process-global, read once at startup by logging_config.setup_logging: when
-    # True, each session's records go to logs/agent.<session_id>.log (with
-    # agent.log kept as the fallback for unscoped records).
+    # True, each run's records go to its own file under the logs root
+    # (projects/<pid>/agent/<key>/session.log, or its triage/codefix entry), and
+    # records of no run to system/agent/agent.log; when False, every record goes
+    # to that one system file.
     'LOG_PER_SESSION': True,
-    # Emit the machine-readable per-session event stream (agent.<sid>.events.jsonl).
+    # Emit the machine-readable per-session event stream (events.jsonl in the session's log folder).
     'LOG_EVENT_STREAM': True,
     # When True, dump the full system prompt EVERY iteration and the raw LLM
     # response. Off by default: the full prompt is logged once (iteration 1) and
@@ -296,7 +362,10 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
         'execute_guarddog': ['informational', 'exploitation'],
         'shodan': ['informational', 'exploitation', 'post_exploitation'],
         'google_dork': ['informational'],
-        'tradecraft_lookup': ['exploitation', 'post_exploitation'],
+        'tradecraft_lookup': ['informational', 'exploitation', 'post_exploitation'],
+        # White-box: the row every code_* tool follows (CODE_COMPANION_TOOLS). Offered only in a
+        # session a person switched to white-box with a bound snapshot; read-only, no target traffic.
+        'code_analyst': ['informational', 'exploitation', 'post_exploitation'],
     },
 
     # User-managed MCP servers (UI-driven, see /settings/mcp). Stored as raw
@@ -358,6 +427,7 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     'RCE_OOB_CALLBACK_ENABLED': True,         # Allow interactsh DNS/HTTP oracle for blind-RCE detection (sends probes via oast.fun)
     'RCE_DESERIALIZATION_ENABLED': True,      # Include the Java/PHP/Python/Ruby deserialization gadget workflow (ysoserial) in the RCE prompt
     'RCE_AGGRESSIVE_PAYLOADS': False,         # If True, permit Step 7: file write, persistent web shells, container/k8s escape probes. Default False = read-only proofs only.
+    'RCE_HEAPDUMP_ANALYSIS_ENABLED': False,   # Route exposure: download an exposed heap dump once, count credential shapes, delete it. Also needs RoE exfiltration + data handling.
 
     # Path Traversal / LFI / RFI Testing
     'PATH_TRAVERSAL_OOB_CALLBACK_ENABLED': True,        # Allow interactsh OOB oracle for RFI / blind-LFI detection (sends probes via oast.fun)
@@ -366,11 +436,27 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     'PATH_TRAVERSAL_PAYLOAD_REFERENCE_ENABLED': True,   # Inject the encoding / bypass / wrapper payload reference (~3 KB extra). Disable for a leaner prompt.
     'PATH_TRAVERSAL_REQUEST_TIMEOUT': 10,               # curl --max-time / --connect-timeout for traversal probes (seconds)
     'PATH_TRAVERSAL_OOB_PROVIDER': 'oast.fun',          # interactsh-client server for RFI / OOB callbacks. Override when oast.fun is blocked.
+    'PATH_TRAVERSAL_GIT_RECONSTRUCT_ENABLED': False,    # Route exposure: rebuild an exposed .git in kali, count its secrets, delete it. Also needs RoE data exfiltration.
+    'PATH_TRAVERSAL_VALIDATE_SECRETS_ENABLED': False,   # Route exposure: one identity-only provider call per secret found in an exposed file.
+
+    # Mirror of the recon module's switch (the same Prisma column): the
+    # access_control, path_traversal and rce route-exposure parts load only
+    # while the project runs it. The agent never writes it.
+    'ROUTE_EXPOSURE_ENABLED': False,
+
+    # Insecure Deserialization Testing
+    'DESERIALIZATION_OOB_CALLBACK_ENABLED': True,       # Allow the non-destructive interactsh OOB oracle (URLDNS / pickle-DNS) that confirms a sink deserializes attacker bytes with zero impact
+    'DESERIALIZATION_EXEC_GADGETS_ENABLED': False,      # GATED OFF by default: when True, Step 7 delivers a code-execution gadget chain (ysoserial / phpggc / pickle __reduce__). Default confirms with the oracle only.
+    'DESERIALIZATION_OOB_PROVIDER': 'oast.fun',         # interactsh-client server for the deserialization OOB oracle. Override when oast.fun is blocked.
+    'DESERIALIZATION_TIMING_ENABLED': True,             # Allow the timing channel; it holds a request open on the target until a timeout
+    'DESERIALIZATION_FIND_SINKS_ENABLED': True,         # PART B: sweep inputs for sinks recon never flagged. Off = confirm recon candidates only
+    'DESERIALIZATION_RUNTIMES': 'java,java_typed,python,php,node,ruby,dotnet',  # Which per-runtime oracle blocks ship in the prompt
+    'DESERIALIZATION_PHAR_ENABLED': False,              # PHAR polyglot sub-section; it uploads a file to the target
 
     # Attack Skill Configuration
     'ATTACK_SKILL_CONFIG': {
         'builtIn': {
-            'cve_exploit': True,
+            'cve_exploit': False,
             'brute_force_credential_guess': False,
             'phishing_social_engineering': False,
             'denial_of_service': False,
@@ -378,15 +464,28 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
             'xss': True,
             'ssrf': True,
             'rce': True,
+            # Gated OFF by default (like http_request_smuggling): an operator opts
+            # in per project once the exec-gadget / egress decision is settled. A
+            # missing key reads as OFF in both the UI and get_enabled_builtin_skills.
+            'deserialization': False,
             'path_traversal': True,
             'access_control': True,
-            'http_request_smuggling': True,
+            # Fail-closed OFF: execute_code / kali_shell raw sockets bypass check_egress,
+            # the capture proxy AND the non-disableable is_hard_blocked tool guardrail
+            # (it is enforced only against declared in-scope domains, never the host a
+            # raw socket dials), and redamon.finding() does not persist. Operators enable
+            # this per project once the go-live egress/RoE decision is settled.
+            'http_request_smuggling': False,
             'xxe': True,
             'crypto_attack': True,
         },
         'user': {},
     },
     'USER_ATTACK_SKILLS': [],  # Populated from DB when user skills are enabled
+    # Approved plugin overrides of built-in skill parts ({"<skill>/<part>": entry}),
+    # delivered by the webapp only to the master key and only while the plugin
+    # platform is on. Read by prompts/skill_part_seam.py; never mutated.
+    'SKILL_TEXT_OVERRIDES': {},
 
     # Legacy (deprecated — kept for backward compat)
     'BRUTE_FORCE_MAX_WORDLIST_ATTEMPTS': 3,
@@ -432,13 +531,229 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
 }
 
 
-def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
+# The Project column behind every agent setting that has one. fetch_agent_settings
+# reads each column through this map and /defaults names each default after it,
+# so both directions use the real column name. A naming rule cannot do that: the
+# ssrf*, rce*, sqli*, pathTraversal* and deserialization* families, authProfile and
+# agentGuardrailEnabled fit no prefix, and a setting left out here is never loaded.
+AGENT_SETTING_COLUMNS: dict[str, str] = {
+    'OPENAI_MODEL': 'agentOpenaiModel',
+    'INFORMATIONAL_SYSTEM_PROMPT': 'agentInformationalSystemPrompt',
+    'EXPL_SYSTEM_PROMPT': 'agentExplSystemPrompt',
+    'POST_EXPL_SYSTEM_PROMPT': 'agentPostExplSystemPrompt',
+    'ACTIVATE_POST_EXPL_PHASE': 'agentActivatePostExplPhase',
+    'POST_EXPL_PHASE_TYPE': 'agentPostExplPhaseType',
+    'LHOST': 'agentLhost',
+    'LPORT': 'agentLport',
+    'BIND_PORT_ON_TARGET': 'agentBindPortOnTarget',
+    'PAYLOAD_USE_HTTPS': 'agentPayloadUseHttps',
+    'NGROK_TUNNEL_ENABLED': 'agentNgrokTunnelEnabled',
+    'CHISEL_TUNNEL_ENABLED': 'agentChiselTunnelEnabled',
+    'MAX_ITERATIONS': 'agentMaxIterations',
+    'EXECUTION_TRACE_MEMORY_STEPS': 'agentExecutionTraceMemorySteps',
+    'REQUIRE_APPROVAL_FOR_EXPLOITATION': 'agentRequireApprovalForExploitation',
+    'REQUIRE_APPROVAL_FOR_POST_EXPLOITATION': 'agentRequireApprovalForPostExploitation',
+    'REQUIRE_TOOL_CONFIRMATION': 'agentRequireToolConfirmation',
+    'TOOL_OUTPUT_MAX_CHARS': 'agentToolOutputMaxChars',
+    'PLAN_MAX_PARALLEL_TOOLS': 'agentPlanMaxParallelTools',
+    'CYPHER_MAX_RETRIES': 'agentCypherMaxRetries',
+    'LLM_PARSE_MAX_RETRIES': 'agentLlmParseMaxRetries',
+    'CREATE_GRAPH_IMAGE_ON_INIT': 'agentCreateGraphImageOnInit',
+    'LOG_MAX_MB': 'agentLogMaxMb',
+    'LOG_BACKUP_COUNT': 'agentLogBackupCount',
+    'LOG_AGENT_ENABLED': 'logAgentEnabled',
+    'LOG_AGENT_LEVEL': 'logAgentLevel',
+    'TOOL_PHASE_MAP': 'agentToolPhaseMap',
+    'BRUTE_FORCE_MAX_WORDLIST_ATTEMPTS': 'agentBruteForceMaxWordlistAttempts',
+    'BRUTEFORCE_SPEED': 'agentBruteforceSpeed',
+    'KALI_INSTALL_ENABLED': 'agentKaliInstallEnabled',
+    'KALI_INSTALL_ALLOWED_PACKAGES': 'agentKaliInstallAllowedPackages',
+    'KALI_INSTALL_FORBIDDEN_PACKAGES': 'agentKaliInstallForbiddenPackages',
+    'HYDRA_ENABLED': 'hydraEnabled',
+    'HYDRA_THREADS': 'hydraThreads',
+    'HYDRA_WAIT_BETWEEN_CONNECTIONS': 'hydraWaitBetweenConnections',
+    'HYDRA_CONNECTION_TIMEOUT': 'hydraConnectionTimeout',
+    'HYDRA_STOP_ON_FIRST_FOUND': 'hydraStopOnFirstFound',
+    'HYDRA_EXTRA_CHECKS': 'hydraExtraChecks',
+    'HYDRA_VERBOSE': 'hydraVerbose',
+    'HYDRA_MAX_WORDLIST_ATTEMPTS': 'hydraMaxWordlistAttempts',
+    'SHODAN_ENABLED': 'shodanEnabled',
+    'CAPTURE_PROXY_ENABLED': 'captureProxyEnabled',
+    'STEALTH_MODE': 'stealthMode',
+    'AGENT_GUARDRAIL_ENABLED': 'agentGuardrailEnabled',
+    'AGENT_VULN_PROMOTION': 'agentVulnPromotion',
+    # Fireteam (multi-agent)
+    'FIRETEAM_ENABLED': 'fireteamEnabled',
+    'FIRETEAM_MAX_CONCURRENT': 'fireteamMaxConcurrent',
+    'FIRETEAM_MAX_MEMBERS': 'fireteamMaxMembers',
+    'FIRETEAM_MEMBER_MAX_ITERATIONS': 'fireteamMemberMaxIterations',
+    'FIRETEAM_TIMEOUT_SEC': 'fireteamTimeoutSec',
+    'FIRETEAM_ALLOWED_PHASES': 'fireteamAllowedPhases',
+    'FIRETEAM_CONFIRMATION_TIMEOUT_SEC': 'fireteamConfirmationTimeoutSec',
+    'FIRETEAM_PROPENSITY': 'fireteamPropensity',
+    'LATS_ENABLED': 'agentLatsEnabled',
+    'LATS_SHADOW_MODE': 'agentLatsShadowMode',
+    'LATS_MIN_HYPOTHESES': 'agentLatsMinHypotheses',
+    'LATS_BRANCHING': 'agentLatsBranching',
+    'LATS_MAX_DEPTH': 'agentLatsMaxDepth',
+    'LATS_MAX_ROLLOUTS': 'agentLatsMaxRollouts',
+    'LATS_MAX_TREE_NODES': 'agentLatsMaxTreeNodes',
+    'LATS_UCT_C': 'agentLatsUctC',
+    'LATS_PRUNE_FLOOR': 'agentLatsPruneFloor',
+    'PHISHING_SMTP_CONFIG': 'phishingSmtpConfig',
+    'DOS_MAX_DURATION': 'dosMaxDuration',
+    'DOS_MAX_ATTEMPTS': 'dosMaxAttempts',
+    'DOS_CONCURRENT_CONNECTIONS': 'dosConcurrentConnections',
+    'DOS_ASSESSMENT_ONLY': 'dosAssessmentOnly',
+    # SQL injection (sqlmap)
+    'SQLI_LEVEL': 'sqliLevel',
+    'SQLI_RISK': 'sqliRisk',
+    'SQLI_TAMPER_SCRIPTS': 'sqliTamperScripts',
+    # SSRF
+    'SSRF_OOB_CALLBACK_ENABLED': 'ssrfOobCallbackEnabled',
+    'SSRF_CLOUD_METADATA_ENABLED': 'ssrfCloudMetadataEnabled',
+    'SSRF_GOPHER_ENABLED': 'ssrfGopherEnabled',
+    'SSRF_DNS_REBINDING_ENABLED': 'ssrfDnsRebindingEnabled',
+    'SSRF_PAYLOAD_REFERENCE_ENABLED': 'ssrfPayloadReferenceEnabled',
+    'SSRF_REQUEST_TIMEOUT': 'ssrfRequestTimeout',
+    'SSRF_PORT_SCAN_PORTS': 'ssrfPortScanPorts',
+    'SSRF_INTERNAL_RANGES': 'ssrfInternalRanges',
+    'SSRF_OOB_PROVIDER': 'ssrfOobProvider',
+    'SSRF_CLOUD_PROVIDERS': 'ssrfCloudProviders',
+    'SSRF_CUSTOM_INTERNAL_TARGETS': 'ssrfCustomInternalTargets',
+    # RCE
+    'RCE_OOB_CALLBACK_ENABLED': 'rceOobCallbackEnabled',
+    'RCE_DESERIALIZATION_ENABLED': 'rceDeserializationEnabled',
+    'RCE_AGGRESSIVE_PAYLOADS': 'rceAggressivePayloads',
+    'RCE_HEAPDUMP_ANALYSIS_ENABLED': 'rceHeapdumpAnalysisEnabled',
+    # Path Traversal / LFI / RFI
+    'PATH_TRAVERSAL_OOB_CALLBACK_ENABLED': 'pathTraversalOobCallbackEnabled',
+    'PATH_TRAVERSAL_PHP_WRAPPERS_ENABLED': 'pathTraversalPhpWrappersEnabled',
+    'PATH_TRAVERSAL_ARCHIVE_EXTRACTION_ENABLED': 'pathTraversalArchiveExtractionEnabled',
+    'PATH_TRAVERSAL_PAYLOAD_REFERENCE_ENABLED': 'pathTraversalPayloadReferenceEnabled',
+    'PATH_TRAVERSAL_REQUEST_TIMEOUT': 'pathTraversalRequestTimeout',
+    'PATH_TRAVERSAL_OOB_PROVIDER': 'pathTraversalOobProvider',
+    'PATH_TRAVERSAL_GIT_RECONSTRUCT_ENABLED': 'pathTraversalGitReconstructEnabled',
+    'PATH_TRAVERSAL_VALIDATE_SECRETS_ENABLED': 'pathTraversalValidateSecretsEnabled',
+    # Recon's route exposure scan (read, never written, by the agent)
+    'ROUTE_EXPOSURE_ENABLED': 'routeExposureEnabled',
+    # Insecure deserialization
+    'DESERIALIZATION_OOB_CALLBACK_ENABLED': 'deserializationOobCallbackEnabled',
+    'DESERIALIZATION_OOB_PROVIDER': 'deserializationOobProvider',
+    'DESERIALIZATION_TIMING_ENABLED': 'deserializationTimingEnabled',
+    'DESERIALIZATION_FIND_SINKS_ENABLED': 'deserializationFindSinksEnabled',
+    'DESERIALIZATION_RUNTIMES': 'deserializationRuntimes',
+    'DESERIALIZATION_EXEC_GADGETS_ENABLED': 'deserializationExecGadgetsEnabled',
+    'DESERIALIZATION_PHAR_ENABLED': 'deserializationPharEnabled',
+    'ATTACK_SKILL_CONFIG': 'attackSkillConfig',
+    'ROE_RAW_TEXT': 'roeRawText',
+    'ROE_CLIENT_NAME': 'roeClientName',
+    'ROE_CLIENT_CONTACT_NAME': 'roeClientContactName',
+    'ROE_CLIENT_CONTACT_EMAIL': 'roeClientContactEmail',
+    'ROE_CLIENT_CONTACT_PHONE': 'roeClientContactPhone',
+    'ROE_EMERGENCY_CONTACT': 'roeEmergencyContact',
+    'ROE_ENGAGEMENT_START_DATE': 'roeEngagementStartDate',
+    'ROE_ENGAGEMENT_END_DATE': 'roeEngagementEndDate',
+    'ROE_ENGAGEMENT_TYPE': 'roeEngagementType',
+    'ROE_EXCLUDED_HOSTS': 'roeExcludedHosts',
+    'ROE_EXCLUDED_HOST_REASONS': 'roeExcludedHostReasons',
+    'ROE_TIME_WINDOW_ENABLED': 'roeTimeWindowEnabled',
+    'ROE_TIME_WINDOW_TIMEZONE': 'roeTimeWindowTimezone',
+    'ROE_TIME_WINDOW_DAYS': 'roeTimeWindowDays',
+    'ROE_TIME_WINDOW_START_TIME': 'roeTimeWindowStartTime',
+    'ROE_TIME_WINDOW_END_TIME': 'roeTimeWindowEndTime',
+    'ROE_FORBIDDEN_TOOLS': 'roeForbiddenTools',
+    'ROE_FORBIDDEN_CATEGORIES': 'roeForbiddenCategories',
+    'ROE_MAX_SEVERITY_PHASE': 'roeMaxSeverityPhase',
+    'ROE_ALLOW_DOS': 'roeAllowDos',
+    'ROE_ALLOW_SOCIAL_ENGINEERING': 'roeAllowSocialEngineering',
+    'ROE_ALLOW_PHYSICAL_ACCESS': 'roeAllowPhysicalAccess',
+    'ROE_ALLOW_DATA_EXFILTRATION': 'roeAllowDataExfiltration',
+    'ROE_ALLOW_ACCOUNT_LOCKOUT': 'roeAllowAccountLockout',
+    'ROE_ALLOW_PRODUCTION_TESTING': 'roeAllowProductionTesting',
+    'ROE_GLOBAL_MAX_RPS': 'roeGlobalMaxRps',
+    'ROE_SENSITIVE_DATA_HANDLING': 'roeSensitiveDataHandling',
+    'ROE_DATA_RETENTION_DAYS': 'roeDataRetentionDays',
+    'ROE_REQUIRE_DATA_ENCRYPTION': 'roeRequireDataEncryption',
+    'ROE_STATUS_UPDATE_FREQUENCY': 'roeStatusUpdateFrequency',
+    'ROE_CRITICAL_FINDING_NOTIFY': 'roeCriticalFindingNotify',
+    'ROE_INCIDENT_PROCEDURE': 'roeIncidentProcedure',
+    'ROE_THIRD_PARTY_PROVIDERS': 'roeThirdPartyProviders',
+    'ROE_COMPLIANCE_FRAMEWORKS': 'roeComplianceFrameworks',
+    'ROE_NOTES': 'roeNotes',
+}
+
+# Settings coerced to their type on load.
+_AGENT_SETTING_CASTS: dict[str, Any] = {
+    'PLAN_MAX_PARALLEL_TOOLS': int,
+    'FIRETEAM_ENABLED': bool,
+    'FIRETEAM_MAX_CONCURRENT': int,
+    'FIRETEAM_MAX_MEMBERS': int,
+    'FIRETEAM_MEMBER_MAX_ITERATIONS': int,
+    'FIRETEAM_TIMEOUT_SEC': int,
+    'FIRETEAM_ALLOWED_PHASES': list,
+    'FIRETEAM_CONFIRMATION_TIMEOUT_SEC': int,
+    'FIRETEAM_PROPENSITY': int,
+    'LATS_ENABLED': bool,
+    'LATS_SHADOW_MODE': bool,
+    'LATS_MIN_HYPOTHESES': int,
+    'LATS_BRANCHING': int,
+    'LATS_MAX_DEPTH': int,
+    'LATS_MAX_ROLLOUTS': int,
+    'LATS_MAX_TREE_NODES': int,
+    'LATS_UCT_C': float,
+    'LATS_PRUNE_FLOOR': float,
+}
+
+
+_SKILL_OVERRIDE_STR_FIELDS = ('value', 'baseSha256', 'overrideId', 'changeSetId', 'pluginId')
+
+
+def _coerce_skill_text_overrides(raw: Any) -> dict[str, dict]:
+    """Keep only well-formed override entries, in a new dict.
+
+    One malformed entry drops every entry of its skill: a skill's entries form one
+    approved version, and keeping the rest would turn it into a partial one.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        logger.warning("skillTextOverrides is not an object; no skill overrides used")
+        return {}
+    kept: dict[str, dict] = {}
+    poisoned: set[str] = set()
+    for key, entry in raw.items():
+        skill_id, sep, part_id = str(key).partition('/')
+        well_formed = (
+            sep and skill_id and part_id and '/' not in part_id
+            and isinstance(entry, dict)
+            and isinstance(entry.get('value'), str)
+            and all(isinstance(entry.get(f), str) and entry.get(f)
+                    for f in _SKILL_OVERRIDE_STR_FIELDS if f != 'value')
+            # v1 is the factory text and is never delivered.
+            and type(entry.get('revision')) is int and entry['revision'] >= 2
+        )
+        if not well_formed:
+            poisoned.add(skill_id)
+            continue
+        kept[key] = {f: entry[f] for f in (*_SKILL_OVERRIDE_STR_FIELDS, 'revision')}
+    if poisoned:
+        logger.warning("skillTextOverrides: malformed entries; factory text for %s",
+                       ", ".join(sorted(poisoned)))
+    return {k: v for k, v in kept.items() if k.partition('/')[0] not in poisoned}
+
+
+def fetch_agent_settings(project_id: str, webapp_url: str, *,
+                         include_skill_overrides: bool = True) -> dict[str, Any]:
     """
     Fetch agent settings from webapp API.
 
     Args:
         project_id: The project ID to fetch settings for
         webapp_url: Base URL of the webapp API (e.g., http://localhost:3000)
+        include_skill_overrides: Also ask for approved plugin overrides of built-in
+            skill text. A caller that never renders skill text (text-to-cypher) turns
+            it off, so the webapp does not compute or send them there.
 
     Returns:
         Dictionary of settings in SCREAMING_SNAKE_CASE format
@@ -446,6 +761,8 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     import requests
 
     url = f"{webapp_url.rstrip('/')}/api/projects/{project_id}?includeSkillContent=true"
+    if include_skill_overrides:
+        url += "&includeSkillOverrides=true"
     logger.info(f"Fetching agent settings from {url}")
 
     response = requests.get(url, headers=INTERNAL_HEADERS, timeout=30)
@@ -455,67 +772,19 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
     # Start with defaults, then override with API values
     settings = DEFAULT_AGENT_SETTINGS.copy()
 
-    # Map camelCase API fields to SCREAMING_SNAKE_CASE
-    settings['OPENAI_MODEL'] = project.get('agentOpenaiModel', DEFAULT_AGENT_SETTINGS['OPENAI_MODEL'])
-    settings['INFORMATIONAL_SYSTEM_PROMPT'] = project.get('agentInformationalSystemPrompt', DEFAULT_AGENT_SETTINGS['INFORMATIONAL_SYSTEM_PROMPT'])
-    settings['EXPL_SYSTEM_PROMPT'] = project.get('agentExplSystemPrompt', DEFAULT_AGENT_SETTINGS['EXPL_SYSTEM_PROMPT'])
-    settings['POST_EXPL_SYSTEM_PROMPT'] = project.get('agentPostExplSystemPrompt', DEFAULT_AGENT_SETTINGS['POST_EXPL_SYSTEM_PROMPT'])
-    settings['ACTIVATE_POST_EXPL_PHASE'] = project.get('agentActivatePostExplPhase', DEFAULT_AGENT_SETTINGS['ACTIVATE_POST_EXPL_PHASE'])
-    settings['POST_EXPL_PHASE_TYPE'] = project.get('agentPostExplPhaseType', DEFAULT_AGENT_SETTINGS['POST_EXPL_PHASE_TYPE'])
-    settings['LHOST'] = project.get('agentLhost', DEFAULT_AGENT_SETTINGS['LHOST'])
-    settings['LPORT'] = project.get('agentLport', DEFAULT_AGENT_SETTINGS['LPORT'])
-    settings['BIND_PORT_ON_TARGET'] = project.get('agentBindPortOnTarget', DEFAULT_AGENT_SETTINGS['BIND_PORT_ON_TARGET'])
-    settings['PAYLOAD_USE_HTTPS'] = project.get('agentPayloadUseHttps', DEFAULT_AGENT_SETTINGS['PAYLOAD_USE_HTTPS'])
-    settings['NGROK_TUNNEL_ENABLED'] = project.get('agentNgrokTunnelEnabled', DEFAULT_AGENT_SETTINGS['NGROK_TUNNEL_ENABLED'])
-    settings['CHISEL_TUNNEL_ENABLED'] = project.get('agentChiselTunnelEnabled', DEFAULT_AGENT_SETTINGS['CHISEL_TUNNEL_ENABLED'])
-    settings['MAX_ITERATIONS'] = project.get('agentMaxIterations', DEFAULT_AGENT_SETTINGS['MAX_ITERATIONS'])
-    settings['EXECUTION_TRACE_MEMORY_STEPS'] = project.get('agentExecutionTraceMemorySteps', DEFAULT_AGENT_SETTINGS['EXECUTION_TRACE_MEMORY_STEPS'])
-    settings['REQUIRE_APPROVAL_FOR_EXPLOITATION'] = project.get('agentRequireApprovalForExploitation', DEFAULT_AGENT_SETTINGS['REQUIRE_APPROVAL_FOR_EXPLOITATION'])
-    settings['REQUIRE_APPROVAL_FOR_POST_EXPLOITATION'] = project.get('agentRequireApprovalForPostExploitation', DEFAULT_AGENT_SETTINGS['REQUIRE_APPROVAL_FOR_POST_EXPLOITATION'])
-    settings['REQUIRE_TOOL_CONFIRMATION'] = project.get('agentRequireToolConfirmation', DEFAULT_AGENT_SETTINGS['REQUIRE_TOOL_CONFIRMATION'])
-    settings['TOOL_OUTPUT_MAX_CHARS'] = project.get('agentToolOutputMaxChars', DEFAULT_AGENT_SETTINGS['TOOL_OUTPUT_MAX_CHARS'])
-    settings['PLAN_MAX_PARALLEL_TOOLS'] = int(project.get('agentPlanMaxParallelTools', DEFAULT_AGENT_SETTINGS['PLAN_MAX_PARALLEL_TOOLS']))
-    settings['CYPHER_MAX_RETRIES'] = project.get('agentCypherMaxRetries', DEFAULT_AGENT_SETTINGS['CYPHER_MAX_RETRIES'])
-    settings['LLM_PARSE_MAX_RETRIES'] = project.get('agentLlmParseMaxRetries', DEFAULT_AGENT_SETTINGS['LLM_PARSE_MAX_RETRIES'])
-    settings['CREATE_GRAPH_IMAGE_ON_INIT'] = project.get('agentCreateGraphImageOnInit', DEFAULT_AGENT_SETTINGS['CREATE_GRAPH_IMAGE_ON_INIT'])
-    settings['LOG_MAX_MB'] = project.get('agentLogMaxMb', DEFAULT_AGENT_SETTINGS['LOG_MAX_MB'])
-    settings['LOG_BACKUP_COUNT'] = project.get('agentLogBackupCount', DEFAULT_AGENT_SETTINGS['LOG_BACKUP_COUNT'])
-    settings['TOOL_PHASE_MAP'] = project.get('agentToolPhaseMap', DEFAULT_AGENT_SETTINGS['TOOL_PHASE_MAP'])
+    for key, column in AGENT_SETTING_COLUMNS.items():
+        value = project.get(column, DEFAULT_AGENT_SETTINGS[key])
+        cast = _AGENT_SETTING_CASTS.get(key)
+        settings[key] = cast(value) if cast else value
+
     # User-managed MCP servers (UI-driven, see /settings/mcp). The webapp
     # /api/projects/[id] route includes user.settings.mcpServers in its
     # response. Stored here as a raw list of dicts; parse_user_servers()
     # validates and converts to MCPServer instances at orchestrator setup.
     settings['USER_MCP_SERVERS'] = project.get('userMcpServers', []) or []
-    settings['BRUTE_FORCE_MAX_WORDLIST_ATTEMPTS'] = project.get('agentBruteForceMaxWordlistAttempts', DEFAULT_AGENT_SETTINGS['BRUTE_FORCE_MAX_WORDLIST_ATTEMPTS'])
-    settings['BRUTEFORCE_SPEED'] = project.get('agentBruteforceSpeed', DEFAULT_AGENT_SETTINGS['BRUTEFORCE_SPEED'])
-    settings['KALI_INSTALL_ENABLED'] = project.get('agentKaliInstallEnabled', DEFAULT_AGENT_SETTINGS['KALI_INSTALL_ENABLED'])
-    settings['KALI_INSTALL_ALLOWED_PACKAGES'] = project.get('agentKaliInstallAllowedPackages', DEFAULT_AGENT_SETTINGS['KALI_INSTALL_ALLOWED_PACKAGES'])
-    settings['KALI_INSTALL_FORBIDDEN_PACKAGES'] = project.get('agentKaliInstallForbiddenPackages', DEFAULT_AGENT_SETTINGS['KALI_INSTALL_FORBIDDEN_PACKAGES'])
-    settings['HYDRA_ENABLED'] = project.get('hydraEnabled', DEFAULT_AGENT_SETTINGS['HYDRA_ENABLED'])
-    settings['HYDRA_THREADS'] = project.get('hydraThreads', DEFAULT_AGENT_SETTINGS['HYDRA_THREADS'])
-    settings['HYDRA_WAIT_BETWEEN_CONNECTIONS'] = project.get('hydraWaitBetweenConnections', DEFAULT_AGENT_SETTINGS['HYDRA_WAIT_BETWEEN_CONNECTIONS'])
-    settings['HYDRA_CONNECTION_TIMEOUT'] = project.get('hydraConnectionTimeout', DEFAULT_AGENT_SETTINGS['HYDRA_CONNECTION_TIMEOUT'])
-    settings['HYDRA_STOP_ON_FIRST_FOUND'] = project.get('hydraStopOnFirstFound', DEFAULT_AGENT_SETTINGS['HYDRA_STOP_ON_FIRST_FOUND'])
-    settings['HYDRA_EXTRA_CHECKS'] = project.get('hydraExtraChecks', DEFAULT_AGENT_SETTINGS['HYDRA_EXTRA_CHECKS'])
-    settings['HYDRA_VERBOSE'] = project.get('hydraVerbose', DEFAULT_AGENT_SETTINGS['HYDRA_VERBOSE'])
-    settings['HYDRA_MAX_WORDLIST_ATTEMPTS'] = project.get('hydraMaxWordlistAttempts', DEFAULT_AGENT_SETTINGS['HYDRA_MAX_WORDLIST_ATTEMPTS'])
-    settings['SHODAN_ENABLED'] = project.get('shodanEnabled', DEFAULT_AGENT_SETTINGS['SHODAN_ENABLED'])
-    settings['CAPTURE_PROXY_ENABLED'] = project.get('captureProxyEnabled', DEFAULT_AGENT_SETTINGS['CAPTURE_PROXY_ENABLED'])
-    settings['STEALTH_MODE'] = project.get('stealthMode', DEFAULT_AGENT_SETTINGS['STEALTH_MODE'])
-    settings['AGENT_GUARDRAIL_ENABLED'] = project.get('agentGuardrailEnabled', DEFAULT_AGENT_SETTINGS['AGENT_GUARDRAIL_ENABLED'])
-    # Fireteam (multi-agent)
-    settings['FIRETEAM_ENABLED'] = bool(project.get('fireteamEnabled', DEFAULT_AGENT_SETTINGS['FIRETEAM_ENABLED']))
-    settings['FIRETEAM_MAX_CONCURRENT'] = int(project.get('fireteamMaxConcurrent', DEFAULT_AGENT_SETTINGS['FIRETEAM_MAX_CONCURRENT']))
-    settings['FIRETEAM_MAX_MEMBERS'] = int(project.get('fireteamMaxMembers', DEFAULT_AGENT_SETTINGS['FIRETEAM_MAX_MEMBERS']))
-    settings['FIRETEAM_MEMBER_MAX_ITERATIONS'] = int(project.get('fireteamMemberMaxIterations', DEFAULT_AGENT_SETTINGS['FIRETEAM_MEMBER_MAX_ITERATIONS']))
-    settings['FIRETEAM_TIMEOUT_SEC'] = int(project.get('fireteamTimeoutSec', DEFAULT_AGENT_SETTINGS['FIRETEAM_TIMEOUT_SEC']))
-    settings['FIRETEAM_ALLOWED_PHASES'] = list(project.get('fireteamAllowedPhases', DEFAULT_AGENT_SETTINGS['FIRETEAM_ALLOWED_PHASES']))
-    settings['FIRETEAM_CONFIRMATION_TIMEOUT_SEC'] = int(project.get('fireteamConfirmationTimeoutSec', DEFAULT_AGENT_SETTINGS['FIRETEAM_CONFIRMATION_TIMEOUT_SEC']))
-    settings['FIRETEAM_PROPENSITY'] = int(project.get('fireteamPropensity', DEFAULT_AGENT_SETTINGS['FIRETEAM_PROPENSITY']))
-    # LATS (exploit-path tree search). LATS_ALLOWED_PHASES is assembled from the
-    # two phase booleans; the rest map camelCase agentLats* -> LATS_* directly.
-    settings['LATS_ENABLED'] = bool(project.get('agentLatsEnabled', DEFAULT_AGENT_SETTINGS['LATS_ENABLED']))
-    settings['LATS_SHADOW_MODE'] = bool(project.get('agentLatsShadowMode', DEFAULT_AGENT_SETTINGS['LATS_SHADOW_MODE']))
+    # A relation the project route includes, not a column.
+    settings['AUTH_PROFILE'] = project.get('authProfile', DEFAULT_AGENT_SETTINGS['AUTH_PROFILE'])
+    # LATS_ALLOWED_PHASES is assembled from the two LATS phase booleans.
     _lats_phase_defaults = {'exploitation': True, 'post_exploitation': False}
     _lats_phases = [
         p for p, key in (('exploitation', 'agentLatsPhaseExploitation'),
@@ -523,94 +792,47 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
         if bool(project.get(key, _lats_phase_defaults[p]))
     ]
     settings['LATS_ALLOWED_PHASES'] = _lats_phases or list(DEFAULT_AGENT_SETTINGS['LATS_ALLOWED_PHASES'])
-    settings['LATS_MIN_HYPOTHESES'] = int(project.get('agentLatsMinHypotheses', DEFAULT_AGENT_SETTINGS['LATS_MIN_HYPOTHESES']))
-    settings['LATS_BRANCHING'] = int(project.get('agentLatsBranching', DEFAULT_AGENT_SETTINGS['LATS_BRANCHING']))
-    settings['LATS_MAX_DEPTH'] = int(project.get('agentLatsMaxDepth', DEFAULT_AGENT_SETTINGS['LATS_MAX_DEPTH']))
-    settings['LATS_MAX_ROLLOUTS'] = int(project.get('agentLatsMaxRollouts', DEFAULT_AGENT_SETTINGS['LATS_MAX_ROLLOUTS']))
-    settings['LATS_MAX_TREE_NODES'] = int(project.get('agentLatsMaxTreeNodes', DEFAULT_AGENT_SETTINGS['LATS_MAX_TREE_NODES']))
-    settings['LATS_UCT_C'] = float(project.get('agentLatsUctC', DEFAULT_AGENT_SETTINGS['LATS_UCT_C']))
-    settings['LATS_PRUNE_FLOOR'] = float(project.get('agentLatsPruneFloor', DEFAULT_AGENT_SETTINGS['LATS_PRUNE_FLOOR']))
-    settings['PHISHING_SMTP_CONFIG'] = project.get('phishingSmtpConfig', DEFAULT_AGENT_SETTINGS['PHISHING_SMTP_CONFIG'])
-    settings['DOS_MAX_DURATION'] = project.get('dosMaxDuration', DEFAULT_AGENT_SETTINGS['DOS_MAX_DURATION'])
-    settings['DOS_MAX_ATTEMPTS'] = project.get('dosMaxAttempts', DEFAULT_AGENT_SETTINGS['DOS_MAX_ATTEMPTS'])
-    settings['DOS_CONCURRENT_CONNECTIONS'] = project.get('dosConcurrentConnections', DEFAULT_AGENT_SETTINGS['DOS_CONCURRENT_CONNECTIONS'])
-    settings['DOS_ASSESSMENT_ONLY'] = project.get('dosAssessmentOnly', DEFAULT_AGENT_SETTINGS['DOS_ASSESSMENT_ONLY'])
-    # SSRF
-    settings['SSRF_OOB_CALLBACK_ENABLED'] = project.get('ssrfOobCallbackEnabled', DEFAULT_AGENT_SETTINGS['SSRF_OOB_CALLBACK_ENABLED'])
-    settings['SSRF_CLOUD_METADATA_ENABLED'] = project.get('ssrfCloudMetadataEnabled', DEFAULT_AGENT_SETTINGS['SSRF_CLOUD_METADATA_ENABLED'])
-    settings['SSRF_GOPHER_ENABLED'] = project.get('ssrfGopherEnabled', DEFAULT_AGENT_SETTINGS['SSRF_GOPHER_ENABLED'])
-    settings['SSRF_DNS_REBINDING_ENABLED'] = project.get('ssrfDnsRebindingEnabled', DEFAULT_AGENT_SETTINGS['SSRF_DNS_REBINDING_ENABLED'])
-    settings['SSRF_PAYLOAD_REFERENCE_ENABLED'] = project.get('ssrfPayloadReferenceEnabled', DEFAULT_AGENT_SETTINGS['SSRF_PAYLOAD_REFERENCE_ENABLED'])
-    settings['SSRF_REQUEST_TIMEOUT'] = project.get('ssrfRequestTimeout', DEFAULT_AGENT_SETTINGS['SSRF_REQUEST_TIMEOUT'])
-    settings['SSRF_PORT_SCAN_PORTS'] = project.get('ssrfPortScanPorts', DEFAULT_AGENT_SETTINGS['SSRF_PORT_SCAN_PORTS'])
-    settings['SSRF_INTERNAL_RANGES'] = project.get('ssrfInternalRanges', DEFAULT_AGENT_SETTINGS['SSRF_INTERNAL_RANGES'])
-    settings['SSRF_OOB_PROVIDER'] = project.get('ssrfOobProvider', DEFAULT_AGENT_SETTINGS['SSRF_OOB_PROVIDER'])
-    settings['SSRF_CLOUD_PROVIDERS'] = project.get('ssrfCloudProviders', DEFAULT_AGENT_SETTINGS['SSRF_CLOUD_PROVIDERS'])
-    settings['SSRF_CUSTOM_INTERNAL_TARGETS'] = project.get('ssrfCustomInternalTargets', DEFAULT_AGENT_SETTINGS['SSRF_CUSTOM_INTERNAL_TARGETS'])
-    # RCE
-    settings['RCE_OOB_CALLBACK_ENABLED'] = project.get('rceOobCallbackEnabled', DEFAULT_AGENT_SETTINGS['RCE_OOB_CALLBACK_ENABLED'])
-    settings['RCE_DESERIALIZATION_ENABLED'] = project.get('rceDeserializationEnabled', DEFAULT_AGENT_SETTINGS['RCE_DESERIALIZATION_ENABLED'])
-    settings['RCE_AGGRESSIVE_PAYLOADS'] = project.get('rceAggressivePayloads', DEFAULT_AGENT_SETTINGS['RCE_AGGRESSIVE_PAYLOADS'])
-    # Path Traversal / LFI / RFI
-    settings['PATH_TRAVERSAL_OOB_CALLBACK_ENABLED'] = project.get('pathTraversalOobCallbackEnabled', DEFAULT_AGENT_SETTINGS['PATH_TRAVERSAL_OOB_CALLBACK_ENABLED'])
-    settings['PATH_TRAVERSAL_PHP_WRAPPERS_ENABLED'] = project.get('pathTraversalPhpWrappersEnabled', DEFAULT_AGENT_SETTINGS['PATH_TRAVERSAL_PHP_WRAPPERS_ENABLED'])
-    settings['PATH_TRAVERSAL_ARCHIVE_EXTRACTION_ENABLED'] = project.get('pathTraversalArchiveExtractionEnabled', DEFAULT_AGENT_SETTINGS['PATH_TRAVERSAL_ARCHIVE_EXTRACTION_ENABLED'])
-    settings['PATH_TRAVERSAL_PAYLOAD_REFERENCE_ENABLED'] = project.get('pathTraversalPayloadReferenceEnabled', DEFAULT_AGENT_SETTINGS['PATH_TRAVERSAL_PAYLOAD_REFERENCE_ENABLED'])
-    settings['PATH_TRAVERSAL_REQUEST_TIMEOUT'] = project.get('pathTraversalRequestTimeout', DEFAULT_AGENT_SETTINGS['PATH_TRAVERSAL_REQUEST_TIMEOUT'])
-    settings['PATH_TRAVERSAL_OOB_PROVIDER'] = project.get('pathTraversalOobProvider', DEFAULT_AGENT_SETTINGS['PATH_TRAVERSAL_OOB_PROVIDER'])
-    settings['ATTACK_SKILL_CONFIG'] = project.get('attackSkillConfig', DEFAULT_AGENT_SETTINGS['ATTACK_SKILL_CONFIG'])
     settings['USER_ATTACK_SKILLS'] = project.get('userAttackSkills', DEFAULT_AGENT_SETTINGS['USER_ATTACK_SKILLS'])
+    settings['SKILL_TEXT_OVERRIDES'] = (
+        _coerce_skill_text_overrides(project.get('skillTextOverrides'))
+        if include_skill_overrides else {}
+    )
 
     # Target scope (used by guardrail checks inside the agent)
     settings['TARGET_DOMAIN'] = project.get('targetDomain', '')
     settings['IP_MODE'] = project.get('ipMode', False)
     settings['TARGET_IPS'] = project.get('targetIps', [])
+    # The hostname policy of an IP-mode project, read ad hoc like the two keys
+    # above and kept out of DEFAULT_AGENT_SETTINGS: it is scope, not an agent
+    # tuning knob, and an absent column must read as the strictest mode.
+    settings['IP_HOSTNAME_MODE'] = project.get('ipHostnameMode') or 'ip_only'
+    settings['IP_HOSTNAME_INCLUDE'] = list(project.get('ipHostnameInclude') or [])
+    settings['IP_HOSTNAME_EXCLUDE'] = list(project.get('ipHostnameExclude') or [])
+    settings['IP_HOSTNAME_PASSIVE_EXPAND'] = project.get('ipHostnamePassiveExpand', True) is True
+    settings['IP_HOSTNAME_SCAN_ALL_CONFIRMED'] = project.get('ipHostnameScanAllConfirmed') is True
+    settings['IP_HOSTNAME_MAX_SCANNED'] = project.get('ipHostnameMaxScanned', 100)
+    settings['IP_HOSTNAME_PASSIVE_MAX_NAMES'] = project.get('ipHostnamePassiveMaxNames', 500)
     # Domain batch has an EMPTY targetDomain: its scope is the derived group roots.
     # Without these two the agent's guardrails see no target at all and skip
     # themselves, which is the opposite of fail-closed. See target_scope_domains().
     settings['DOMAIN_BATCH_MODE'] = project.get('domainBatchMode', False)
     settings['DOMAIN_BATCH_GROUPS'] = project.get('domainBatchGroups') or []
+    settings['SUBDOMAIN_LIST'] = project.get('subdomainList') or []
+    # The webapp's derived scope groups, validated here (scope_groups.py). An
+    # ABSENT field means a webapp older than them: the legacy fields are read.
+    (settings['SCOPE_GROUPS'], settings['SCOPE_GROUPS_SOURCE'],
+     settings['SCOPE_GROUPS_DROPPED']) = _scope_groups.scope_groups_from_project(project)
+    settings['PROJECT_UPDATED_AT'] = project.get('updatedAt')
 
-    # Rules of Engagement
-    settings['ROE_ENABLED'] = project.get('roeEnabled', DEFAULT_AGENT_SETTINGS['ROE_ENABLED'])
-    settings['ROE_RAW_TEXT'] = project.get('roeRawText', DEFAULT_AGENT_SETTINGS['ROE_RAW_TEXT'])
-    settings['ROE_CLIENT_NAME'] = project.get('roeClientName', DEFAULT_AGENT_SETTINGS['ROE_CLIENT_NAME'])
-    settings['ROE_CLIENT_CONTACT_NAME'] = project.get('roeClientContactName', DEFAULT_AGENT_SETTINGS['ROE_CLIENT_CONTACT_NAME'])
-    settings['ROE_CLIENT_CONTACT_EMAIL'] = project.get('roeClientContactEmail', DEFAULT_AGENT_SETTINGS['ROE_CLIENT_CONTACT_EMAIL'])
-    settings['ROE_CLIENT_CONTACT_PHONE'] = project.get('roeClientContactPhone', DEFAULT_AGENT_SETTINGS['ROE_CLIENT_CONTACT_PHONE'])
-    settings['ROE_EMERGENCY_CONTACT'] = project.get('roeEmergencyContact', DEFAULT_AGENT_SETTINGS['ROE_EMERGENCY_CONTACT'])
-    settings['ROE_ENGAGEMENT_START_DATE'] = project.get('roeEngagementStartDate', DEFAULT_AGENT_SETTINGS['ROE_ENGAGEMENT_START_DATE'])
-    settings['ROE_ENGAGEMENT_END_DATE'] = project.get('roeEngagementEndDate', DEFAULT_AGENT_SETTINGS['ROE_ENGAGEMENT_END_DATE'])
-    settings['ROE_ENGAGEMENT_TYPE'] = project.get('roeEngagementType', DEFAULT_AGENT_SETTINGS['ROE_ENGAGEMENT_TYPE'])
-    settings['ROE_EXCLUDED_HOSTS'] = project.get('roeExcludedHosts', DEFAULT_AGENT_SETTINGS['ROE_EXCLUDED_HOSTS'])
-    settings['ROE_EXCLUDED_HOST_REASONS'] = project.get('roeExcludedHostReasons', DEFAULT_AGENT_SETTINGS['ROE_EXCLUDED_HOST_REASONS'])
-    settings['ROE_TIME_WINDOW_ENABLED'] = project.get('roeTimeWindowEnabled', DEFAULT_AGENT_SETTINGS['ROE_TIME_WINDOW_ENABLED'])
-    settings['ROE_TIME_WINDOW_TIMEZONE'] = project.get('roeTimeWindowTimezone', DEFAULT_AGENT_SETTINGS['ROE_TIME_WINDOW_TIMEZONE'])
-    settings['ROE_TIME_WINDOW_DAYS'] = project.get('roeTimeWindowDays', DEFAULT_AGENT_SETTINGS['ROE_TIME_WINDOW_DAYS'])
-    settings['ROE_TIME_WINDOW_START_TIME'] = project.get('roeTimeWindowStartTime', DEFAULT_AGENT_SETTINGS['ROE_TIME_WINDOW_START_TIME'])
-    settings['ROE_TIME_WINDOW_END_TIME'] = project.get('roeTimeWindowEndTime', DEFAULT_AGENT_SETTINGS['ROE_TIME_WINDOW_END_TIME'])
-    settings['ROE_FORBIDDEN_TOOLS'] = project.get('roeForbiddenTools', DEFAULT_AGENT_SETTINGS['ROE_FORBIDDEN_TOOLS'])
-    settings['ROE_FORBIDDEN_CATEGORIES'] = project.get('roeForbiddenCategories', DEFAULT_AGENT_SETTINGS['ROE_FORBIDDEN_CATEGORIES'])
-    settings['ROE_MAX_SEVERITY_PHASE'] = project.get('roeMaxSeverityPhase', DEFAULT_AGENT_SETTINGS['ROE_MAX_SEVERITY_PHASE'])
-    settings['ROE_ALLOW_DOS'] = project.get('roeAllowDos', DEFAULT_AGENT_SETTINGS['ROE_ALLOW_DOS'])
-    settings['ROE_ALLOW_SOCIAL_ENGINEERING'] = project.get('roeAllowSocialEngineering', DEFAULT_AGENT_SETTINGS['ROE_ALLOW_SOCIAL_ENGINEERING'])
-    settings['ROE_ALLOW_PHYSICAL_ACCESS'] = project.get('roeAllowPhysicalAccess', DEFAULT_AGENT_SETTINGS['ROE_ALLOW_PHYSICAL_ACCESS'])
-    settings['ROE_ALLOW_DATA_EXFILTRATION'] = project.get('roeAllowDataExfiltration', DEFAULT_AGENT_SETTINGS['ROE_ALLOW_DATA_EXFILTRATION'])
-    settings['ROE_ALLOW_ACCOUNT_LOCKOUT'] = project.get('roeAllowAccountLockout', DEFAULT_AGENT_SETTINGS['ROE_ALLOW_ACCOUNT_LOCKOUT'])
-    settings['ROE_ALLOW_PRODUCTION_TESTING'] = project.get('roeAllowProductionTesting', DEFAULT_AGENT_SETTINGS['ROE_ALLOW_PRODUCTION_TESTING'])
-    settings['ROE_GLOBAL_MAX_RPS'] = project.get('roeGlobalMaxRps', DEFAULT_AGENT_SETTINGS['ROE_GLOBAL_MAX_RPS'])
-    settings['ROE_SENSITIVE_DATA_HANDLING'] = project.get('roeSensitiveDataHandling', DEFAULT_AGENT_SETTINGS['ROE_SENSITIVE_DATA_HANDLING'])
-    settings['ROE_DATA_RETENTION_DAYS'] = project.get('roeDataRetentionDays', DEFAULT_AGENT_SETTINGS['ROE_DATA_RETENTION_DAYS'])
-    settings['ROE_REQUIRE_DATA_ENCRYPTION'] = project.get('roeRequireDataEncryption', DEFAULT_AGENT_SETTINGS['ROE_REQUIRE_DATA_ENCRYPTION'])
-    settings['ROE_STATUS_UPDATE_FREQUENCY'] = project.get('roeStatusUpdateFrequency', DEFAULT_AGENT_SETTINGS['ROE_STATUS_UPDATE_FREQUENCY'])
-    settings['ROE_CRITICAL_FINDING_NOTIFY'] = project.get('roeCriticalFindingNotify', DEFAULT_AGENT_SETTINGS['ROE_CRITICAL_FINDING_NOTIFY'])
-    settings['ROE_INCIDENT_PROCEDURE'] = project.get('roeIncidentProcedure', DEFAULT_AGENT_SETTINGS['ROE_INCIDENT_PROCEDURE'])
-    settings['ROE_THIRD_PARTY_PROVIDERS'] = project.get('roeThirdPartyProviders', DEFAULT_AGENT_SETTINGS['ROE_THIRD_PARTY_PROVIDERS'])
-    settings['ROE_COMPLIANCE_FRAMEWORKS'] = project.get('roeComplianceFrameworks', DEFAULT_AGENT_SETTINGS['ROE_COMPLIANCE_FRAMEWORKS'])
-    settings['ROE_NOTES'] = project.get('roeNotes', DEFAULT_AGENT_SETTINGS['ROE_NOTES'])
+    # ROE_ENABLED is DERIVED, never read from the column. One implementation, in
+    # recon_settings.engagement, which recon and the orchestrator call too.
+    settings['ROE_ENABLED'] = derive_roe_enabled(project)
 
     # --- Fetch user-level LLM providers and settings from DB ---
     user_id = project.get('userId', '')
+    # Half of the graph's tenant key, for a reader holding only this dict (the
+    # website mirror reads an IP-mode project's scanned hostnames with it).
+    settings['PROJECT_USER_ID'] = user_id or ''
     if user_id and webapp_url:
         # Fetch LLM providers (with full API keys via ?internal=true)
         try:
@@ -638,34 +860,43 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
             logger.warning(f"Failed to fetch user settings: {e}")
             settings['USER_SETTINGS'] = {}
 
-        # Fetch user tradecraft resources (for the tradecraft_lookup tool catalog)
+        # The run's tradecraft catalog (TD-9): the resources the run may read, never their maps,
+        # which the library reads from Postgres. An unknown project (the route's own
+        # `project_not_found`) and a catalog that cannot be read bind none: the run goes on
+        # without the tradecraft tools.
         try:
+            from tradecraft.runtime import catalog_query
             tc_resp = requests.get(
-                f"{webapp_url.rstrip('/')}/api/users/{user_id}/tradecraft-resources?internal=true",
+                f"{webapp_url.rstrip('/')}/api/internal/agent/tradecraft/catalog",
+                params=catalog_query(project_id),
                 headers=INTERNAL_HEADERS,
                 timeout=10,
             )
             tc_resp.raise_for_status()
-            settings['TRADECRAFT_RESOURCES'] = tc_resp.json()
+            catalog = tc_resp.json()
+            if not (isinstance(catalog, dict) and catalog.get('v2') is True):
+                catalog = None
+            settings['TRADECRAFT_CATALOG'] = catalog
+            settings['TRADECRAFT_V2'] = catalog is not None
+            settings['TRADECRAFT_ASK'] = catalog is not None and (catalog.get('search') or {}).get('librarian.use', 'agent') == 'agent'
         except Exception as e:
-            logger.warning(f"Failed to fetch tradecraft resources: {e}")
-            settings['TRADECRAFT_RESOURCES'] = []
+            logger.warning(f"Failed to fetch the tradecraft catalog: {type(e).__name__}")
+            settings['TRADECRAFT_CATALOG'] = None
+            settings['TRADECRAFT_V2'] = False
+            settings['TRADECRAFT_ASK'] = False
 
         # If selected model is custom/, extract its specific config
         model_id = settings.get('OPENAI_MODEL', '')
         if model_id.startswith('custom/'):
+            from llm_builder import custom_provider_or_fallback
+
             config_id = model_id[len('custom/'):]
             providers = settings.get('USER_LLM_PROVIDERS', [])
-            matched = None
-            for p in providers:
-                if p.get('id') == config_id:
-                    matched = p
-                    break
+            # A stale id (provider deleted and recreated) falls back to the
+            # user's first custom-capable provider so the agent isn't stuck.
+            matched = custom_provider_or_fallback(providers, model_id)
 
-            if not matched and providers:
-                # Provider ID is stale (deleted & recreated). Fall back to the
-                # user's first compatible provider so the agent isn't stuck.
-                matched = providers[0]
+            if matched and matched.get('id') != config_id:
                 logger.warning(
                     f"Custom LLM config {config_id} not found; "
                     f"falling back to provider {matched['id']} ({matched.get('name')})"
@@ -677,6 +908,17 @@ def fetch_agent_settings(project_id: str, webapp_url: str) -> dict[str, Any]:
             else:
                 logger.warning(f"Custom LLM config {config_id} not found and no providers available")
                 settings['CUSTOM_LLM_CONFIG'] = None
+        elif model_id.startswith('instance/'):
+            from llm_builder import exact_instance_provider
+
+            # Exact or nothing: the owner's list holds an instance row only while
+            # an administrator assigns it to a set the owner holds (C1), so no
+            # fallback; setup_llm then refuses the run (instance_provider_unavailable).
+            matched = exact_instance_provider(settings.get('USER_LLM_PROVIDERS', []), model_id)
+            if matched is None:
+                logger.warning(f"[rbac] instance_provider_unavailable: model {model_id} "
+                               f"is not in the owner's provider list (project {project_id})")
+            settings['CUSTOM_LLM_CONFIG'] = matched
     else:
         settings['USER_LLM_PROVIDERS'] = []
         settings['USER_SETTINGS'] = {}
@@ -784,6 +1026,52 @@ def apply_memory_governor(settings: dict[str, Any]) -> dict[str, Any]:
     return settings
 
 
+# Whether these settings were READ or merely DEFAULTED.
+#
+# load_project_settings() swallows every fetch error and falls back to
+# DEFAULT_AGENT_SETTINGS, whose target scope is EMPTY. For most callers that
+# degradation is fine. For anything that derives a SECURITY boundary from the
+# settings it is not: the caller cannot tell "this project has no target"
+# from "the settings service was unreachable", and those are different facts.
+#
+# Seen for real - with the webapp restarting, kali_exec refused every command
+# with "This project has no target domain or IPs configured. Configure the
+# target first." on a project whose target was configured all along. The
+# refusal was safe, the message sent the operator to the wrong place, and it
+# only fails safe because the default happens to be empty.
+SETTINGS_SOURCE_KEY = "_SETTINGS_SOURCE"
+
+# The newest `updatedAt` a settings load saw, per project. The replay auth cache
+# (api._profile_auth_base) drops an entry fetched before it, so a rescope reaches
+# the replay path at the next turn instead of after a flat TTL.
+_SEEN_UPDATED_AT: dict[str, str] = {}
+
+
+def seen_project_updated_at(project_id: str) -> Optional[str]:
+    return _SEEN_UPDATED_AT.get(project_id)
+
+
+# Whether the last settings load of a project saw it in IP mode. The replay and
+# browser prepare (api._ip_mode_send_refusal) read the project row from the
+# webapp; when that read fails, this tells a project whose sends must stay on
+# its target IPs (refused: the list is unknown) from a domain-mode one.
+_SEEN_IP_MODE: dict[str, bool] = {}
+
+
+def seen_project_ip_mode(project_id: str) -> Optional[bool]:
+    """True / False from this process's last settings load; None if none ran."""
+    return _SEEN_IP_MODE.get(project_id)
+
+
+# What a `debug` chat run logs beyond `verbose`: the full prompt every iteration and
+# the raw reply (think_node), and a tool's whole output on the single-tool path
+# (execute_tool_node slices [:cap], so 0 would log nothing, not everything).
+_DEBUG_LOG_OVERRIDES: dict[str, Any] = {
+    'LOG_LLM_VERBOSE': True,
+    'LOG_TOOL_OUTPUT_MAX_CHARS': 1_000_000,
+}
+
+
 def load_project_settings(project_id: str) -> dict[str, Any]:
     """
     Fetch settings for a specific project from webapp API.
@@ -804,20 +1092,45 @@ def load_project_settings(project_id: str) -> dict[str, Any]:
     if not webapp_url:
         logger.warning("WEBAPP_API_URL not set, using DEFAULT_AGENT_SETTINGS")
         settings = DEFAULT_AGENT_SETTINGS.copy()
+        settings[SETTINGS_SOURCE_KEY] = "default"
     else:
         try:
             settings = fetch_agent_settings(project_id, webapp_url)
             logger.info(f"Loaded {len(settings)} agent settings from API for project {project_id}")
+            settings[SETTINGS_SOURCE_KEY] = "api"
+            if settings.get('PROJECT_UPDATED_AT'):
+                _SEEN_UPDATED_AT[project_id] = settings['PROJECT_UPDATED_AT']
+            _SEEN_IP_MODE[project_id] = bool(settings.get('IP_MODE'))
         except Exception as e:
             logger.error(f"Failed to fetch agent settings for project {project_id}: {e}")
             logger.warning("Falling back to DEFAULT_AGENT_SETTINGS")
             settings = DEFAULT_AGENT_SETTINGS.copy()
+            settings[SETTINGS_SOURCE_KEY] = "default"
 
     # Memory governor (Part 3): scale concurrency to RAM available this turn.
     settings = apply_memory_governor(settings)
 
+    # The run's log policy (switch, level, file size), task-bound like the settings:
+    # the log handlers never read get_setting, whose fallback outside this task is the
+    # last project loaded. `settings` is this load's own dict, so a debug run's
+    # overrides never reach another run or DEFAULT_AGENT_SETTINGS.
+    from agent_context import current_log_policy, log_policy_from_settings
+    log_policy = log_policy_from_settings(settings)
+    if log_policy.enabled and log_policy.level == "debug":
+        settings.update(_DEBUG_LOG_OVERRIDES)
+
     # PRIMARY: bind to this asyncio task so concurrent sessions stay isolated.
     _settings_ctx.set(settings)
+    current_log_policy.set(log_policy)
+    # The session's records logged where no run's policy is (another task's node, a late
+    # record) follow this project's last loaded policy, and those held until a first one
+    # was known are written or dropped now. A failed load leaves a known policy as it is.
+    try:
+        from logging_config import note_run_policy
+        note_run_policy(project_id, "agent", log_policy,
+                        remember=settings.get(SETTINGS_SOURCE_KEY) == "api")
+    except Exception:
+        pass
     # FALLBACK: last-loaded snapshot for out-of-task readers + test compatibility.
     _settings = settings
     _current_project_id = project_id
@@ -850,11 +1163,15 @@ def target_scope_domains() -> list[str]:
     `if not ip_mode and target_domain` was false: BOTH silently disarmed on exactly
     the projects with the most targets. This is the single source of scope for them.
 
+    With the webapp's scope groups these are the scan roots.
+
     Returns [] only for a genuinely unconfigured project or IP mode. Callers must
     treat an EMPTY list in batch mode as a refusal, never as "nothing to check".
     """
     if get_setting('IP_MODE', False):
         return []
+    if _from_webapp_groups():
+        return [g['scan_root'] for g in target_scope_groups()]
 
     if get_setting('DOMAIN_BATCH_MODE', False):
         groups = get_setting('DOMAIN_BATCH_GROUPS', []) or []
@@ -873,6 +1190,179 @@ def target_scope_domains() -> list[str]:
 
     domain = (get_setting('TARGET_DOMAIN', '') or '').strip()
     return [domain] if domain else []
+
+
+def _from_webapp_groups() -> bool:
+    return not get_setting('IP_MODE', False) and get_setting('SCOPE_GROUPS_SOURCE') == 'webapp'
+
+
+def target_scope_groups() -> list[dict]:
+    """The project's scope groups (scope_groups.py shape); [] in IP mode.
+
+    The webapp's `scopeGroups` when it sent them, else derived from the legacy
+    fields. A legacy group's `hosts` is never read: it holds `*.x` tokens.
+    """
+    if get_setting('IP_MODE', False):
+        return []
+    groups = get_setting('SCOPE_GROUPS')
+    if get_setting('SCOPE_GROUPS_SOURCE') == 'webapp' and isinstance(groups, list):
+        return groups
+    return _scope_groups.legacy_scope_groups({
+        'domainBatchMode': get_setting('DOMAIN_BATCH_MODE', False),
+        'domainBatchGroups': get_setting('DOMAIN_BATCH_GROUPS', []),
+        'targetDomain': get_setting('TARGET_DOMAIN', ''),
+        'subdomainList': get_setting('SUBDOMAIN_LIST', []),
+    })
+
+
+def soft_guardrail_names() -> list[str]:
+    """The names the LLM guardrail judges: orgs and scan roots. [] means nothing
+    to judge, which in batch mode the caller refuses."""
+    if not _from_webapp_groups():
+        return target_scope_domains()
+    return _scope_groups.soft_guardrail_names(target_scope_groups())
+
+
+def auth_scope_patterns() -> list[str]:
+    """Where an authenticated session may send its headers (§4.6): `*.<root>` for
+    an enumerated group, an exact group's hosts, a scan root only when it is a
+    target; the target IPs in IP mode. Never wider than the project's scope."""
+    return _scope_groups.auth_scope_patterns(
+        target_scope_groups(), ip_mode=bool(get_setting('IP_MODE', False)),
+        target_ips=get_setting('TARGET_IPS', []) or [],
+    )
+
+
+def scope_signature() -> str:
+    """Changes exactly when the project's scope does; a running session re-runs
+    its guardrails when it does. In IP mode that includes the hostname policy
+    and the scanned hostnames bound for this turn."""
+    if get_setting('IP_MODE', False):
+        return _scope_groups.scope_signature(
+            [], ip_mode=True, target_ips=get_setting('TARGET_IPS', []) or [],
+            ip_hostname_policy=ip_hostname_policy(), ip_hostnames=ip_hostnames_scanned(),
+        )
+    return _scope_groups.scope_signature(target_scope_groups())
+
+
+def compact_scope_text() -> Optional[str]:
+    """The scope as a few prompt lines, or None (no target)."""
+    if get_setting('IP_MODE', False):
+        return _scope_groups.compact_ip_scope_text(
+            get_setting('TARGET_IPS', []) or [], get_setting('IP_HOSTNAME_MODE'), ip_hostnames_scanned())
+    return _scope_groups.compact_scope_text(target_scope_groups())
+
+
+# --- IP mode: hostnames on the target IPs (design §10) -----------------------
+
+#: The settings key holding this turn's scanned hostnames (see
+#: bind_ip_hostnames_scanned). Not a webapp field: read from the graph.
+IP_HOSTNAMES_SCANNED_KEY = 'IP_HOSTNAMES_SCANNED'
+
+_IP_HOSTNAME_POLICY_KEYS = (
+    'IP_HOSTNAME_MODE', 'IP_HOSTNAME_INCLUDE', 'IP_HOSTNAME_EXCLUDE', 'IP_HOSTNAME_PASSIVE_EXPAND',
+    'IP_HOSTNAME_SCAN_ALL_CONFIRMED', 'IP_HOSTNAME_MAX_SCANNED', 'IP_HOSTNAME_PASSIVE_MAX_NAMES',
+)
+
+
+def ip_hostname_policy() -> dict[str, Any]:
+    """The seven policy fields as this turn read them, for the scope signature."""
+    return {key: get_setting(key) for key in _IP_HOSTNAME_POLICY_KEYS}
+
+
+def scans_ip_hostnames(get: Optional[Callable[..., Any]] = None) -> bool:
+    """Whether the project is in IP mode with a mode that scans hostnames, i.e.
+    whether its scope has names to read from the graph. `get` reads a settings
+    dict other than this session's (the website mirror passes its own)."""
+    read = get or get_setting
+    return bool(read('IP_MODE', False)) and \
+        _scope_groups.ip_hostname_mode(read('IP_HOSTNAME_MODE')) in ('record_filter', 'scan_all')
+
+
+def scanned_hostnames_in_scope(names, get: Optional[Callable[..., Any]] = None) -> list[str]:
+    """The graph's scanned hostnames that are still targets: those the current
+    policy admits (a name marked scanned outlives a narrowing until the next
+    full run), minus any the hard guardrail blocks. Recon's selection already
+    refused those; a list updated since, or a restored graph, must not put one
+    in the prompt. Sorted, canonical; [] outside IP mode."""
+    read = get or get_setting
+    if not read('IP_MODE', False):
+        return []
+    from orchestrator_helpers.hard_guardrail import is_hard_blocked
+    admitted = _scope_groups.admitted_ip_hostnames(
+        names, read('IP_HOSTNAME_MODE'), read('IP_HOSTNAME_INCLUDE', []), read('IP_HOSTNAME_EXCLUDE', []))
+    return [n for n in admitted if not is_hard_blocked(n)[0]]
+
+
+def bind_ip_hostnames_scanned(names) -> list[str]:
+    """Bind this turn's scanned hostnames (from the graph) to the session's
+    settings, filtered by scanned_hostnames_in_scope, and return them.
+
+    Written into the settings dict itself: it is the one object initialize_node,
+    think_node and the Fireteam members of a turn share, and a new turn loads a
+    new dict, so the names never outlive the turn that read them. Not a state
+    key (every key a node writes is declared on AgentState) nor a ContextVar of
+    its own (a value set inside one node's task does not reach the next node).
+    """
+    kept = scanned_hostnames_in_scope(names)
+    get_settings()[IP_HOSTNAMES_SCANNED_KEY] = kept
+    return kept
+
+
+def ip_hostnames_scanned() -> list[str]:
+    """The scanned hostnames bound for this turn; [] when none were."""
+    return list(get_setting(IP_HOSTNAMES_SCANNED_KEY, None) or [])
+
+
+def ip_soft_guardrail_names() -> list[str]:
+    """The names the LLM guardrail judges besides an IP project's addresses:
+    the base names of the include entries, in record_filter only."""
+    if not get_setting('IP_MODE', False):
+        return []
+    return _scope_groups.ip_soft_guardrail_names(get_setting('IP_HOSTNAME_MODE'),
+                                                 get_setting('IP_HOSTNAME_INCLUDE', []))
+
+
+def guardrail_names() -> list[str]:
+    """Every name the hard guardrail must check for this project, in order.
+
+    With the webapp's scope groups: every entry, exact host, scan root and org.
+    Otherwise a Domain batch adds its listed hosts (wildcard marker stripped)
+    before its group roots: a host under a multi-label government name
+    (`www.isa.org.jm`) groups under a root no rule names (`org.jm`), so checking
+    the roots alone lets it through. Single-domain mode is the target itself.
+    IP mode is the base names of the hostname include entries, in every
+    hostname mode, as the webapp and the orchestrator check them: an address is
+    never hard-blocked, the names a record_filter run scans under are, and a
+    rescope to record_filter does not write the list again. Callers must treat
+    an EMPTY list in batch mode as a refusal.
+    """
+    if get_setting('IP_MODE', False):
+        return _scope_groups.ip_hostname_include_bases(get_setting('IP_HOSTNAME_INCLUDE', []))
+    if _from_webapp_groups():
+        names = _scope_groups.guardrail_names(target_scope_groups())
+        if not get_setting('DOMAIN_BATCH_MODE', False):
+            # A target the webapp refused (a public suffix) has no group, yet it
+            # is still the name the operator typed.
+            typed = _scope_groups.clean_host(str(get_setting('TARGET_DOMAIN', '') or '').strip().removeprefix('*.'))
+            if typed and typed not in names:
+                names.insert(0, typed)
+        return names
+    roots = target_scope_domains()
+    if get_setting('IP_MODE', False) or not get_setting('DOMAIN_BATCH_MODE', False):
+        return roots
+    names: list[str] = []
+    groups = get_setting('DOMAIN_BATCH_GROUPS', []) or []
+    for entry in groups if isinstance(groups, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get('hosts'), list):
+            continue
+        for raw in entry['hosts']:
+            host = str(raw or '').strip().lower()
+            if host.startswith('*.'):
+                host = host[2:]
+            if host and _SCOPE_DOMAIN_CHARSET.match(host) and '..' not in host and host not in names:
+                names.append(host)
+    return names + [r for r in roots if r not in names]
 
 
 def reload_settings(project_id: Optional[str] = None) -> dict[str, Any]:
@@ -897,12 +1387,38 @@ def get_enabled_builtin_skills() -> set[str]:
     return {k for k, v in config.get('builtIn', {}).items() if v}
 
 
+# Bounds what user skills add to the classifier prompt, the per-turn skill menu and the
+# settings payload. The webapp refuses a 21st enabled skill on every write; this cut is
+# the agent's own defence against a payload that slipped past it.
+MAX_ENABLED_USER_SKILLS = 20
+
+
 def get_enabled_user_skills() -> list[dict]:
-    """Return list of enabled user attack skills (id, name, content)."""
+    """The user attack skills this project turned on, ordered by (name, id).
+
+    Each entry is the webapp's {id, name, description, content}, plus `supersedes` (the
+    ids of turned-off versions this one replaces) when the webapp sent it. Only an
+    explicit `true` toggle counts: a skill with no key is off, as in the project form.
+    Entries without a string id, name and content are skipped, because every consumer
+    indexes them. At most MAX_ENABLED_USER_SKILLS are returned, the first by that order.
+    """
     config = get_setting('ATTACK_SKILL_CONFIG', {})
-    user_toggles = config.get('user', {})
-    return [s for s in get_setting('USER_ATTACK_SKILLS', [])
-            if user_toggles.get(s['id'], True)]
+    user_toggles = config.get('user') if isinstance(config, dict) else None
+    if not isinstance(user_toggles, dict):
+        user_toggles = {}
+    skills = get_setting('USER_ATTACK_SKILLS', [])
+    if not isinstance(skills, list):
+        skills = []
+    enabled = [s for s in skills
+               if isinstance(s, dict)
+               and all(isinstance(s.get(k), str) for k in ('id', 'name', 'content'))
+               and user_toggles.get(s['id']) is True]
+    enabled.sort(key=lambda s: (s['name'], s['id']))
+    if len(enabled) > MAX_ENABLED_USER_SKILLS:
+        logger.warning("%d user skills are enabled; the agent uses the first %d by name",
+                       len(enabled), MAX_ENABLED_USER_SKILLS)
+        enabled = enabled[:MAX_ENABLED_USER_SKILLS]
+    return enabled
 
 
 # =============================================================================
@@ -916,13 +1432,35 @@ def is_tool_allowed_in_phase(tool_name: str, phase: str) -> bool:
     1. Foundational fs_*/job_* tools: always allowed (phase-agnostic, like query_graph).
     2. Project's TOOL_PHASE_MAP override (per-project, per-tool, set via UI).
     3. MCP manifest default_phases (for tools declared by user-managed MCP servers).
-    4. Default to all phases (when nothing else specifies).
+    4. Otherwise denied: a tool no map names is allowed in no phase.
     """
     # fs_* (workspace filesystem) and job_* (background runner) are infrastructure
     # tools - blocking them by phase makes no sense. They cannot reach the network
     # or run scans on their own; only what runs through them is phase-relevant.
     if tool_name.startswith("fs_") or tool_name.startswith("job_"):
         return True
+
+    # graph_schema / graph_summary INHERIT query_graph's gating: the operator
+    # sees one tool, and enabling it grants all three. They must NOT become
+    # TOOL_PHASE_MAP keys of their own, for two reasons that both fail silently:
+    # this function returns False for an unmapped tool, and fetch_agent_settings
+    # REPLACES the whole map rather than merging, so a project whose stored map
+    # predates the new keys would have the tools permanently disabled until
+    # someone backfilled the jsonb. Inheritance avoids both, and is total:
+    # {"query_graph": []} turns all three off.
+    if tool_name in GRAPH_COMPANION_TOOLS:
+        return is_tool_allowed_in_phase("query_graph", phase)
+    if tool_name in TRADECRAFT_COMPANION_TOOLS:
+        if tool_name == "tradecraft_ask" and not get_setting('TRADECRAFT_ASK', False): return False
+        return bool(get_setting('TRADECRAFT_V2', False)) and is_tool_allowed_in_phase("tradecraft_lookup", phase)
+    if tool_name in WORDLIST_COMPANION_TOOLS:
+        return any(is_tool_allowed_in_phase(t, phase) for t in WORDLIST_CONSUMER_TOOLS)
+
+    # White-box code tools follow the `code_analyst` row, and exist only in a session whose
+    # snapshot is bound (code_intel.session). A black-box session never sees them, so its
+    # prompt and tool list stay byte-identical.
+    if tool_name in _CODE_TOOL_NAMES:
+        return code_tools_allowed(phase)
 
     tool_phase_map = get_setting('TOOL_PHASE_MAP', {})
     if tool_name in tool_phase_map:
@@ -960,6 +1498,25 @@ def get_allowed_tools_for_phase(phase: str) -> list:
         if phase in allowed_phases
     }
 
+    # The graph companions ride on query_graph (see is_tool_allowed_in_phase).
+    # This list builds the LLM's available-tools enum, so patching only the
+    # other function would leave them permitted but never offered - exactly the
+    # BUG #20 shape recorded in this docstring.
+    if is_tool_allowed_in_phase("query_graph", phase):
+        allowed.update(GRAPH_COMPANION_TOOLS)
+    else:
+        allowed.difference_update(GRAPH_COMPANION_TOOLS)
+    if get_setting('TRADECRAFT_V2', False) and is_tool_allowed_in_phase("tradecraft_lookup", phase):
+        allowed.update(TRADECRAFT_COMPANION_TOOLS)
+    else:
+        allowed.difference_update(TRADECRAFT_COMPANION_TOOLS)
+    if not get_setting('TRADECRAFT_ASK', False): allowed.discard("tradecraft_ask")
+    # Same BUG #20 shape: the wordlist companion must be offered wherever it is permitted.
+    if any(is_tool_allowed_in_phase(t, phase) for t in WORDLIST_CONSUMER_TOOLS):
+        allowed.update(WORDLIST_COMPANION_TOOLS)
+    else:
+        allowed.difference_update(WORDLIST_COMPANION_TOOLS)
+
     # Always include foundational workspace + job tools (mirror of the
     # fs_/job_ bypass in is_tool_allowed_in_phase). Import lazily to keep
     # this module heavyweight-dep free.
@@ -982,7 +1539,25 @@ def get_allowed_tools_for_phase(phase: str) -> list:
     except Exception:
         pass
 
+    # The code tools: all of them where the white-box gate allows the phase, none elsewhere,
+    # including the `code_analyst` key the stored map itself carries.
+    allowed.difference_update(_CODE_TOOL_NAMES)
+    if code_tools_allowed(phase):
+        allowed.update(_CODE_TOOL_NAMES)
+
     return list(allowed)
+
+
+def code_tools_allowed(phase: str) -> bool:
+    """White-box AND a bound snapshot AND the project's `code_analyst` row allows `phase`."""
+    try:
+        from code_intel import session as _code_session
+    except Exception:
+        return False
+    if _code_session.bound() is None:
+        return False
+    row = (get_setting('TOOL_PHASE_MAP', {}) or {}).get('code_analyst')
+    return isinstance(row, list) and phase in row
 
 
 def get_hydra_flags_from_settings() -> str:

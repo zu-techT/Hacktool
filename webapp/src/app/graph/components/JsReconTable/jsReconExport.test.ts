@@ -4,7 +4,8 @@
  * Verifies that every field produced by the Python backend
  * is included in the CSV export columns for each section.
  */
-import { describe, test, expect } from 'vitest'
+import { describe, test, expect, beforeEach, afterEach } from 'vitest'
+import { exportJsReconJson } from './JsReconTable'
 
 // ============================================================
 // Replicate the addSheet column extraction logic
@@ -30,7 +31,7 @@ function extractRow(row: Record<string, unknown>, columns: string[]): Record<str
 // ============================================================
 
 const EXPORT_COLUMNS = {
-  secrets: ['severity', 'name', 'redacted_value', 'matched_text', 'category', 'source_url', 'line_number', 'context', 'detection_method', 'validation.status', 'confidence', 'validator_ref'],
+  secrets: ['severity', 'name', 'alternate_names', 'redacted_value', 'matched_text', 'category', 'source_url', 'line_number', 'context', 'detection_method', 'validation.status', 'confidence', 'validator_ref'],
   endpoints: ['severity', 'method', 'path', 'full_url', 'type', 'category', 'base_url', 'source_js', 'parameters', 'line_number'],
   dependencies: ['severity', 'finding_type', 'package_name', 'scope', 'npm_exists', 'confidence', 'title', 'detail', 'recommendation', 'source_urls'],
   sourceMaps: ['severity', 'finding_type', 'js_url', 'map_url', 'accessible', 'discovery_method', 'files_count', 'source_files', 'secrets_in_source', 'secrets'],
@@ -63,6 +64,7 @@ function mockSecret() {
     context: 'var key = "AKIA5FAKE1234567890X"',
     validator_ref: 'aws_access_key',
     detection_method: 'regex',
+    alternate_names: ['Generic API Key', 'TruffleHog:AWS'],
     validation: { status: 'validated', provider: 'aws' },
   }
 }
@@ -453,5 +455,82 @@ describe('addSheet edge cases', () => {
   test('empty array becomes empty string', () => {
     const row = extractRow({ parameters: [] }, ['parameters'])
     expect(row['parameters']).toBe('')
+  })
+})
+
+// ============================================================
+// The real export: Node ID leads every node-backed sheet
+// ============================================================
+
+describe('exportJsReconJson Node ID column', () => {
+  let blobs: Blob[]
+  let originalCreate: typeof URL.createObjectURL
+  let originalRevoke: typeof URL.revokeObjectURL
+  let originalClick: () => void
+
+  beforeEach(() => {
+    blobs = []
+    originalCreate = globalThis.URL.createObjectURL
+    originalRevoke = globalThis.URL.revokeObjectURL
+    originalClick = HTMLAnchorElement.prototype.click
+    globalThis.URL.createObjectURL = ((blob: Blob) => {
+      blobs.push(blob)
+      return `blob:test-${blobs.length}`
+    }) as typeof URL.createObjectURL
+    globalThis.URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL
+    HTMLAnchorElement.prototype.click = () => {}
+  })
+
+  afterEach(() => {
+    globalThis.URL.createObjectURL = originalCreate
+    globalThis.URL.revokeObjectURL = originalRevoke
+    HTMLAnchorElement.prototype.click = originalClick
+  })
+
+  test('every sheet backed by a node exports its nodeId first; bare subdomains have none', async () => {
+    const withId = <T extends object>(nodeId: string, row: T) => ({ nodeId, ...row })
+    await exportJsReconJson({
+      secrets: [withId('1', mockSecret())],
+      endpoints: [withId('2', mockEndpoint())],
+      dependencies: [withId('3', mockDependency())],
+      source_maps: [withId('4', mockSourceMap())],
+      dom_sinks: [withId('5', mockDomSink())],
+      frameworks: [withId('6', mockFramework())],
+      dev_comments: [withId('7', mockDevComment())],
+      cloud_assets: [withId('8', mockCloudAsset())],
+      emails: [withId('9', mockEmail())],
+      ip_addresses: [withId('10', mockIp())],
+      object_references: [withId('11', mockObjectRef())],
+      external_domains: [withId('12', mockExternalDomain())],
+      discovered_subdomains: ['new.example.com'],
+    })
+
+    expect(blobs).toHaveLength(1)
+    const parsed = JSON.parse(await blobs[0].text()) as Record<string, Record<string, unknown>[]>
+    const { Subdomains, ...nodeSheets } = parsed
+    expect(Object.keys(nodeSheets)).toHaveLength(12)
+    const ids = Object.values(nodeSheets).map(rows => {
+      expect(Object.keys(rows[0])[0]).toBe('nodeId')
+      return rows[0].nodeId
+    })
+    expect(ids.map(Number).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    expect(Subdomains[0]).toEqual({ subdomain: 'new.example.com' })
+  })
+
+  test('the Secrets sheet carries the line and the alternate names joined with "; "', async () => {
+    await exportJsReconJson({
+      secrets: [
+        { nodeId: '1', ...mockSecret() },
+        // A node written before the two properties.
+        { nodeId: '2', id: 'sec-old', name: 'Sentry DSN', severity: 'low' },
+      ],
+    })
+    const { Secrets } = JSON.parse(await blobs[0].text()) as Record<string, Record<string, unknown>[]>
+    // The stored names, so the export greps like the graph does.
+    expect(Secrets[0].alternate_names).toBe('Generic API Key; TruffleHog:AWS')
+    expect(Secrets[0].line_number).toBe(42)
+    expect(Object.keys(Secrets[0]).slice(0, 4)).toEqual(['nodeId', 'severity', 'name', 'alternate_names'])
+    expect(Secrets[1].alternate_names).toBeNull()
+    expect(Secrets[1].line_number).toBeNull()
   })
 })

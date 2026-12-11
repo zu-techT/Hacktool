@@ -8,11 +8,15 @@ generator client {
   // (Ubuntu 24.04 host, node:22-slim image); the explicit entry pins it so a
   // generate from either side produces an engine the other can load.
   binaryTargets = ["native", "debian-openssl-3.0.x"]
+  // `extensions` below needs it: the Tradecraft trigram indexes use pg_trgm's
+  // gin_trgm_ops, and a fresh install's first push fails without the extension.
+  previewFeatures = ["postgresqlExtensions"]
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pg_trgm]
 }
 
 model User {
@@ -23,13 +27,23 @@ model User {
   role          String            @default("standard")
   projects      Project[]
   conversations Conversation[]
+  agentSessionModes AgentSessionMode[]
   capturedHttpTransactions CapturedHttpTransaction[]
   llmProviders  UserLlmProvider[]
   attackSkills  UserAttackSkill[]
   chatSkills      UserChatSkill[]
   projectPresets  UserProjectPreset[]
+  muteRulesPresets UserMuteRulesPreset[]
   tradecraftResources UserTradecraftResource[]
+  tradecraftSettings  TradecraftUserSettings?
+  // Tradecraft 2.0: the account's ingestion jobs and its page store go with it (§7.1).
+  tradecraftJobs      TradecraftIngestionJob[]
+  tradecraftEntries   TradecraftEntry[]
+  mcpTokens       McpAccessToken[]
   settings        UserSettings?
+  apiUsageReport  ApiUsageReport?
+  pluginData      PluginData[]
+  pluginOverrides PluginOverride[]
   uiPreferences Json              @default("{}") @map("ui_preferences")
   // Per-user remembered model choices, used to pre-fill new projects.
   // Null until the user creates their first project and picks models.
@@ -41,14 +55,273 @@ model User {
   // going forward only; no default, no backfill, MUST stay nullable.
   createdById   String?           @map("created_by_id")
   updatedById   String?           @map("updated_by_id")
+  // The instance-wide tools a member could use before the RBAC hardening and keeps
+  // (kali_terminal, shell_sessions, tunnels). Written once by
+  // scripts/backfill-rbac-legacy-grants.mjs for accounts that existed at the upgrade;
+  // admins review them. Read by src/lib/authz/sharedTools.ts.
+  legacyGrants  String[]          @default([]) @map("legacy_grants")
+
+  // Account state (RBAC identity). The defaults are what an account was before these
+  // columns existed, so existing rows and an old copy during a deploy behave as before.
+  status             String    @default("active")   // active | invited | disabled
+  // A login token carries the version it was issued with (`sv`); raising this signs
+  // the account out of every browser on its next request.
+  sessionVersion     Int       @default(0) @map("session_version")
+  mustChangePassword Boolean   @default(false) @map("must_change_password")
+  lastLoginAt        DateTime? @map("last_login_at")
+  // The admin profile narrowing what this admin may do; null = a full admin.
+  adminProfileId     String?   @map("admin_profile_id")
+  // A disabled account's bcrypt hash, put back on enable. `password` is '' while
+  // disabled, so the previous release, which never reads `status`, refuses it too.
+  passwordOnHold     String    @default("") @map("password_on_hold")
+  // One-time notices shown to the account at its next sign-in.
+  pendingNotices     Json      @default("[]") @map("pending_notices")
+  invites            UserInvite[]
+  permissionSets      UserPermissionSet[]
+  permissionOverrides UserPermissionOverride[]
+  // The projects shared with this account, and its break-glass accesses: both go with it.
+  collaborations      ProjectCollaborator[]
+  breakGlass          ProjectBreakGlass[]
+  deviceSessions      UserSession[]
+  // Daily use counted against a budget (step 6.11): goes with the account.
+  quotaUsage          QuotaUsage[]
+  // AI Navigator conversations are private to their author and go with the account (never reassigned).
+  navigatorThreads    NavigatorThread[]
 
   @@map("users")
+}
+
+/// Instance-wide settings: one row, id "instance". Until a backfill creates it from
+/// the values in force, it does not exist and the user rows stay in force. The moved
+/// tunnel and capture values are also kept mirrored in the user rows, so a downgrade
+/// still finds the current values. Accounts are named by plain id, never a foreign
+/// key: deleting one never cascades into, or is blocked by, this row.
+model InstanceSettings {
+  id                          String    @id @default("instance")
+  rootUserId                  String?   @map("root_user_id")
+  rootConfirmedAt             DateTime? @map("root_confirmed_at")
+  rootAssignedBy              String?   @map("root_assigned_by")      // automatic | host | transfer | install
+  pendingRootTransferTo       String?   @map("pending_root_transfer_to")
+  pendingRootTransferExpires  DateTime? @map("pending_root_transfer_expires")
+  passwordMinLength           Int       @default(12) @map("password_min_length")
+  passwordAskChangeIfShort    Boolean   @default(false) @map("password_ask_change_if_short")
+  // Session and link lifetimes: placeholders until the owner answers OQ-38.
+  memberSessionTtlHours       Int       @default(168) @map("member_session_ttl_hours")
+  adminSessionTtlHours        Int       @default(12) @map("admin_session_ttl_hours")
+  adminIdleMinutes            Int       @default(60) @map("admin_idle_minutes")
+  inviteTtlHours              Int       @default(168) @map("invite_ttl_hours")
+  resetTtlHours               Int       @default(4) @map("reset_ttl_hours")
+  publicBaseUrl               String?   @map("public_base_url")
+  // Placeholder until the owner answers OQ-32.
+  impersonationMaxMinutes     Int       @default(720) @map("impersonation_max_minutes")
+  impersonationReasonRequired Boolean   @default(false) @map("impersonation_reason_required")
+  impersonationNotifyTarget   Boolean   @default(true) @map("impersonation_notify_target")
+  defaultMemberSetId          String?   @map("default_member_set_id")
+  sharingPolicy               Json      @default("{}") @map("sharing_policy")
+  directoryVisible            Boolean   @default(false) @map("directory_visible")
+  quotas                      Json      @default("{}")
+  // Null keeps every audit row; placeholder until the owner answers OQ-40.
+  auditRetentionDays          Int?      @map("audit_retention_days")
+  // Root's next retention, waiting out its delay (step 6.6, AU-04): {days, requestedAt, effectiveAt,
+  // requestedById}, or null. Once effectiveAt has passed it is the retention in force, read lazily;
+  // the expiry sweep then moves it into auditRetentionDays (lib/authz/auditRetention.ts).
+  auditRetentionPending       Json?     @map("audit_retention_pending")
+  // On: the agent stops using the LLM providers an account added itself when the account lacks
+  // self:llm_providers (step 6.11). Off keeps every account's own providers, as before.
+  byoLlmForbidden             Boolean   @default(false) @map("byo_llm_forbidden")
+  // Root's switch for AI Navigator (D15). On by default; off hides the launcher and refuses every
+  // Navigator route. Read through lib/navigator/switch.ts only.
+  navigatorEnabled            Boolean   @default(true) @map("navigator_enabled")
+
+  // Moved from UserSettings: same columns, types and defaults as there, so the
+  // backfill copies each value unchanged. The *SourceUserId fields name the user row
+  // each group was copied from.
+  tunnelsEnabled  Boolean  @default(false) @map("tunnels_enabled")
+  ngrokAuthtoken  String   @default("") @map("ngrok_authtoken")
+  chiselServerUrl String   @default("") @map("chisel_server_url")
+  chiselAuth      String   @default("") @map("chisel_auth")
+  tunnelSourceUserId String? @map("tunnel_source_user_id")
+
+  captureProxyEnabled       Boolean @default(true)  @map("capture_proxy_enabled")
+  captureProxyPort          Int     @default(8888)  @map("capture_proxy_port")
+  captureProxyScope         String  @default("both") @map("capture_proxy_scope")   // recon | agent | both
+  captureProxyStoreBodies   Boolean @default(true)  @map("capture_proxy_store_bodies")
+  captureProxyMaxBodyKb     Int     @default(64)    @map("capture_proxy_max_body_kb")
+  captureProxyRetentionDays Int     @default(14)    @map("capture_proxy_retention_days")
+  captureProxyRedactSecrets Boolean @default(true)  @map("capture_proxy_redact_secrets")
+  captureProxyPassiveDetect Boolean @default(true)  @map("capture_proxy_passive_detect")
+  captureProxyStoreReqBodies  Boolean @default(true) @map("capture_proxy_store_req_bodies")
+  captureProxyStoreRespBodies Boolean @default(true) @map("capture_proxy_store_resp_bodies")
+  captureProxyMaxStoreMb      Int     @default(5)    @map("capture_proxy_max_store_mb")
+  captureProxyBodyRules       Json    @default("{}") @map("capture_proxy_body_rules")
+  captureEgressBlockEmptyHost     Boolean @default(true) @map("capture_egress_block_empty_host")
+  captureEgressBlockHardGuardrail Boolean @default(true) @map("capture_egress_block_hard_guardrail")
+  captureEgressFailClosed         Boolean @default(true) @map("capture_egress_fail_closed")
+  captureEgressBlockUnresolvable  Boolean @default(true) @map("capture_egress_block_unresolvable")
+  captureEgressBlockPrivate       Boolean @default(true) @map("capture_egress_block_private")
+  captureEgressBlockLoopback      Boolean @default(true) @map("capture_egress_block_loopback")
+  captureEgressBlockLinkLocal     Boolean @default(true) @map("capture_egress_block_link_local")
+  captureEgressBlockCgnat         Boolean @default(true) @map("capture_egress_block_cgnat")
+  captureEgressBlockReserved      Boolean @default(true) @map("capture_egress_block_reserved")
+  captureEgressBlockMulticast     Boolean @default(true) @map("capture_egress_block_multicast")
+  captureEgressBlockUnspecified   Boolean @default(true) @map("capture_egress_block_unspecified")
+  scaIntelIgnoreSuffixes String @default("oastify.com,oast.fun,mburpcollab.com,canarytokens.com,pipedream.net") @map("sca_intel_ignore_suffixes")
+  captureSourceUserId String? @map("capture_source_user_id")
+
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  updatedById String?  @map("updated_by_id")
+
+  @@map("instance_settings")
+}
+
+/// A one-time invite or password-reset link. Only the sha256 of the token is stored
+/// (the token is high-entropy random, as McpAccessToken's). A link is spent when
+/// usedAt or cancelledAt is set, or once expiresAt has passed.
+model UserInvite {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind        String                                    // invite | reset
+  tokenHash   String    @unique @map("token_hash")
+  expiresAt   DateTime  @map("expires_at")
+  usedAt      DateTime? @map("used_at")
+  cancelledAt DateTime? @map("cancelled_at")
+  createdById String    @map("created_by_id")
+  reason      String?
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([userId, kind])
+  @@map("user_invites")
+}
+
+/// One browser's sign-in (GV-17, step 6.10), written at each sign-in while RBAC_GOVERNANCE_ENABLED is
+/// on; its id rides in the login token as `sid`. Revoking the row ends that browser's session at its
+/// next request, within RBAC_AUTHZ_CACHE_MS; the account's other browsers keep theirs. A row whose
+/// `sessionVersion` is below the account's was ended by a version bump (sign out everywhere, a disable,
+/// a reset), so no bump site writes here. The address and browser live as long as the row: the expiry
+/// sweep deletes it 30 days after it was revoked or expired, and it goes with its account.
+model UserSession {
+  id             String    @id @default(cuid())
+  userId         String    @map("user_id")
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionVersion Int       @map("session_version")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  lastSeenAt     DateTime  @default(now()) @map("last_seen_at")
+  expiresAt      DateTime  @map("expires_at")
+  ip             String?
+  ipTrusted      Boolean   @default(false) @map("ip_trusted")
+  userAgent      String?   @map("user_agent")
+  revokedAt      DateTime? @map("revoked_at")
+  // No foreign key: deleting the admin who revoked it keeps the row.
+  revokedById    String?   @map("revoked_by_id")
+  endedBy        String?   @map("ended_by")                // sign_out | self | admin
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@index([revokedAt])
+  @@map("user_sessions")
+}
+
+/// A custom permission set (kind member) or admin profile (kind admin). The built-in
+/// ones are code (src/lib/authz/builtinSets.ts), never rows: their ids are
+/// 'builtin:<slug>'. Accounts are named by plain id, so a set outlives its author.
+model PermissionSet {
+  id          String   @id @default(cuid())
+  kind        String                                    // member | admin
+  name        String   @unique
+  description String?
+  // Registry ids (src/lib/authz/permissions.ts), validated on write.
+  permissions String[]
+  clonedFrom  String?  @map("cloned_from")
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("permission_sets")
+}
+
+/// A member's permission sets. No row = never assigned: the instance default set,
+/// else Default member. setId is a PermissionSet id or 'builtin:<slug>' with no
+/// foreign key, so deleting a set leaves its rows behind and an account whose every
+/// set is gone resolves to No access instead of widening to the default.
+model UserPermissionSet {
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  setId     String   @map("set_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([userId, setId])
+  @@map("user_permission_sets")
+}
+
+/// A per-account grant or deny of one permission on top of the sets; a deny wins. An
+/// override past expiresAt counts for nothing. It names a member permission or, on a member,
+/// a platform:* tool (a kept legacy grant is one); never any other administration
+/// permission, nothing of an admin's admin side (its one profile, User.adminProfileId) and
+/// nothing on Root. The writers check it (authz/hierarchy.ts overrideAllowed).
+model UserPermissionOverride {
+  userId      String    @map("user_id")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  permission  String
+  effect      String                                    // grant | deny
+  expiresAt   DateTime? @map("expires_at")
+  reason      String?
+  grantedById String    @map("granted_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@id([userId, permission])
+  @@map("user_permission_overrides")
+}
+
+/// A personal access token for the INBOUND MCP server (/api/mcp-server), which
+/// lets an external agent act as one RedAmon user.
+///
+/// Per USER, never per project: it carries no projectId, so which projects it
+/// reaches is decided per call by the ownership check. A project created after
+/// the token is therefore reachable without re-minting.
+///
+/// Only the sha256 of the token is stored. sha256 rather than bcrypt is correct
+/// here: the token is high-entropy random, so a password work factor would only
+/// add latency to every MCP call without making a brute force meaningfully
+/// harder.
+model McpAccessToken {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name        String
+  /// First 8 characters of the plaintext. DISPLAY ONLY - never used to look a
+  /// token up, so it is not a partial credential.
+  tokenPrefix String    @map("token_prefix")
+  tokenHash   String    @unique @map("token_hash")
+  /// ENFORCED on every call. An unknown scope rejects the whole token.
+  scopes      String[]  @default(["recon:read"])
+  /// Why this token exists: the job it was minted for. Drives the recommended
+  /// scopes at mint and the generated Agent Onboarding pack.
+  ///
+  /// NOT an authorization input. Nothing in resolveMcpToken, requireScope, the
+  /// rate limiter or any tool body reads it, and profiles.test.ts asserts that.
+  /// A token's power is exactly its `scopes`, whatever this says. Nullable, so
+  /// every row minted before profiles existed is valid and reads as "custom".
+  profile     String?
+  lastUsedAt  DateTime? @map("last_used_at")
+  expiresAt   DateTime? @map("expires_at")
+  revokedAt   DateTime? @map("revoked_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  /// Opt-in to the projects shared with the token's user (step 4.10 reads it). Off, a token
+  /// reaches only its user's own projects, as every token minted before sharing did.
+  includeSharedProjects Boolean  @default(false) @map("include_shared_projects")
+  /// Empty = no narrowing. Project ids by plain id: deleting a project leaves the token as is.
+  projectAllowlist      String[] @default([]) @map("project_allowlist")
+
+  @@index([userId])
+  @@map("mcp_access_tokens")
 }
 
 model UserLlmProvider {
   id              String   @id @default(cuid())
   userId          String   @map("user_id")
   user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  jevProjects     Project[] @relation("ProjectJevProvider")
 
   // "openai" | "anthropic" | "openrouter" | "bedrock" | "openai_compatible"
   providerType    String   @map("provider_type")
@@ -87,6 +360,68 @@ model UserLlmProvider {
 
   @@index([userId])
   @@map("user_llm_providers")
+}
+
+/// An LLM provider the confirmed Root adds for the whole instance (step 6.11, GV-15). The same shape
+/// and storage as UserLlmProvider (plaintext key columns, masked on every browser read, OQ-52); chat
+/// kinds only. Offered to whoever holds a permission set it is assigned to (PermissionSetProvider),
+/// and reaches the agent only as a marked row of that account's provider list.
+model InstanceLlmProvider {
+  id               String   @id @default(cuid())
+  providerType     String   @map("provider_type")
+  name             String
+  apiKey           String   @default("") @map("api_key")
+  baseUrl          String   @default("") @map("base_url")
+  modelIdentifier  String   @default("") @map("model_identifier")
+  defaultHeaders   Json     @default("{}") @map("default_headers")
+  timeout          Int      @default(120)
+  temperature      Float    @default(0)
+  maxTokens        Int      @default(16384) @map("max_tokens")
+  sslVerify        Boolean  @default(true) @map("ssl_verify")
+  reasoningEnabled Boolean  @default(false) @map("reasoning_enabled")
+  reasoningEffort  String   @default("high") @map("reasoning_effort")
+  awsRegion        String   @default("us-east-1") @map("aws_region")
+  awsAccessKeyId   String   @default("") @map("aws_access_key_id")
+  awsSecretKey     String   @default("") @map("aws_secret_key")
+  awsBearerToken   String   @default("") @map("aws_bearer_token")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+  createdById      String?  @map("created_by_id")
+  updatedById      String?  @map("updated_by_id")
+  sets             PermissionSetProvider[]
+
+  @@map("instance_llm_providers")
+}
+
+/// One assignment: the instance provider is offered to the holders of the set. `setId` names a
+/// stored permission set or a built-in one (`builtin:<slug>`), so it has no foreign key; deleteSet
+/// refuses a set a row still names. The row goes with its provider.
+model PermissionSetProvider {
+  setId       String              @map("set_id")
+  providerId  String              @map("provider_id")
+  provider    InstanceLlmProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  createdById String?             @map("created_by_id")
+  createdAt   DateTime            @default(now()) @map("created_at")
+
+  @@id([setId, providerId])
+  @@index([providerId])
+  @@map("permission_set_providers")
+}
+
+/// Calls counted per person and UTC day against a daily budget (step 6.11, GV-12): the agent reports
+/// its in-process counts to POST /api/internal/llm-usage; `kind` names the budget
+/// (`llm_instance_calls` first). Goes with the account.
+model QuotaUsage {
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  day       DateTime @db.Date
+  kind      String
+  count     Int      @default(0)
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@id([userId, day, kind])
+  @@index([day])
+  @@map("quota_usage")
 }
 
 /// One configured TruffleHog source for a project. Runs are keyed by source, so
@@ -128,8 +463,8 @@ model UserSettings {
   user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   // Tool API Keys
-  /// github.com PAT for GitHub Secret Hunt, and for Tradecraft Lookup fetching
-  /// a resource from GitHub. Supply Chain has its own (below): the two scan a
+  /// github.com PAT for GitHub Secret Hunt, for Tradecraft Lookup fetching
+  /// a resource from GitHub, and Workspace URL import. Supply Chain has its own (below): the two scan a
   /// different set of repositories and an operator has to be able to give them
   /// different scopes, or revoke one without stopping the other.
   githubAccessToken String @default("") @map("github_access_token")
@@ -261,6 +596,13 @@ model UserSettings {
   // default list" (the 5 providers the feed actually contains).
   scaIntelIgnoreSuffixes String @default("oastify.com,oast.fun,mburpcollab.com,canarytokens.com,pipedream.net") @map("sca_intel_ignore_suffixes")
 
+  /// The model id each AI feature runs on for this user, in every project,
+  /// keyed by the registry ids in src/lib/llmFeatures.ts. A missing key means
+  /// "not chosen yet": the feature asks for one on first use. Routes read it
+  /// server-side and never take a model from a request body, so a client cannot
+  /// run a feature on a model the user never picked.
+  featureModels Json @default("{}") @map("feature_models")
+
   createdAt       DateTime @default(now()) @map("created_at")
   updatedAt       DateTime @updatedAt @map("updated_at")
 
@@ -278,6 +620,29 @@ model ApiKeyRotationConfig {
 
   @@unique([userId, toolName])
   @@map("api_key_rotation_configs")
+}
+
+/// The last "Check API usage" report for a user. ONE row per user: a new run
+/// replaces it (the UI asks first; the POST refuses without `overwrite: true`).
+/// It holds numbers, plan names and last-4 key hints only - never a key, an
+/// email, or a raw provider response body. Not part of the project export.
+model ApiUsageReport {
+  id            String   @id @default(cuid())
+  userId        String   @unique @map("user_id")
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Shape of `report` (webapp/src/lib/apiUsage/types.ts). Bump when the JSON
+  /// contract changes so old rows can be rendered or discarded deliberately.
+  schemaVersion Int      @default(1) @map("schema_version")
+  startedAt     DateTime @map("started_at")
+  finishedAt    DateTime @map("finished_at")
+  report        Json
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  // R1 actor columns: who ran it, which differs from userId under admin act-as.
+  createdById   String?  @map("created_by_id")
+  updatedById   String?  @map("updated_by_id")
+
+  @@map("api_usage_reports")
 }
 
 // =============================================================================
@@ -356,32 +721,56 @@ model Project {
   conversations               Conversation[]
   graphViews                  GraphView[]
   capturedHttpTransactions    CapturedHttpTransaction[]
+  // A relation, never a scalar column: GET /api/projects/[id] spreads every
+  // Project scalar to the browser, so a secret stored here would leak.
+  authProfile                 ProjectAuthProfile?
+  recordingSessions           RecordingSession[]
 
   // ========== TARGET CONFIGURATION ==========
   targetDomain                String   @default("") @map("target_domain")
   subdomainList               String[] @default([]) @map("subdomain_list")
   ipMode                      Boolean  @default(false) @map("ip_mode")
   targetIps                   String[] @default([]) @map("target_ips")
+  /// Hostnames on target IPs (IP mode only): what a run does with the names it
+  /// sees on the target addresses. ip_only looks none up; record_only records
+  /// them; record_filter also scans the ones matching include minus exclude;
+  /// scan_all scans every one, needs ipHostnameScanAllConfirmed and is refused on
+  /// a third_party engagement. Validated by reconSettings/crossField.ts on every
+  /// write path and re-validated by recon at load; rescopable over MCP.
+  ipHostnameMode              String   @default("ip_only") @map("ip_hostname_mode")
+  ipHostnameInclude           String[] @default([]) @map("ip_hostname_include")
+  ipHostnameExclude           String[] @default([]) @map("ip_hostname_exclude")
+  ipHostnamePassiveExpand     Boolean  @default(true) @map("ip_hostname_passive_expand")
+  ipHostnameScanAllConfirmed  Boolean  @default(false) @map("ip_hostname_scan_all_confirmed")
+  ipHostnameMaxScanned        Int      @default(100) @map("ip_hostname_max_scanned")
+  ipHostnamePassiveMaxNames   Int      @default(500) @map("ip_hostname_passive_max_names")
   /// Domain batch: the third targeting mode. Mutually exclusive with ipMode.
   /// One full recon walks the derived groups in order, appending to one graph.
   domainBatchMode             Boolean  @default(false) @map("domain_batch_mode")
-  /// Raw hostname list as entered or uploaded. What the operator edits.
+  /// The batch scope's source of truth: the normalised entries as the operator
+  /// approved them (wildcards written `*.x`). Every service reads the scope groups
+  /// GET /api/projects/[id] derives from it on each read (`scopeGroups`,
+  /// webapp/src/lib/scopeGroups.ts); they are never stored.
   domainBatchHosts            String[] @default([]) @map("domain_batch_hosts")
-  /// Groups derived from the list at save time: [{ rootDomain, prefixes[], hosts[] }].
-  /// Persisted rather than re-derived so the grouping rule has exactly ONE
-  /// implementation, and so what the operator approved in the preview is literally
-  /// what the pipeline runs. Always recomputed server-side; never trusted from a body.
+  /// Legacy record [{ rootDomain, prefixes[], hosts[], wildcard }], recomputed from
+  /// domainBatchHosts at every save and never trusted from a body. Kept for readers
+  /// that have not moved and for a downgrade; read only by the files the
+  /// domainBatchGroups grep test allows.
   domainBatchGroups           Json?    @map("domain_batch_groups")
   verifyDomainOwnership       Boolean  @default(false) @map("verify_domain_ownership")
-  ownershipToken              String   @default("your-secret-token-here") @map("ownership_token")
+  ownershipToken              String   @default(uuid()) @map("ownership_token")
   ownershipTxtPrefix          String   @default("_redamon-verify") @map("ownership_txt_prefix")
   stealthMode                 Boolean  @default(false) @map("stealth_mode")
   targetGuardrailEnabled      Boolean  @default(true) @map("target_guardrail_enabled")
   aiInPipeline                Boolean  @default(false) @map("ai_in_pipeline")
   aiPipelineModel             String   @default("claude-opus-4-6") @map("ai_pipeline_model")
+  jevProviderId               String?  @map("jev_provider_id")
+  jevProvider                 UserLlmProvider? @relation("ProjectJevProvider", fields: [jevProviderId], references: [id], onDelete: SetNull)
 
   // ========== RECON PRESET ==========
   reconPresetId               String?  @map("recon_preset_id")
+  /// { name, fingerprint } of the preset last loaded; the UI shows its badge while the saved settings still match the fingerprint
+  loadedPreset                Json?    @map("loaded_preset")
 
   // ========== SCAN MODULES ==========
   scanModules                 String[] @default(["domain_discovery", "port_scan", "http_probe", "resource_enum", "vuln_scan"]) @map("scan_modules")
@@ -474,13 +863,13 @@ model Project {
 
   // ========== NAABU PORT SCANNER ==========
   naabuEnabled                Boolean  @default(true) @map("naabu_enabled")
-  naabuDockerImage            String   @default("projectdiscovery/naabu:latest") @map("naabu_docker_image")
   naabuTopPorts               String   @default("1000") @map("naabu_top_ports")
   naabuCustomPorts            String   @default("") @map("naabu_custom_ports")
   naabuRateLimit              Int      @default(1000) @map("naabu_rate_limit")
   naabuThreads                Int      @default(25) @map("naabu_threads")
   naabuTimeout                Int      @default(10000) @map("naabu_timeout")
   naabuRetries                Int      @default(1) @map("naabu_retries")
+  naabuRunTimeout             Int      @default(1800) @map("naabu_run_timeout")
   naabuScanType               String   @default("s") @map("naabu_scan_type")
   naabuExcludeCdn             Boolean  @default(false) @map("naabu_exclude_cdn")
   naabuDisplayCdn             Boolean  @default(true) @map("naabu_display_cdn")
@@ -491,7 +880,7 @@ model Project {
   portScanAiPortCatalogEnabled Boolean @default(true) @map("port_scan_ai_port_catalog_enabled")
 
   // ========== MASSCAN PORT SCANNER ==========
-  masscanEnabled              Boolean  @default(true) @map("masscan_enabled")
+  masscanEnabled              Boolean  @default(false) @map("masscan_enabled")
   masscanTopPorts             String   @default("1000") @map("masscan_top_ports")
   masscanCustomPorts          String   @default("") @map("masscan_custom_ports")
   masscanRate                 Int      @default(1000) @map("masscan_rate")
@@ -515,7 +904,6 @@ model Project {
 
   // ========== HTTPX HTTP PROBING ==========
   httpxEnabled                Boolean  @default(true)  @map("httpx_enabled")
-  httpxDockerImage            String   @default("projectdiscovery/httpx:latest") @map("httpx_docker_image")
   httpxThreads                Int      @default(50) @map("httpx_threads")
   httpxTimeout                Int      @default(10) @map("httpx_timeout")
   httpxRetries                Int      @default(2) @map("httpx_retries")
@@ -540,10 +928,11 @@ model Project {
   httpxProbeHash              String   @default("sha256") @map("httpx_probe_hash")
   httpxIncludeResponse        Boolean  @default(true) @map("httpx_include_response")
   httpxIncludeResponseHeaders Boolean  @default(true) @map("httpx_include_response_headers")
+  httpxJevPageType            Boolean  @default(false) @map("httpx_jev_page_type")
   httpxProbeAsn               Boolean  @default(true) @map("httpx_probe_asn")
   httpxProbeCdn               Boolean  @default(true) @map("httpx_probe_cdn")
   httpxPaths                  String[] @default([]) @map("httpx_paths")
-  httpxCustomHeaders          String[] @default([]) @map("httpx_custom_headers")
+  httpxCustomHeaders          String[] @default(["User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8", "Accept-Language: en-US,en;q=0.9", "Accept-Encoding: gzip, deflate", "Connection: keep-alive", "Upgrade-Insecure-Requests: 1", "Sec-Fetch-Dest: document", "Sec-Fetch-Mode: navigate", "Sec-Fetch-Site: none", "Sec-Fetch-User: ?1", "Cache-Control: max-age=0"]) @map("httpx_custom_headers")
   httpxMatchCodes             String[] @default([]) @map("httpx_match_codes")
   httpxFilterCodes            String[] @default([]) @map("httpx_filter_codes")
   // AI surface recon — annotate captured response headers / favicon / title against AI vendor catalogues
@@ -551,6 +940,13 @@ model Project {
   httpProbeAiFaviconHashEnabled    Boolean @default(true) @map("http_probe_ai_favicon_hash_enabled")
   httpProbeAiTitleDetectionEnabled Boolean @default(true) @map("http_probe_ai_title_detection_enabled")
   httpProbeAiWappalyzerEnabled     Boolean @default(true) @map("http_probe_ai_wappalyzer_enabled")
+
+  // ========== IP ATTRIBUTION ==========
+  // Tags every IP shared_edge / dedicated / unknown after http_probe. Its one
+  // active check, a TLS handshake without SNI to :443, is capped per run and is
+  // off in stealth mode.
+  ipAttributionEnabled        Boolean  @default(true) @map("ip_attribution_enabled")
+  ipAttributionTlsMaxProbes   Int      @default(500)  @map("ip_attribution_tls_max_probes")
 
   // ========== WAPPALYZER ==========
   wappalyzerEnabled           Boolean  @default(true) @map("wappalyzer_enabled")
@@ -578,6 +974,8 @@ model Project {
   nucleiConcurrency           Int      @default(25) @map("nuclei_concurrency")
   nucleiTimeout               Int      @default(10) @map("nuclei_timeout")
   nucleiRetries               Int      @default(1) @map("nuclei_retries")
+  nucleiMaxRuntime            Int      @default(86400) @map("nuclei_max_runtime")
+  nucleiMaxHostError          Int      @default(30) @map("nuclei_max_host_error")
   nucleiTags                  String[] @default(["cve", "xss", "sqli", "rce", "lfi", "ssrf", "xxe", "ssti"]) @map("nuclei_tags")
   nucleiExcludeTags           String[] @default(["dos", "fuzz"]) @map("nuclei_exclude_tags")
   nucleiDastMode              Boolean  @default(false) @map("nuclei_dast_mode")
@@ -589,8 +987,8 @@ model Project {
   nucleiMaxRedirects          Int      @default(10) @map("nuclei_max_redirects")
   nucleiScanAllIps            Boolean  @default(false) @map("nuclei_scan_all_ips")
   nucleiInteractsh            Boolean  @default(true) @map("nuclei_interactsh")
-  nucleiDockerImage           String   @default("projectdiscovery/nuclei:latest") @map("nuclei_docker_image")
   nucleiAiTags                Boolean  @default(false) @map("nuclei_ai_tags")
+  nucleiTagsAiUseJev          Boolean  @default(false) @map("nuclei_tags_ai_use_jev")
   nucleiAiResponseFilter      Boolean  @default(false) @map("nuclei_ai_response_filter")
 
   // ========== SUBDOMAIN TAKEOVER (Subjack + Nuclei takeover templates) ==========
@@ -607,13 +1005,16 @@ model Project {
   nucleiTakeoversEnabled           Boolean  @default(true)  @map("nuclei_takeovers_enabled")
   nucleiTakeoverRunTimeout         Int      @default(1800)  @map("nuclei_takeover_run_timeout")
   takeoverAiClassifier             Boolean  @default(false) @map("takeover_ai_classifier")
+  takeoverAiUseJev                 Boolean  @default(false) @map("takeover_ai_use_jev")
   takeoverSeverity                 String[] @default(["critical", "high", "medium"]) @map("takeover_severity")
   takeoverConfidenceThreshold      Int      @default(60)    @map("takeover_confidence_threshold")
   takeoverRateLimit                Int      @default(50)    @map("takeover_rate_limit")
   takeoverManualReviewAutoPublish  Boolean  @default(false) @map("takeover_manual_review_auto_publish")
+  // Certificate-derived takeover signals (Phase 3): reads whatever cert data is
+  // available (httpx 443 with tlsx off, more with on). Default on.
+  takeoverCertValidationEnabled    Boolean  @default(true)  @map("takeover_cert_validation_enabled")
   // BadDNS (AGPL-3.0 isolated sidecar — off by default, opt-in)
   baddnsEnabled                    Boolean  @default(false) @map("baddns_enabled")
-  baddnsDockerImage                String   @default("redamon-baddns:latest") @map("baddns_docker_image")
   baddnsModules                    String[] @default(["cname", "ns", "mx", "txt", "spf"]) @map("baddns_modules")
   baddnsNameservers                String[] @default([]) @map("baddns_nameservers")
   baddnsRunTimeout                 Int      @default(1800) @map("baddns_run_timeout")
@@ -631,10 +1032,30 @@ model Project {
   vhostSniCustomWordlist           String   @default("") @map("vhost_sni_custom_wordlist") @db.Text
   vhostSniMaxCandidatesPerIp       Int      @default(2000) @map("vhost_sni_max_candidates_per_ip")
 
+  // ========== TLSX (TLS CERTIFICATE GRAB) ==========
+  // GROUP 3.6 active scanner: one TLS handshake per open non-HTTP port. Default
+  // ON (quieter than httpx -jarm which is already on). Loud sub-probes off.
+  tlsxEnabled                      Boolean  @default(true) @map("tlsx_enabled")
+  tlsxScanMode                     String   @default("auto") @map("tlsx_scan_mode")
+  tlsxConcurrency                  Int      @default(50) @map("tlsx_concurrency")
+  tlsxTimeout                      Int      @default(5) @map("tlsx_timeout")
+  tlsxRunTimeout                   Int      @default(900) @map("tlsx_run_timeout")
+  tlsxRetries                      Int      @default(1) @map("tlsx_retries")
+  tlsxMaxInjectedHostnames         Int      @default(200) @map("tlsx_max_injected_hostnames")
+  tlsxDelay                        String   @default("") @map("tlsx_delay")
+  tlsxIncludeHttpPorts             Boolean  @default(false) @map("tlsx_include_http_ports")
+  tlsxInjectHostnames              Boolean  @default(true) @map("tlsx_inject_hostnames")
+  tlsxRevPtrSni                    Boolean  @default(false) @map("tlsx_rev_ptr_sni")
+  tlsxMaxHostnamesPerIp            Int      @default(1) @map("tlsx_max_hostnames_per_ip")
+  tlsxProbeJarm                    Boolean  @default(false) @map("tlsx_probe_jarm")
+  tlsxVersionEnum                  Boolean  @default(false) @map("tlsx_version_enum")
+  tlsxCipherEnum                   Boolean  @default(false) @map("tlsx_cipher_enum")
+  tlsxCipherConcurrency            Int      @default(10) @map("tlsx_cipher_concurrency")
+  tlsxMaxTargets                   Int      @default(2000) @map("tlsx_max_targets")
+
   // ========== WEB CACHE POISONING ==========
   // Active GROUP 6 scanner: WCVS breadth engine + native 5-phase confirmation.
   webCachePoisonEnabled            Boolean  @default(false) @map("web_cache_poison_enabled")
-  webCachePoisonDockerImage        String   @default("redamon-wcvs:latest") @map("web_cache_poison_docker_image")
   webCachePoisonScanProfile        String   @default("safe-confirm") @map("web_cache_poison_scan_profile")
   webCachePoisonTimeout            Int      @default(1800) @map("web_cache_poison_timeout")
   webCachePoisonTimeoutPerReq      Int      @default(10) @map("web_cache_poison_timeout_per_req")
@@ -653,16 +1074,48 @@ model Project {
   webCachePoisonBehavioralDelay    Float    @default(1.1) @map("web_cache_poison_behavioral_delay")
   webCachePoisonDifferential       Boolean  @default(true) @map("web_cache_poison_differential")
 
+  // ========== ROUTE EXPOSURE ==========
+  // Active GROUP 6 Phase A scanner: requests found and generated routes anonymously
+  // (and logged in where the AuthProfile covers the host); writes leads for the
+  // agent and signature-proven findings. GET/HEAD only.
+  routeExposureEnabled             Boolean  @default(false) @map("route_exposure_enabled")
+  routeExposureMaxRps              Float    @default(5) @map("route_exposure_max_rps")
+  routeExposureWorkers             Int      @default(4) @map("route_exposure_workers")
+  routeExposureTimeout             Int      @default(10) @map("route_exposure_timeout")
+  routeExposureMaxRoutesPerHost    Int      @default(300) @map("route_exposure_max_routes_per_host")
+  routeExposureMaxRoutesTotal      Int      @default(3000) @map("route_exposure_max_routes_total")
+  routeExposureSeedPaths           Boolean  @default(true) @map("route_exposure_seed_paths")
+  routeExposureVcsFiles            Boolean  @default(true) @map("route_exposure_vcs_files")
+  routeExposureBackupFiles         Boolean  @default(true) @map("route_exposure_backup_files")
+  routeExposureVersionVariants     Boolean  @default(true) @map("route_exposure_version_variants")
+  routeExposureCompareLoggedIn     Boolean  @default(true) @map("route_exposure_compare_logged_in")
+  routeExposurePiiDetection        Boolean  @default(true) @map("route_exposure_pii_detection")
+  // v2 discovery multiplier and riders
+  routeExposureSiblings            Boolean  @default(true) @map("route_exposure_siblings")
+  routeExposureFrameworkSeeds      Boolean  @default(true) @map("route_exposure_framework_seeds")
+  routeExposureFollowCatalogs      Boolean  @default(true) @map("route_exposure_follow_catalogs")
+  routeExposureGitWalk             Boolean  @default(true) @map("route_exposure_git_walk")
+  routeExposureCrossHost           Boolean  @default(false) @map("route_exposure_cross_host")
+  routeExposureCorsRider           Boolean  @default(true) @map("route_exposure_cors_rider")
+  routeExposureCacheRider          Boolean  @default(true) @map("route_exposure_cache_rider")
+  // v3: Jev-only hooks (shadow). Each runs only with aiInPipeline, which does not
+  // reset it; each annotates nothing and never drops a lead while in shadow.
+  routeExposureJevRank             Boolean  @default(false) @map("route_exposure_jev_rank")
+  routeExposureJevWallCheck        Boolean  @default(false) @map("route_exposure_jev_wall_check")
+  routeExposureJevAssess           Boolean  @default(false) @map("route_exposure_jev_assess")
+
   // ========== RESOURCE ENUM AI CLASSIFIER ==========
   // Cross-cutting AI classifier — runs after Katana/Hakrawler/GAU/FFuf/jsluice/
   // ParamSpider/Kiterunner/Arjun have produced endpoints. Tags every Endpoint
   // with ai_interface_type / is_ai_rag_ingest and every Parameter with
-  // is_ai_prompt_injectable / ai_tool_arg_path. Pure regex, no extra traffic.
+  // is_ai_prompt_injectable. Pure regex, no extra traffic.
   resourceEnumAiClassifierEnabled         Boolean @default(true) @map("resource_enum_ai_classifier_enabled")
   resourceEnumAiPathClassifierEnabled     Boolean @default(true) @map("resource_enum_ai_path_classifier_enabled")
   resourceEnumAiRagPathFlagEnabled        Boolean @default(true) @map("resource_enum_ai_rag_path_flag_enabled")
   resourceEnumAiParamInjectableFlagEnabled Boolean @default(true) @map("resource_enum_ai_param_injectable_flag_enabled")
+  // Retired (L-17): nothing reads it. Kept so an upgrade or a rollback never drops data.
   resourceEnumAiToolArgPathEnabled        Boolean @default(true) @map("resource_enum_ai_tool_arg_path_enabled")
+  resourceEnumJevToolHealth               Boolean @default(false) @map("resource_enum_jev_tool_health")
 
   // ========== AI SURFACE RECON (central module) ==========
   aiSurfaceReconEnabled                   Boolean @default(true) @map("ai_surface_recon_enabled")
@@ -678,27 +1131,35 @@ model Project {
   aiSurfaceReconVectorDbReadEnabled       Boolean @default(true) @map("ai_surface_recon_vector_db_read_enabled")
   aiSurfaceReconJuliusProbePackEnabled    Boolean @default(true) @map("ai_surface_recon_julius_probe_pack_enabled")
   aiSurfaceReconLatencyBaselineEnabled    Boolean @default(true) @map("ai_surface_recon_latency_baseline_enabled")
+  // Retired: nothing reads it. Kept so an upgrade or a rollback never drops data; drop in a later release.
   aiSurfaceReconCacheEnabled              Boolean @default(true) @map("ai_surface_recon_cache_enabled")
   aiSurfaceReconProbePackVersion          String  @default("latest") @map("ai_surface_recon_probe_pack_version")
 
   // ========== KATANA WEB CRAWLER ==========
   katanaEnabled               Boolean  @default(true) @map("katana_enabled")
-  katanaDockerImage           String   @default("projectdiscovery/katana:latest") @map("katana_docker_image")
   katanaDepth                 Int      @default(2) @map("katana_depth")
   katanaMaxUrls               Int      @default(300000) @map("katana_max_urls")
   katanaRateLimit             Int      @default(50) @map("katana_rate_limit")
   katanaTimeout               Int      @default(3600) @map("katana_timeout")
   katanaJsCrawl               Boolean  @default(true) @map("katana_js_crawl")
   katanaParamsOnly            Boolean  @default(false) @map("katana_params_only")
-  katanaExcludePatterns       String[] @default([]) @map("katana_exclude_patterns")
+  katanaExcludePatterns       String[] @default(["/_next/image", "/_next/static", "/_next/data", "/__nextjs", "/_nuxt/", "/__nuxt", "/runtime.", "/polyfills.", "/vendor.", "/webpack", "/chunk.", ".chunk.js", ".bundle.js", "hot-update", "/static/", "/public/", "/dist/", "/build/", "/lib/", "/vendor/", "/node_modules/", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif", ".bmp", ".tiff", ".tif", ".heic", ".heif", ".raw", "/images/", "/img/", "/image/", "/pics/", "/pictures/", "/thumbnails/", "/thumb/", "/thumbs/", ".css", ".scss", ".sass", ".less", ".styl", ".css.map", "/css/", "/styles/", "/style/", "/stylesheet/", ".js.map", ".min.js", "/js/lib/", "/js/vendor/", "/js/plugins/", "jquery", "bootstrap.js", "popper.js", ".woff", ".woff2", ".ttf", ".eot", ".otf", "/fonts/", "/font/", "/webfonts/", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".odt", ".ods", ".odp", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".mp3", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".mkv", ".wav", ".ogg", ".aac", ".m4a", ".flac", "/video/", "/videos/", "/audio/", "/music/", "/sounds/", "/wp-content/uploads/", "/wp-content/themes/", "/wp-includes/", "/sites/default/files/", "/core/assets/", "/pub/static/", "/pub/media/", "/storage/", "/staticfiles/", "/packs/", "cdn.", "cdnjs.", "cloudflare.", "akamai.", "fastly.", "googleapis.com", "gstatic.com", "cloudfront.net", "unpkg.com", "jsdelivr.net", "bootstrapcdn.com", "google-analytics", "googletagmanager", "gtag/", "facebook.com/tr", "facebook.net", "analytics.", "tracking.", "pixel.", "hotjar.", "mouseflow.", "clarity.", "googlesyndication", "doubleclick", "adservice", "platform.twitter", "connect.facebook", "platform.linkedin", "maps.google", "maps.googleapis", "openstreetmap", "mapbox", "recaptcha", "hcaptcha", "captcha", "manifest.json", "sw.js", "service-worker", "browserconfig.xml", "robots.txt", "sitemap.xml", ".well-known/", "favicon", "apple-touch-icon", "android-chrome", "/icons/", "/icon/"]) @map("katana_exclude_patterns")
+  // Retired: nothing reads it. Kept so an upgrade or a rollback never drops data; drop in a later release.
   katanaScope                 String   @default("dn") @map("katana_scope")
-  katanaCustomHeaders         String[] @default([]) @map("katana_custom_headers")
+  katanaCustomHeaders         String[] @default(["User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", "Accept-Language: en-US,en;q=0.9"]) @map("katana_custom_headers")
   katanaParallelism           Int      @default(8) @map("katana_parallelism")
   katanaConcurrency           Int      @default(15) @map("katana_concurrency")
 
+  // ========== OPENAPI INGESTION ==========
+  openapiEnabled              Boolean  @default(true) @map("openapi_enabled")
+  openapiDiscoveryPaths String[] @default(["/openapi.json", "/openapi.yaml", "/swagger.json", "/swagger.yaml", "/v3/api-docs", "/v2/api-docs", "/swagger/v1/swagger.json", "/swagger-ui/index.html", "/swagger-ui.html", "/docs", "/api-docs", "/api-docs/"]) @map("openapi_discovery_paths")
+  openapiAutoDiscover         Boolean  @default(false) @map("openapi_auto_discover")
+  openapiSources              Json     @default("[]") @map("openapi_sources")
+  openapiTimeout              Int      @default(10) @map("openapi_timeout")
+  openapiMaxDocuments         Int      @default(50) @map("openapi_max_documents")
+
   // ========== ZAP AJAX SPIDER ==========
   zapAjaxSpiderEnabled           Boolean  @default(false) @map("zap_ajax_spider_enabled")
-  zapAjaxSpiderDockerImage       String   @default("ghcr.io/zaproxy/zaproxy:stable") @map("zap_ajax_spider_docker_image")
   zapAjaxSpiderSeedMode          String   @default("base_urls") @map("zap_ajax_spider_seed_mode")
   zapAjaxSpiderMaxDuration       Int      @default(10) @map("zap_ajax_spider_max_duration")
   zapAjaxSpiderMaxCrawlDepth     Int      @default(5) @map("zap_ajax_spider_max_crawl_depth")
@@ -716,10 +1177,10 @@ model Project {
   zapAjaxSpiderExcludePatterns   String[] @default([]) @map("zap_ajax_spider_exclude_patterns")
   zapAjaxSpiderMaxUrls           Int      @default(1000) @map("zap_ajax_spider_max_urls")
   zapAjaxSpiderParallelism       Int      @default(3) @map("zap_ajax_spider_parallelism")
+  zapAjaxSpiderMaxSeeds          Int      @default(250) @map("zap_ajax_spider_max_seeds")
 
   // ========== HAKRAWLER WEB CRAWLER ==========
   hakrawlerEnabled            Boolean  @default(true) @map("hakrawler_enabled")
-  hakrawlerDockerImage        String   @default("jauderho/hakrawler:latest") @map("hakrawler_docker_image")
   hakrawlerDepth              Int      @default(2) @map("hakrawler_depth")
   hakrawlerThreads            Int      @default(5) @map("hakrawler_threads")
   hakrawlerTimeout            Int      @default(30) @map("hakrawler_timeout")
@@ -728,6 +1189,7 @@ model Project {
   hakrawlerInsecure           Boolean  @default(true) @map("hakrawler_insecure")
   hakrawlerCustomHeaders      String[] @default([]) @map("hakrawler_custom_headers")
   hakrawlerParallelism        Int      @default(5) @map("hakrawler_parallelism")
+  hakrawlerJevSeedOrder       Boolean  @default(false) @map("hakrawler_jev_seed_order")
 
   // ========== JSLUICE JS ANALYZER ==========
   jsluiceEnabled              Boolean  @default(true) @map("jsluice_enabled")
@@ -738,12 +1200,11 @@ model Project {
   jsluiceConcurrency          Int      @default(5) @map("jsluice_concurrency")
   jsluiceParallelism          Int      @default(5) @map("jsluice_parallelism")
   jsluiceVerifyUrls           Boolean  @default(true) @map("jsluice_verify_urls")
-  jsluiceVerifyDockerImage    String   @default("projectdiscovery/httpx:latest") @map("jsluice_verify_docker_image")
   jsluiceVerifyTimeout        Int      @default(5) @map("jsluice_verify_timeout")
   jsluiceVerifyRateLimit      Int      @default(50) @map("jsluice_verify_rate_limit")
   jsluiceVerifyThreads        Int      @default(50) @map("jsluice_verify_threads")
   jsluiceVerifyAcceptStatus   Int[]    @default([200, 201, 301, 302, 307, 308, 401, 403]) @map("jsluice_verify_accept_status")
-  jsluiceExcludePatterns      String[] @default([]) @map("jsluice_exclude_patterns")
+  jsluiceExcludePatterns      String[] @default(["/_next/image", "/_next/static", "/_next/data", "/__nextjs", "/_nuxt/", "/__nuxt", "/runtime.", "/polyfills.", "/vendor.", "/webpack", "/chunk.", ".chunk.js", ".bundle.js", "hot-update", "/static/", "/public/", "/dist/", "/build/", "/lib/", "/vendor/", "/node_modules/", ".js", ".mjs", ".map", ".css", ".scss", ".sass", ".less", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp3", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".rar", ".7z", ".tar", ".gz", "/rxjs/", "/react/", "/angular/", "/lodash/", "/zone.js/"]) @map("jsluice_exclude_patterns")
 
   // ========== JS RECON SCANNER ==========
   jsReconEnabled              Boolean  @default(false) @map("js_recon_enabled")
@@ -752,6 +1213,8 @@ model Project {
   jsReconConcurrency          Int      @default(10)    @map("js_recon_concurrency")
   jsReconValidateKeys         Boolean  @default(true)  @map("js_recon_validate_keys")
   jsReconValidationTimeout    Int      @default(5)     @map("js_recon_validation_timeout")
+  jsReconTrufflehogEnabled    Boolean  @default(true)  @map("js_recon_trufflehog_enabled")
+  jsReconTrufflehogResults    String[] @default(["verified", "unknown", "unverified"]) @map("js_recon_trufflehog_results")
   jsReconExtractEndpoints     Boolean  @default(true)  @map("js_recon_extract_endpoints")
   jsReconValidateEndpoints     Boolean  @default(false) @map("js_recon_validate_endpoints")
   jsReconEndpointAcceptStatus  Int[]    @default([200, 201, 204, 301, 302, 307, 308, 401, 403, 405]) @map("js_recon_endpoint_accept_status")
@@ -767,6 +1230,7 @@ model Project {
   jsReconIncludeFrameworkJs   Boolean  @default(true)  @map("js_recon_include_framework_js")
   jsReconIncludeArchivedJs    Boolean  @default(true)  @map("js_recon_include_archived_js")
   jsReconMinConfidence        String   @default("low") @map("js_recon_min_confidence")
+  // Retired: nothing reads these two. Kept so an upgrade or a rollback never drops data; drop in a later release.
   jsReconStandaloneCrawlDepth Int      @default(3)     @map("js_recon_standalone_crawl_depth")
   jsReconStandaloneCrawlScope String   @default("subdomain") @map("js_recon_standalone_crawl_scope")
   jsReconUploadedFiles        String[] @default([])    @map("js_recon_uploaded_files")
@@ -775,6 +1239,15 @@ model Project {
   jsReconCustomPackages       String   @default("")    @map("js_recon_custom_packages")
   jsReconCustomEndpointKeywords String @default("")    @map("js_recon_custom_endpoint_keywords")
   jsReconCustomFrameworks     String   @default("")    @map("js_recon_custom_frameworks")
+  // ========== SERIALIZED OBJECT SCAN ==========
+  // Passive, in-memory detection of serialized-object data (native Java,
+  // polymorphic JSON, XML, YAML, PHP, Python, .NET, Ruby, Hessian). Writes
+  // info-severity :Vulnerability candidates the agent confirms out of band.
+  serializedScanEnabled       Boolean  @default(false) @map("serialized_scan_enabled")
+  // Jev-only hook (no LLM twin): ranks the flagged candidates and classifies an
+  // ambiguous blob's format. Annotates only, never drops a candidate; effective
+  // only with aiInPipeline, which does not reset it.
+  serializedScanJevRank       Boolean  @default(false) @map("serialized_scan_jev_rank")
   // Adversarial AI surface recon Phase 6 — detect AI/LLM SDK imports,
   // hard-coded provider keys, dangerouslyAllowBrowser flags, and AI-frontend
   // product markers inside discovered JS bundles. Pure regex over data
@@ -798,7 +1271,6 @@ model Project {
 
   // ========== GRAPHQL COP (external misconfig scanner) ==========
   graphqlCopEnabled                   Boolean @default(false) @map("graphql_cop_enabled")
-  graphqlCopDockerImage               String  @default("dolevf/graphql-cop:1.14") @map("graphql_cop_docker_image")
   graphqlCopTimeout                   Int     @default(120)   @map("graphql_cop_timeout")
   graphqlCopForceScan                 Boolean @default(false) @map("graphql_cop_force_scan")
   graphqlCopDebug                     Boolean @default(false) @map("graphql_cop_debug")
@@ -832,8 +1304,11 @@ model Project {
   ffufFollowRedirects         Boolean  @default(false) @map("ffuf_follow_redirects")
   ffufCustomHeaders           String[] @default([]) @map("ffuf_custom_headers")
   ffufSmartFuzz               Boolean  @default(true) @map("ffuf_smart_fuzz")
+  ffufSmartFuzzMaxBasePaths   Int      @default(20) @map("ffuf_smart_fuzz_max_base_paths")
   ffufParallelism             Int      @default(20) @map("ffuf_parallelism")
   ffufAiExtensions            Boolean  @default(false) @map("ffuf_ai_extensions")
+  ffufAiUseJev                Boolean  @default(false) @map("ffuf_ai_use_jev")
+  ffufJevBasePaths            Boolean  @default(false) @map("ffuf_jev_base_paths")
 
   // ========== ARJUN PARAMETER DISCOVERY ==========
   arjunEnabled                Boolean  @default(true) @map("arjun_enabled")
@@ -851,16 +1326,14 @@ model Project {
 
   // ========== GAU PASSIVE URL DISCOVERY ==========
   gauEnabled                  Boolean  @default(false) @map("gau_enabled")
-  gauDockerImage              String   @default("sxcurity/gau:latest") @map("gau_docker_image")
   gauProviders                String[] @default(["wayback", "commoncrawl", "otx", "urlscan"]) @map("gau_providers")
   gauMaxUrls                  Int      @default(50000) @map("gau_max_urls")
   gauTimeout                  Int      @default(60) @map("gau_timeout")
   gauThreads                  Int      @default(5) @map("gau_threads")
-  gauBlacklistExtensions      String[] @default([]) @map("gau_blacklist_extensions")
+  gauBlacklistExtensions      String[] @default(["png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "avif", "css", "woff", "woff2", "ttf", "eot", "otf", "mp3", "mp4", "avi", "mov", "wmv", "flv", "webm"]) @map("gau_blacklist_extensions")
   gauYearRange                String[] @default([]) @map("gau_year_range")
   gauVerbose                  Boolean  @default(false) @map("gau_verbose")
   gauVerifyUrls               Boolean  @default(true) @map("gau_verify_urls")
-  gauVerifyDockerImage        String   @default("projectdiscovery/httpx:latest") @map("gau_verify_docker_image")
   gauVerifyTimeout            Int      @default(5) @map("gau_verify_timeout")
   gauVerifyRateLimit          Int      @default(100) @map("gau_verify_rate_limit")
   gauVerifyThreads            Int      @default(50) @map("gau_verify_threads")
@@ -920,8 +1393,15 @@ model Project {
   securityCheckIpApiExposed         Boolean @default(true) @map("security_check_ip_api_exposed")
   securityCheckWafBypass            Boolean @default(true) @map("security_check_waf_bypass")
   wafAiClassifier                   Boolean @default(false) @map("waf_ai_classifier")
+  wafAiUseJev                       Boolean @default(false) @map("waf_ai_use_jev")
   securityCheckTlsExpiringSoon      Boolean @default(true) @map("security_check_tls_expiring_soon")
   securityCheckTlsExpiryDays        Int     @default(30) @map("security_check_tls_expiry_days")
+  securityCheckTlsExpired           Boolean @default(true) @map("security_check_tls_expired")
+  securityCheckTlsSelfSigned        Boolean @default(true) @map("security_check_tls_self_signed")
+  securityCheckTlsHostnameMismatch  Boolean @default(true) @map("security_check_tls_hostname_mismatch")
+  securityCheckTlsWeakVersion       Boolean @default(true) @map("security_check_tls_weak_version")
+  securityCheckTlsWeakCipher        Boolean @default(true) @map("security_check_tls_weak_cipher")
+  securityCheckTlsWildcardOverbroad Boolean @default(true) @map("security_check_tls_wildcard_overbroad")
   securityCheckMissingReferrerPolicy Boolean @default(true) @map("security_check_missing_referrer_policy")
   securityCheckMissingPermissionsPolicy Boolean @default(true) @map("security_check_missing_permissions_policy")
   securityCheckMissingCoop          Boolean @default(true) @map("security_check_missing_coop")
@@ -944,6 +1424,14 @@ model Project {
   securityCheckCspUnsafeInline      Boolean @default(true) @map("security_check_csp_unsafe_inline")
   securityCheckInsecureFormAction   Boolean @default(true) @map("security_check_insecure_form_action")
   securityCheckNoRateLimiting       Boolean @default(true) @map("security_check_no_rate_limiting")
+  securityCheckOpenConsoles         Boolean @default(true) @map("security_check_open_consoles")
+  securityCheckDebugPages           Boolean @default(true) @map("security_check_debug_pages")
+  securityCheckUnfinishedInstallers Boolean @default(true) @map("security_check_unfinished_installers")
+  securityCheckDevServers           Boolean @default(true) @map("security_check_dev_servers")
+  securityCheckDirectoryListing     Boolean @default(true) @map("security_check_directory_listing")
+  securityCheckDefacedPages         Boolean @default(true) @map("security_check_defaced_pages")
+  securityCheckTakeoverErrorPages   Boolean @default(true) @map("security_check_takeover_error_pages")
+  securityCheckTestCertificates     Boolean @default(true) @map("security_check_test_certificates")
   securityCheckTimeout              Int     @default(10) @map("security_check_timeout")
   securityCheckMaxWorkers           Int     @default(10) @map("security_check_max_workers")
 
@@ -952,6 +1440,7 @@ model Project {
   originDiscoveryKeyless            Boolean @default(true)  @map("origin_discovery_keyless")
   originDiscoveryScanners           Boolean @default(true)  @map("origin_discovery_scanners")
   originDiscoveryPassiveDns         Boolean @default(true)  @map("origin_discovery_passive_dns")
+  originDiscoveryUrlscan            Boolean @default(true)  @map("origin_discovery_urlscan")
   originDiscoveryMaxCandidates      Int     @default(25)    @map("origin_discovery_max_candidates")
   originDiscoveryMaxSearchCalls     Int     @default(50)    @map("origin_discovery_max_search_calls")
   originDiscoveryThreshold          Int     @default(60)    @map("origin_discovery_threshold")
@@ -991,20 +1480,67 @@ model Project {
   agentCreateGraphImageOnInit           Boolean  @default(false) @map("agent_create_graph_image_on_init")
   agentLogMaxMb                         Int      @default(10) @map("agent_log_max_mb")
   agentLogBackupCount                   Int      @default(5) @map("agent_log_backup_count")
-  agentToolPhaseMap                     Json     @default("{\"query_graph\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"proxy_brain\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"web_search\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"cve_intel\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"shodan\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"google_dork\":[\"informational\"],\"execute_curl\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_naabu\":[\"informational\",\"exploitation\"],\"execute_httpx\":[\"informational\",\"exploitation\"],\"execute_subfinder\":[\"informational\",\"exploitation\"],\"execute_wpscan\":[\"informational\",\"exploitation\"],\"execute_jsluice\":[\"informational\",\"exploitation\"],\"execute_amass\":[\"informational\",\"exploitation\"],\"execute_katana\":[\"informational\",\"exploitation\"],\"execute_arjun\":[\"informational\",\"exploitation\"],\"execute_ffuf\":[\"informational\",\"exploitation\"],\"execute_gau\":[\"informational\",\"exploitation\"],\"execute_nmap\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_nuclei\":[\"informational\",\"exploitation\"],\"kali_shell\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_code\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_playwright\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_hydra\":[\"exploitation\",\"post_exploitation\"],\"metasploit_console\":[\"exploitation\",\"post_exploitation\"],\"msf_restart\":[\"exploitation\",\"post_exploitation\"],\"tradecraft_lookup\":[\"exploitation\",\"post_exploitation\"],\"execute_osv_scanner\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_guarddog\":[\"informational\",\"exploitation\"]}") @map("agent_tool_phase_map")
+  // The saved logs, per log group (the scan kinds, the agent's chats, Triage, CodeFix): a switch,
+  // a level and a retention. normal is INFO, verbose DEBUG, debug DEBUG plus the group's raw extras
+  // (tool output, model prompts). Retention counts days and 0 keeps the group's logs forever.
+  // Shared projects judge them as safety gates (settingsRisk.ts): turning a group off, raising its
+  // level or shortening its retention needs Manage.
+  logReconEnabled                       Boolean  @default(true) @map("log_recon_enabled")
+  logReconLevel                         String   @default("normal") @map("log_recon_level")
+  logReconRetentionDays                 Int      @default(30) @map("log_recon_retention_days")
+  logPartialReconEnabled                Boolean  @default(true) @map("log_partial_recon_enabled")
+  logPartialReconLevel                  String   @default("normal") @map("log_partial_recon_level")
+  logPartialReconRetentionDays          Int      @default(30) @map("log_partial_recon_retention_days")
+  logGvmEnabled                         Boolean  @default(true) @map("log_gvm_enabled")
+  logGvmLevel                           String   @default("normal") @map("log_gvm_level")
+  logGvmRetentionDays                   Int      @default(30) @map("log_gvm_retention_days")
+  logGithubHuntEnabled                  Boolean  @default(true) @map("log_github_hunt_enabled")
+  logGithubHuntLevel                    String   @default("normal") @map("log_github_hunt_level")
+  logGithubHuntRetentionDays            Int      @default(30) @map("log_github_hunt_retention_days")
+  logTrufflehogEnabled                  Boolean  @default(true) @map("log_trufflehog_enabled")
+  logTrufflehogLevel                    String   @default("normal") @map("log_trufflehog_level")
+  logTrufflehogRetentionDays            Int      @default(30) @map("log_trufflehog_retention_days")
+  logSupplyChainEnabled                 Boolean  @default(true) @map("log_supply_chain_enabled")
+  logSupplyChainLevel                   String   @default("normal") @map("log_supply_chain_level")
+  logSupplyChainRetentionDays           Int      @default(30) @map("log_supply_chain_retention_days")
+  logAiAttackEnabled                    Boolean  @default(true) @map("log_ai_attack_enabled")
+  logAiAttackLevel                      String   @default("normal") @map("log_ai_attack_level")
+  logAiAttackRetentionDays              Int      @default(30) @map("log_ai_attack_retention_days")
+  logAgentEnabled                       Boolean  @default(true) @map("log_agent_enabled")
+  logAgentLevel                         String   @default("normal") @map("log_agent_level")
+  logAgentRetentionDays                 Int      @default(30) @map("log_agent_retention_days")
+  logTriageEnabled                      Boolean  @default(true) @map("log_triage_enabled")
+  logTriageLevel                        String   @default("normal") @map("log_triage_level")
+  logTriageRetentionDays                Int      @default(30) @map("log_triage_retention_days")
+  logCodefixEnabled                     Boolean  @default(true) @map("log_codefix_enabled")
+  logCodefixLevel                       String   @default("normal") @map("log_codefix_level")
+  logCodefixRetentionDays               Int      @default(30) @map("log_codefix_retention_days")
+  agentToolPhaseMap                     Json     @default("{\"query_graph\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"proxy_brain\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"web_search\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"cve_intel\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"shodan\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"google_dork\":[\"informational\"],\"execute_curl\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_naabu\":[\"informational\",\"exploitation\"],\"execute_httpx\":[\"informational\",\"exploitation\"],\"execute_subfinder\":[\"informational\",\"exploitation\"],\"execute_wpscan\":[\"informational\",\"exploitation\"],\"execute_jsluice\":[\"informational\",\"exploitation\"],\"execute_amass\":[\"informational\",\"exploitation\"],\"execute_katana\":[\"informational\",\"exploitation\"],\"execute_arjun\":[\"informational\",\"exploitation\"],\"execute_ffuf\":[\"informational\",\"exploitation\"],\"execute_gau\":[\"informational\",\"exploitation\"],\"execute_nmap\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_nuclei\":[\"informational\",\"exploitation\"],\"kali_shell\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_code\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_playwright\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_hydra\":[\"exploitation\",\"post_exploitation\"],\"metasploit_console\":[\"exploitation\",\"post_exploitation\"],\"msf_restart\":[\"exploitation\",\"post_exploitation\"],\"tradecraft_lookup\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"code_analyst\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_osv_scanner\":[\"informational\",\"exploitation\",\"post_exploitation\"],\"execute_guarddog\":[\"informational\",\"exploitation\"]}") @map("agent_tool_phase_map")
   agentKaliInstallEnabled               Boolean  @default(false) @map("agent_kali_install_enabled")
   agentKaliInstallAllowedPackages       String   @default("") @map("agent_kali_install_allowed_packages")
   agentKaliInstallForbiddenPackages     String   @default("") @map("agent_kali_install_forbidden_packages")
   agentBruteForceMaxWordlistAttempts    Int      @default(3) @map("agent_brute_force_max_wordlist_attempts")
   agentBruteforceSpeed                  Int      @default(5) @map("agent_bruteforce_speed")
   agentGuardrailEnabled                 Boolean  @default(true) @map("agent_guardrail_enabled")
+  // A finding the agent records in a chat that names a weakness on a host recon
+  // knows becomes a Vulnerability {source: "agent"} on the Priority Board. On for
+  // every project, existing ones included (the column's default fills them).
+  agentVulnPromotion                    Boolean  @default(true) @map("agent_vuln_promotion")
+
+  // Per-project switch for kali_exec over the INBOUND MCP server. On for new
+  // projects so the sandbox works without a detour to the form; the token's
+  // kali:exec permission still decides who may use it. Denied to
+  // update_recon_settings by name: a token that could set this would be granting
+  // itself the one capability on that surface which reaches a live target
+  // outside a scan. Only a human in the project form changes it.
+  mcpKaliExecEnabled                    Boolean  @default(true) @map("mcp_kali_exec_enabled")
 
   // Fireteam (multi-agent) Settings
   fireteamEnabled                       Boolean  @default(true)            @map("fireteam_enabled")
   fireteamMaxConcurrent                 Int      @default(5)               @map("fireteam_max_concurrent")
   fireteamMaxMembers                    Int      @default(5)               @map("fireteam_max_members")
   fireteamMemberMaxIterations           Int      @default(10)              @map("fireteam_member_max_iterations")
-  fireteamTimeoutSec                    Int      @default(3600)            @map("fireteam_timeout_sec")
+  fireteamTimeoutSec                    Int      @default(7200)            @map("fireteam_timeout_sec")
   fireteamAllowedPhases                 String[] @default(["informational", "exploitation", "post_exploitation"]) @map("fireteam_allowed_phases")
   fireteamConfirmationTimeoutSec        Int      @default(600)             @map("fireteam_confirmation_timeout_sec")
   fireteamPropensity                    Int      @default(3)               @map("fireteam_propensity")
@@ -1047,7 +1583,17 @@ model Project {
 
   // URLScan.io Passive Enrichment
   urlscanEnabled                        Boolean  @default(true)  @map("urlscan_enabled")
-  urlscanMaxResults                     Int      @default(50000)  @map("urlscan_max_results")
+  urlscanMaxResults                     Int      @default(10000)  @map("urlscan_max_results")
+  urlscanMaxSearches                    Int      @default(60)  @map("urlscan_max_searches")
+  urlscanInjectMaxAgeDays               Int      @default(90)  @map("urlscan_inject_max_age_days")
+  urlscanMaxInjectedHosts               Int      @default(200)  @map("urlscan_max_injected_hosts")
+  urlscanLeakedLinks                    Boolean  @default(true)  @map("urlscan_leaked_links")
+  urlscanSecretsInUrls                  Boolean  @default(true)  @map("urlscan_secrets_in_urls")
+  urlscanSensitiveFiles                 Boolean  @default(true)  @map("urlscan_sensitive_files")
+  urlscanDocumentLinks                  Boolean  @default(true)  @map("urlscan_document_links")
+  urlscanRedirectSearch                 Boolean  @default(false)  @map("urlscan_redirect_search")
+  urlscanTakeoverPages                  Boolean  @default(true)  @map("urlscan_takeover_pages")
+  urlscanProblemPages                   Boolean  @default(true)  @map("urlscan_problem_pages")
 
   // OSINT & Threat Intelligence Master Switch
   osintEnrichmentEnabled                Boolean  @default(false) @map("osint_enrichment_enabled")
@@ -1072,7 +1618,6 @@ model Project {
   zoomEyeWorkers                        Int      @default(5) @map("zoomeye_workers")
   uncoverEnabled                        Boolean  @default(false)  @map("uncover_enabled")
   uncoverMaxResults                     Int      @default(50000)    @map("uncover_max_results")
-  uncoverDockerImage                    String   @default("projectdiscovery/uncover:latest") @map("uncover_docker_image")
 
   // Subdomain Discovery Master Switch
   subdomainDiscoveryEnabled             Boolean  @default(true)  @map("subdomain_discovery_enabled")
@@ -1090,18 +1635,15 @@ model Project {
   knockpyReconMaxResults                Int      @default(5000)  @map("knockpy_recon_max_results")
   subfinderEnabled                      Boolean  @default(true)  @map("subfinder_enabled")
   subfinderMaxResults                   Int      @default(5000)  @map("subfinder_max_results")
-  subfinderDockerImage                  String   @default("projectdiscovery/subfinder:latest") @map("subfinder_docker_image")
   amassEnabled                          Boolean  @default(false) @map("amass_enabled")
   amassMaxResults                       Int      @default(50000)  @map("amass_max_results")
   amassTimeout                          Int      @default(10)    @map("amass_timeout")
   amassActive                           Boolean  @default(false) @map("amass_active")
   amassBrute                            Boolean  @default(false) @map("amass_brute")
   amassBruteWordlists                  Json     @default("[\"default\"]") @map("amass_brute_wordlists")
-  amassDockerImage                      String   @default("caffix/amass:latest") @map("amass_docker_image")
 
   // Puredns (wildcard filtering)
   purednsEnabled                        Boolean  @default(true)  @map("puredns_enabled")
-  purednsDockerImage                    String   @default("frost19k/puredns:latest") @map("puredns_docker_image")
   purednsThreads                        Int      @default(0)     @map("puredns_threads")
   purednsRateLimit                      Int      @default(0)     @map("puredns_rate_limit")
   purednsWildcardBatch                  Int      @default(0)     @map("puredns_wildcard_batch")
@@ -1138,6 +1680,8 @@ model Project {
   rceOobCallbackEnabled                 Boolean  @default(true) @map("rce_oob_callback_enabled")
   rceDeserializationEnabled             Boolean  @default(true) @map("rce_deserialization_enabled")
   rceAggressivePayloads                 Boolean  @default(false) @map("rce_aggressive_payloads")
+  // Route exposure: download an exposed heap dump once, count its credential shapes, delete it.
+  rceHeapdumpAnalysisEnabled            Boolean  @default(false) @map("rce_heapdump_analysis_enabled")
 
   // ========== PATH TRAVERSAL / LFI / RFI SETTINGS ==========
   pathTraversalOobCallbackEnabled       Boolean  @default(true)  @map("path_traversal_oob_callback_enabled")
@@ -1146,9 +1690,21 @@ model Project {
   pathTraversalPayloadReferenceEnabled  Boolean  @default(true)  @map("path_traversal_payload_reference_enabled")
   pathTraversalRequestTimeout           Int      @default(10)    @map("path_traversal_request_timeout")
   pathTraversalOobProvider              String   @default("oast.fun") @map("path_traversal_oob_provider")
+  // Route exposure: rebuild an exposed .git in kali and count its secrets; validate a found secret.
+  pathTraversalGitReconstructEnabled    Boolean  @default(false) @map("path_traversal_git_reconstruct_enabled")
+  pathTraversalValidateSecretsEnabled   Boolean  @default(false) @map("path_traversal_validate_secrets_enabled")
+
+  // ========== INSECURE DESERIALIZATION SETTINGS ==========
+  deserializationOobCallbackEnabled     Boolean  @default(true)  @map("deserialization_oob_callback_enabled")
+  deserializationOobProvider            String   @default("oast.fun") @map("deserialization_oob_provider")
+  deserializationTimingEnabled          Boolean  @default(true)  @map("deserialization_timing_enabled")
+  deserializationFindSinksEnabled       Boolean  @default(true)  @map("deserialization_find_sinks_enabled")
+  deserializationRuntimes               String   @default("java,java_typed,python,php,node,ruby,dotnet") @map("deserialization_runtimes")
+  deserializationExecGadgetsEnabled     Boolean  @default(false) @map("deserialization_exec_gadgets_enabled")
+  deserializationPharEnabled            Boolean  @default(false) @map("deserialization_phar_enabled")
 
   // ========== ATTACK SKILL CONFIG ==========
-  attackSkillConfig                    Json     @default("{\"builtIn\":{\"cve_exploit\":true,\"brute_force_credential_guess\":true,\"phishing_social_engineering\":true,\"denial_of_service\":true,\"sql_injection\":true,\"xss\":true,\"ssrf\":true,\"rce\":true,\"path_traversal\":true,\"access_control\":true,\"xxe\":true,\"crypto_attack\":true},\"user\":{}}") @map("attack_skill_config")
+  attackSkillConfig                    Json     @default("{\"builtIn\":{\"cve_exploit\":false,\"brute_force_credential_guess\":false,\"phishing_social_engineering\":false,\"denial_of_service\":false,\"sql_injection\":true,\"xss\":true,\"ssrf\":true,\"rce\":true,\"deserialization\":false,\"path_traversal\":true,\"access_control\":true,\"http_request_smuggling\":false,\"xxe\":true,\"crypto_attack\":true},\"user\":{}}") @map("attack_skill_config")
 
   // ========== CYPHERFIX SETTINGS ==========
   cypherfixGithubToken              String   @default("") @map("cypherfix_github_token")
@@ -1159,19 +1715,64 @@ model Project {
   cypherfixLlmModel                 String   @default("") @map("cypherfix_llm_model")
 
   // ========== FINDING TRIAGE ==========
-  // Below this confidence the classifier must return `needs_verification`
-  // instead of a real/noise call, so a guess is never recorded as a decision.
-  triageConfidenceThreshold         Float    @default(0.7)   @map("triage_confidence_threshold")
-  // Ships OFF and should stay off without a deliberate decision: muting is what
-  // hides a finding from the agent, so it stays a human action. Turning this on
-  // lets high-confidence `likely_noise` be suppressed automatically.
-  triageAutoMute                    Boolean  @default(false) @map("triage_auto_mute")
-  // How many top / ambiguous findings get an LLM rationale per run. The
-  // deterministic scorer ranks everything; this only caps the assist calls.
-  triageTopNForLlm                  Int      @default(40)    @map("triage_top_n_for_llm")
+  // How many findings the AI may review per run, and therefore what a run can
+  // cost. The ranking itself is free and never depends on this: 0 turns the
+  // review off entirely and still gives a fully ranked board.
+  //
+  // 150 rather than "all of them" because the review is narrowed to findings
+  // whose evidence a model can actually judge. Facts (security_check) and
+  // advisories (OSV) are skipped, and on a real project those are most of the
+  // graph, so 150 covers the interesting ones several times over.
+  //
+  // Replaces triageConfidenceThreshold, triageAutoMute and triageTopNForLlm:
+  // the first two were never read by any code, and the third capped an LLM step
+  // that no longer exists.
+  triageReviewBudget                Int      @default(150)   @map("triage_review_budget")
 
-  // ========== RULES OF ENGAGEMENT ==========
+  // ========== ENGAGEMENT ==========
+  /// Who the target belongs to, and therefore what has to be true before a scan
+  /// may start. `internal` is our own estate; `third_party` is somebody else's,
+  /// and a third_party project must carry a rate ceiling AND an authorization
+  /// record or start_recon refuses it.
+  ///
+  /// Set at creation and immutable afterwards, for the same reason the target
+  /// is: converting a project from internal to third_party after the fact would
+  /// retroactively claim an authority nobody granted, and the other direction
+  /// would drop a ceiling a human put there.
+  ///
+  /// Every row that predates this column is backfilled to `internal`, which is
+  /// what keeps existing projects working. It also means the defect it closes -
+  /// a project with no rate ceiling at all - is closed for NEW projects only,
+  /// so the UI and preflight_scope_check both flag an unceilinged project
+  /// prominently rather than letting it pass quietly.
+  /// internal | third_party
+  engagementKind              String   @default("internal") @map("engagement_kind")
+  /// A header every request carries so the target's operators can attribute the
+  /// traffic to this engagement, e.g. "X-Bug-Bounty: researcher-handle". Empty
+  /// means none is sent. Format is `Name: value` and it is validated like any
+  /// other custom header.
+  engagementIdentityHeader    String   @default("") @map("engagement_identity_header")
+
+  engagementAuthorizations    EngagementAuthorization[]
+
+  // ========== THE ENGAGEMENT ==========
+  // Two unrelated things share the `roe` prefix, and the columns keep their
+  // names on purpose - renaming fifteen buys nothing and costs a migration.
+  // What tells them apart is recon_settings/registry.yaml, never the prefix:
+  //
+  //   group: engagement_limits         enforced at scan start. Ordinary settings
+  //   deny_reason: engagement-record   the contract. UI-only; nothing enforces it
+  //
+  // Anything that needs "the engagement" asks the registry, because a name
+  // prefix survives a reclassification by accident.
   // --- Document & Metadata ---
+  /// DERIVED, never written. Kept so old rows and old export bundles still load.
+  /// The engagement's limits apply when there IS a limit to apply: a non-zero
+  /// roeGlobalMaxRps, OR a non-empty roeExcludedHosts, OR roeTimeWindowEnabled.
+  /// recon_settings/engagement.py computes it for recon, the agent and the
+  /// orchestrator; deriveRoeEnabled in webapp/src/lib/engagement.ts is the
+  /// TypeScript half, pinned to it by a shared fixture table. Read it nowhere
+  /// else: as a writable master switch it was a bypass shipped as a checkbox.
   roeEnabled                  Boolean  @default(false) @map("roe_enabled")
   roeRawText                  String   @default("") @map("roe_raw_text") @db.Text
   roeDocumentName             String   @default("") @map("roe_document_name")
@@ -1252,8 +1853,346 @@ model Project {
   scanSchedules                     ScanSchedule[]
   jobQueue                          JobQueue[]
   supplyChainBatches                SupplyChainBatch[]
+  // Run state, deliberately NOT on Project itself: the settings form PUTs the
+  // whole row back, so any run field living here would be overwritten by a
+  // browser tab that opened before the run started (X6).
+  triageRuns                        TriageRun[]
+  // Node filters: relations, never Project columns, for the same reason as
+  // triageRuns. A column would be clobbered by the settings form's whole-row
+  // PUT and reset by presets.
+  nodeFilter                        ProjectNodeFilter?
+  nodeFilterRuns                    NodeFilterRun[]
+  nodeFilterExemptions              NodeFilterExemption[]
+  pluginData                        PluginData[]
+  pluginOverrides                   PluginOverride[]
+  // Superseded Rules of Engagement documents. A relation rather than columns,
+  // because a replace must not destroy the contract earlier scans ran under.
+  roeDocumentRevisions              RoeDocumentRevision[]
+  // Sharing (RBAC Phase 4): relations, never Project columns, so the settings registry and the
+  // settings form's whole-row PUT never see them.
+  collaborators                     ProjectCollaborator[]
+  breakGlass                        ProjectBreakGlass[]
+  // The owner's consent that collaborators may spend the project's credentials (RBAC Phase 5).
+  accessPolicy                      ProjectAccessPolicy?
+  // Offers to give the project to one of its collaborators, and what came of them (RBAC Phase 5).
+  transfers                         ProjectTransfer[]
+  // AI Navigator: each person's private conversations here, and the owner's collaborator toggle.
+  navigatorThreads                  NavigatorThread[]
+  navigatorPolicy                   NavigatorProjectPolicy?
+  // The owner's tradecraft resources turned off in this project (Tradecraft 2.0, §3.4): a
+  // relation, so the settings form's whole-row PUT never sees it.
+  tradecraftChoices                 TradecraftProjectChoice[]
+  // White-box mode: the project's attached source code, its snapshots and the sessions that
+  // pinned one. Relations, so the settings form's whole-row PUT never sees them.
+  codeSource                        ProjectCodeSource?
+  codeSnapshots                     CodeSnapshot[]
+  agentSessionModes                 AgentSessionMode[]
 
+  @@index([jevProviderId])
   @@map("projects")
+}
+
+/// White-box mode: where the project's source code comes from (one source per project). The
+/// person who attaches or refreshes it uses their own GitHub token; none is stored here.
+model ProjectCodeSource {
+  id                String   @id @default(cuid())
+  projectId         String   @unique @map("project_id")
+  project           Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  kind              String                                   // workspace | github
+  sourceRef         Json     @default("{}") @map("source_ref") // {path} | {owner, repo, ref, subpath}
+  excludes          Json     @default("[]")                     // avoid globs, never copied
+  label             String   @default("")
+  /// The snapshot new white-box sessions pin; set only once that snapshot is `ready`.
+  currentSnapshotId String?  @map("current_snapshot_id")
+  updatedById       String   @map("updated_by_id")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("project_code_sources")
+}
+
+/// One frozen copy of the project's source, under /workspace/.code/<projectId>/<id>/ on the agent
+/// (outside every project folder, never mounted in a sandbox). Sessions pin a snapshot; a refresh
+/// makes a new one, and an old one is deleted once no session pins it.
+model CodeSnapshot {
+  id             String   @id @default(cuid())
+  projectId      String   @map("project_id")
+  project        Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// The person whose GitHub token fetched it (or who attached the workspace folder).
+  createdById    String   @map("created_by_id")
+  kind           String                                     // workspace | github
+  sourceRef      Json     @default("{}") @map("source_ref")
+  label          String   @default("")
+  commitSha      String   @default("") @map("commit_sha")
+  status         String   @default("pending")               // pending|materializing|indexing|ready|failed
+  manifestSha256 String   @default("") @map("manifest_sha256")
+  stats          Json     @default("{}")
+  excluded       Json     @default("{}")
+  briefStatus    String   @default("none") @map("brief_status") // none|building|ready|failed|loop_deferred
+  briefModel     String   @default("") @map("brief_model")
+  briefStats     Json     @default("{}") @map("brief_stats")
+  error          String   @default("") @db.Text
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@index([projectId])
+  @@map("code_snapshots")
+}
+
+/// A chat session's testing mode. Keyed by sessionId because the mode can be set before the
+/// session's conversation row exists; userId is the session's owner (a session id comes from the
+/// browser, so the row must say whose it is). The mode only ratchets black_box -> white_box.
+model AgentSessionMode {
+  id          String   @id @default(cuid())
+  sessionId   String   @unique @map("session_id")
+  projectId   String   @map("project_id")
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId      String   @map("user_id")
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  mode        String   @default("black_box")              // black_box | white_box
+  /// The pinned snapshot (set by the server from the project's current one, never by the client).
+  snapshotId  String?  @map("snapshot_id")
+  history     Json     @default("[]")                     // [{mode, snapshotId, byId, at}]
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([projectId, userId])
+  @@index([snapshotId])
+  @@map("agent_session_modes")
+}
+
+/// A person's AI Navigator conversation on one project (D6, D13). Private to `userId`:
+/// never shared, never read by managers, oversight or break-glass, deleted with the account,
+/// not exported, purged after the project's data retention of inactivity.
+model NavigatorThread {
+  id            String             @id @default(cuid())
+  projectId     String             @map("project_id")
+  project       Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// The person (the effective user). Under act-as, the account acted as.
+  userId        String             @map("user_id")
+  user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title         String             @default("")
+  createdAt     DateTime           @default(now()) @map("created_at")
+  updatedAt     DateTime           @updatedAt @map("updated_at")
+  lastMessageAt DateTime           @default(now()) @map("last_message_at")
+  messages      NavigatorMessage[]
+
+  @@index([projectId, userId, lastMessageAt])
+  @@index([lastMessageAt])
+  @@map("navigator_threads")
+}
+
+model NavigatorMessage {
+  id        String          @id @default(cuid())
+  threadId  String          @map("thread_id")
+  thread    NavigatorThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  seq       Int
+  /// user | assistant
+  role      String
+  content   String          @db.Text
+  /// complete | stopped | failed (assistant only; user messages are complete)
+  status    String          @default("complete")
+  /// The routes the router chose: docs | graph | records | workspace | direct
+  routes    String[]        @default([])
+  /// [{id: "S1", title, heading, url, mirror_url}] built by the server from sections actually read
+  citations Json?
+  /// [{route, tool, status, summary, detail?}]: never raw tool results (data minimisation)
+  trace     Json?
+  modelUsed String?         @map("model_used")
+  /// The admin who acted as `thread.userId`, when one did
+  actorId   String?         @map("actor_id")
+  errorCode String?         @map("error_code")
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  @@unique([threadId, seq])
+  @@map("navigator_messages")
+}
+
+/// Whether the project's owner lets collaborators use AI Navigator on it (D3). No row is off.
+/// Read and written only by webapp/src/lib/authz/navigatorPolicy.ts; reset by an ownership transfer.
+model NavigatorProjectPolicy {
+  projectId            String   @id @map("project_id")
+  project              Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  collaboratorsAllowed Boolean  @default(false) @map("collaborators_allowed")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+  /// The owner who last changed it; a plain id, so the row outlives that account.
+  updatedById          String?  @map("updated_by_id")
+
+  @@map("navigator_project_policies")
+}
+
+/// A project shared with one account (RBAC Phase 4). The owner stays Project.userId, the only
+/// owner; this row only lets another account in, at `access` with the toggles below. Read only
+/// with RBAC_SHARING_ENABLED on and the instance sharing policy enabled; an expired row counts
+/// for nothing (checked at access time, deleted by the sweep). It goes with the project and with
+/// the account; the person who granted it is a plain id, so the share outlives them.
+model ProjectCollaborator {
+  projectId   String    @map("project_id")
+  project     Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId      String    @map("user_id")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  access      String                                    // read | write (write is read until Phase 5's switch)
+  runScans    Boolean   @default(false) @map("run_scans")
+  useAgent    Boolean   @default(false) @map("use_agent")
+  exploit     Boolean   @default(false)
+  rawData     Boolean   @default(false) @map("raw_data")
+  manage      Boolean   @default(false)
+  expiresAt   DateTime? @map("expires_at")
+  note        String?
+  grantedById String    @map("granted_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  @@id([projectId, userId])
+  @@index([userId])
+  @@map("project_collaborators")
+}
+
+/// Root's time-boxed emergency read of a project it cannot otherwise see (RBAC Phase 4), with
+/// the reason it gave; the owner is told. Goes with the project and with the account.
+model ProjectBreakGlass {
+  id        String   @id @default(cuid())
+  projectId String   @map("project_id")
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reason    String
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([projectId, userId])
+  @@map("project_break_glass")
+}
+
+/// A project's access policy (RBAC Phase 5): whether its owner lets collaborators spend the
+/// project's credentials (its providers and keys: runs, scans, the LLM features), and whether
+/// co-owners see every conversation. No row reads as no consent and the default below, so every
+/// project created before it keeps its collaborators off the owner's keys. Read only with write
+/// sharing in force (lib/authz/ownerConsent.ts); it goes with the project; the person who consented
+/// is a plain id.
+model ProjectAccessPolicy {
+  projectId                   String    @id @map("project_id")
+  project                     Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  ownerCredentialConsentAt    DateTime? @map("owner_credential_consent_at")
+  ownerCredentialConsentById  String?   @map("owner_credential_consent_by_id")
+  managersSeeAllConversations Boolean   @default(false) @map("managers_see_all_conversations")
+  updatedAt                   DateTime  @updatedAt @map("updated_at")
+
+  @@map("project_access_policies")
+}
+
+/// An offer to give a project to one of its collaborators, and what came of it (RBAC Phase 5, SH-15).
+/// The recipient accepts with their own password, or declines; the owner may cancel; an offer lapses
+/// after 7 days. Accepting re-tenants the project's graph, then moves the project in Postgres in one
+/// transaction with the status (lib/authz/ownershipTransfer.ts). Read only with write sharing in force.
+/// It goes with the project; both people are plain ids, so the record outlives either account.
+model ProjectTransfer {
+  id            String    @id @default(cuid())
+  projectId     String    @map("project_id")
+  project       Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  fromUserId    String    @map("from_user_id")
+  toUserId      String    @map("to_user_id")
+  oldOwnerRole  String    @map("old_owner_role")            // co-owner | leave
+  status        String                                      // pending | in_progress | completed | declined | cancelled | expired | failed
+  forced        Boolean   @default(false)                   // by projects:administer, without acceptance (step 5.13)
+  error         String?                                     // a failed attempt's code; the offer can be accepted again
+  // The settings the move cleared because they named the old owner's own providers, templates or
+  // token, shown to the new owner to re-pick until they dismiss it (clearedSeenAt).
+  clearedSettings Json?   @map("cleared_settings")
+  clearedSeenAt DateTime? @map("cleared_seen_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  decidedAt     DateTime? @map("decided_at")
+
+  @@index([projectId, status])
+  @@index([toUserId, status])
+  @@map("project_transfers")
+}
+
+/// A Rules of Engagement document that a replace or a remove superseded.
+///
+/// The project row holds one document, the current one. Earlier scans ran under
+/// earlier documents, and the report and the scan history need to be able to
+/// say which, so the outgoing document is kept here, bytes and parse included.
+/// The newest 10 per project are kept, pruned in the same transaction as the
+/// replace.
+model RoeDocumentRevision {
+  id             String    @id @default(cuid())
+  projectId      String    @map("project_id")
+  project        Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  documentName   String    @map("document_name")
+  mimeType       String    @map("mime_type")
+  data           Bytes?
+  /// SHA-256 of the file bytes. Empty for a legacy document stored before hashes.
+  bytesSha256    String    @map("bytes_sha256")
+  /// digestScopeDocument(rawText): the digest an MCP engagement authorization records.
+  textSha256     String    @map("text_sha256")
+  rawText        String    @db.Text @map("raw_text")
+  parsedJson     Json?     @map("parsed_json")
+  appliedAt      DateTime? @map("applied_at")
+  supersededAt   DateTime  @default(now()) @map("superseded_at")
+  supersededById String    @map("superseded_by_id")
+  /// "replaced" | "removed"
+  reason         String
+
+  @@index([projectId, supersededAt])
+  @@map("roe_document_revisions")
+}
+
+// ========== AUTHENTICATED SESSION PROFILE ==========
+// One identity per project that every recon tool and the agent attach to
+// in-scope requests. authValue/extraHeaders are plaintext (same trust level as
+// UserLlmProvider.apiKey) and write-only from the UI: served to X-Internal-Key
+// callers, never to a browser (see lib/authProfile.ts).
+model ProjectAuthProfile {
+  id              String    @id @default(cuid())
+  projectId       String    @unique @map("project_id")
+  project         Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId          String    @map("user_id")
+  authType        String    @default("none") @map("auth_type")          // none|bearer|cookie|header|basic|apikey
+  authHeaderName  String    @default("") @map("auth_header_name")
+  authValue       String    @default("") @map("auth_value") @db.Text
+  extraHeaders    Json      @default("{}") @map("extra_headers")       // {name: value}
+  // Hosts the session may attach to. Empty = the project's own target hosts,
+  // never broader, so a crawl cannot carry the cookie to a third party.
+  scopeHosts      String[]  @default([]) @map("scope_hosts")
+  // Independent consumer gates (both default on): whether the recon pipeline and
+  // the agent attach this identity. Lets an operator record once and choose which
+  // side uses it (e.g. authenticated crawl but anonymous agent probing).
+  reconEnabled    Boolean   @default(true) @map("recon_enabled")
+  agentEnabled    Boolean   @default(true) @map("agent_enabled")
+  source          String    @default("manual")                         // manual|recorded
+  status          String    @default("unknown")                        // unknown|active|expired
+  lastValidatedAt DateTime? @map("last_validated_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@index([userId])
+  @@map("project_auth_profiles")
+}
+
+// An operator login being recorded through the capture proxy. A table, not a
+// profile field: the capture-config route asks "is ANY recording active" every
+// reconcile tick, and start is a global single-active check-and-set.
+// Observed session material is held here (plaintext, never sent to a browser)
+// until the operator confirms it into the ProjectAuthProfile, so an empty or
+// unwanted capture never overwrites a working profile.
+model RecordingSession {
+  id              String    @id @default(cuid())
+  projectId       String    @map("project_id")
+  project         Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId          String    @map("user_id")
+  state           String    @default("active")                          // active|stopped|committed|discarded
+  scopeHosts      String[]  @default([]) @map("scope_hosts")
+  startedAt       DateTime  @default(now()) @map("started_at")
+  expiresAt       DateTime  @map("expires_at")
+  stoppedAt       DateTime? @map("stopped_at")
+  observedCount   Int       @default(0) @map("observed_count")
+  lastError       String?   @map("last_error")
+  pendingMaterial Json      @default("{}") @map("pending_material")
+
+  @@index([state, expiresAt])
+  @@index([projectId])
+  @@map("recording_sessions")
 }
 
 // ========== SCAN TIMELINE ==========
@@ -1287,6 +2226,105 @@ model ScanVersion {
 }
 
 // Run history for the timeline table + scheduler. One row per full-scan attempt.
+/// What authorized an engagement.
+///
+/// A project used to carry no link to the document that permitted it. Given
+/// that an agent can now create projects and reach every pipeline parameter,
+/// "who said you could scan this" needs an answer that survives the token that
+/// made the claim.
+///
+/// APPEND-ONLY. Never updated, never deleted through any code path. When a
+/// program changes its scope a NEW row records that the engagement continued
+/// under a new authority from that moment, which is exactly what an incident
+/// review needs; a row that can be edited is not evidence. Prisma has no
+/// immutability primitive, so this is enforced by a Postgres rule as well as by
+/// the absence of any update path in code.
+///
+/// Only a DIGEST of the scope document is stored, never the document. That
+/// keeps the model free of any one program format - a HackerOne policy, a
+/// Bugcrowd brief, a signed PDF or an internal ticket all reduce to the same
+/// four fields - and means the registry never parses somebody's scope prose.
+model EngagementAuthorization {
+  id               String   @id @default(cuid())
+  projectId        String   @map("project_id")
+  /// Restrict, not Cascade. Every other Project child cascades, which would
+  /// destroy the record of what authorized a project the moment the project was
+  /// deleted - the one thing an incident review needs most. Deleting a project
+  /// copies its authorizations to the retention table first.
+  project          Project  @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  /// sha256 of the scope document, lower-case hex.
+  documentSha256   String   @map("document_sha256")
+  /// hackerone_program | bugcrowd_program | roe_document | internal_ticket | other
+  documentKind     String   @map("document_kind")
+  /// Where the scope came from, e.g. the program policy URL.
+  sourceUrl        String   @default("") @map("source_url")
+  /// e.g. "nba-public". Null when the source has no program concept.
+  programHandle    String?  @map("program_handle")
+  /// When the scope document itself was issued or generated.
+  issuedAt         DateTime @map("issued_at")
+  /// Server clock. Never client-supplied: a recordedAt a caller can choose is a
+  /// timestamp that proves nothing.
+  recordedAt       DateTime @default(now()) @map("recorded_at")
+  /// mcp | ui | import
+  recordedVia      String   @default("mcp") @map("recorded_via")
+  /// The MCP token id that wrote this, so a revoked credential is still
+  /// attributable. Null when a human recorded it through the UI.
+  recordedByTokenId String? @map("recorded_by_token_id")
+  /// The user who recorded it, whichever route it came through.
+  recordedByUserId String?  @map("recorded_by_user_id")
+  /// One line, e.g. "428 in-scope, 28 excluded, 3 rps ceiling".
+  summary          String   @default("") @map("summary")
+  /// The idempotency key create_project used, when this record was written as
+  /// part of one. A retried agent run returns the existing project rather than
+  /// creating a second, which matters because the bug-bounty loop runs
+  /// unattended and a retry is its normal failure path.
+  idempotencyKey   String?  @unique @map("idempotency_key")
+
+  scanJobs         ScanJob[]
+
+  @@index([projectId, recordedAt])
+  @@index([documentSha256])
+  @@map("engagement_authorizations")
+}
+
+/// Where an engagement's authorization records go when the PROJECT is deleted.
+///
+/// It is a Prisma model rather than raw SQL for one reason, found by driving the
+/// MCP create path end to end: `prisma db push --accept-data-loss` drops every
+/// table the schema does not know about, and this is the table the delete path
+/// writes to before it is allowed to remove a project. Kept outside the schema,
+/// it survived only until the next push - and in the window between that push
+/// and the next webapp boot (which re-applies it) EVERY project holding an
+/// authorization record became undeletable, failing with an opaque 500. Since
+/// `db push` is how this repo applies schema changes, that window was ordinary
+/// working practice rather than an edge case.
+///
+/// It deliberately carries no relation to Project: the whole point is that the
+/// record outlives the project, so a foreign key would defeat it. The append-only
+/// trigger on the live table still has to be re-applied on every boot, because
+/// Prisma has no primitive for one.
+model EngagementAuthorizationArchive {
+  id                String   @id
+  /// The project that was deleted. Not a relation, by design: the row exists
+  /// precisely because that project no longer does.
+  projectId         String   @map("project_id")
+  documentSha256    String   @map("document_sha256")
+  documentKind      String   @map("document_kind")
+  sourceUrl         String   @default("") @map("source_url")
+  programHandle     String?  @map("program_handle")
+  issuedAt          DateTime @map("issued_at")
+  recordedAt        DateTime @map("recorded_at")
+  recordedVia       String   @map("recorded_via")
+  recordedByTokenId String?  @map("recorded_by_token_id")
+  recordedByUserId  String?  @map("recorded_by_user_id")
+  summary           String   @default("") @map("summary")
+  archivedAt        DateTime @default(now()) @map("archived_at")
+  archivedReason    String   @default("project_deleted") @map("archived_reason")
+
+  @@index([projectId])
+  @@map("engagement_authorization_archive")
+}
+
 model ScanJob {
   id                 String       @id @default(cuid())
   projectId          String       @map("project_id")
@@ -1316,6 +2354,35 @@ model ScanJob {
   schedule           ScanSchedule? @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
   ramReason          String?      @map("ram_reason")
   nodeCount          Int?         @map("node_count")
+  /// The sha256 of the scan-steering settings this run actually started with,
+  /// the same digest JobQueue computes at enqueue and recomputed here for a
+  /// direct run. Without it the chain from a graph node back to the
+  /// configuration that produced it breaks: JobQueue.settingsHash is the only
+  /// settings fingerprint anywhere and it is deleted with the queue row once the
+  /// job dispatches.
+  settingsHash       String?      @map("settings_hash")
+  /// Which authorization permitted this run, captured from the project's current
+  /// record at start. Null for an internal engagement, which legitimately has
+  /// none. SetNull rather than Cascade so deleting an authorization cannot
+  /// erase the fact that a scan ran.
+  authorizationId    String?      @map("authorization_id")
+  authorization      EngagementAuthorization? @relation(fields: [authorizationId], references: [id], onDelete: SetNull)
+  /// The project roots the run was started over, as the orchestrator returned
+  /// them. A Domain-batch partial recon can cover several; empty for the kinds
+  /// that do not report theirs.
+  targets            String[]     @default([])
+  /// How many finding sources this full_recon run could not fully re-check
+  /// (a dependency circuit breaker opened, a host went unreachable, Nuclei was
+  /// truncated). Read from the graph coverage record at close, since the
+  /// orchestrator cannot count log lines reliably. null = unknown (older rows,
+  /// or a run that wrote no coverage), 0 = complete, N = N degraded sources.
+  /// full_recon only; other kinds leave it null.
+  degradedSources    Int?         @map("degraded_sources")
+  /// digestScopeDocument of the project's RoE text when the run started, read
+  /// with the engagement before the orchestrator is called. Ties each run to the
+  /// document in force, which a later replace would otherwise erase. Null when
+  /// the project had no document.
+  roeTextSha256      String?      @map("roe_text_sha256")
   createdAt          DateTime     @default(now()) @map("created_at")
   updatedAt          DateTime     @updatedAt @map("updated_at")
 
@@ -1403,6 +2470,8 @@ model JobQueue {
   notBefore     DateTime? @map("not_before")
 
   /// ram | hard | busy | activating | agent_running | disk | settings_changed
+  /// | transient (an answered 5xx: retried with backoff, spending attempts)
+  /// | start_unknown (the orchestrator did not answer: needs_review)
   blockedCode   String   @default("") @map("blocked_code")
   blockedReason String   @default("") @map("blocked_reason")
 
@@ -1440,6 +2509,10 @@ model ScanSchedule {
   // "new" | "overwrite"
   scanMode               String   @default("new") @map("scan_mode")
   enabled                Boolean  @default(true)
+  // Why the schedule stopped itself, null when it did not (step 5.5, D-13): "actor_no_access" when
+  // the person it runs as lost access to the project. Such a schedule is turned back on only by a
+  // confirmation, which makes the confirmer its actor; a plain re-enable is refused.
+  pausedReason           String?  @map("paused_reason")
   nextRunAt              DateTime? @map("next_run_at")
   lastRunAt              DateTime? @map("last_run_at")
   estimatedEnvelopeBytes BigInt?  @map("estimated_envelope_bytes")
@@ -1471,11 +2544,33 @@ model Conversation {
   // R1: nullable actor columns (populated going forward only; MUST stay nullable).
   createdById    String?       @map("created_by_id")
   updatedById    String?       @map("updated_by_id")
+  // T24: once the author's account is deleted, a conversation in someone else's project is the
+  // project owner's (userId) and keeps who wrote it: their id (a plain id, the account is gone)
+  // and their name or email as it was then. Its checkpoint thread is the former author's, so it
+  // opens read-only. userId stays non-null (DV-23).
+  formerAuthorId    String?    @map("former_author_id")
+  formerAuthorLabel String?    @map("former_author_label")
   messages       ChatMessage[]
   fireteams      Fireteam[]
+  share          ConversationShare?
 
   @@index([projectId, userId])
   @@map("conversations")
+}
+
+/// The author's read-only share of one conversation with every collaborator of its project (RBAC
+/// Phase 5, SH-22). No row is private: every conversation from before the table stays its author's
+/// alone. Read only with write sharing in force (lib/authz/conversationAccess.ts); it goes with the
+/// conversation; the person who shared it is a plain id.
+model ConversationShare {
+  id             String       @id @default(cuid())
+  conversationId String       @map("conversation_id")
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sharedById     String       @map("shared_by_id")
+  createdAt      DateTime     @default(now()) @map("created_at")
+
+  @@unique([conversationId])
+  @@map("conversation_shares")
 }
 
 // ========== Captured HTTP Traffic (mitmproxy integration, Phase 0+) ==========
@@ -1652,9 +2747,18 @@ model AuditLog {
   after      Json?
   source     String   @default("api")                  // "api" | "ui" | "admin" | "system"
   createdAt  DateTime @default(now()) @map("created_at")
+  // actorId is always the real signed-in person; under act-as the account acted as
+  // goes here.
+  onBehalfOfUserId String? @map("on_behalf_of_user_id")
+  projectId        String? @map("project_id")
+  permission       String?                             // the permission the action used, when one applies
+  // The actor's email when the row was written, so the row still names a person after
+  // the account is deleted; audit retention removes it (OQ-31).
+  actorEmail       String? @map("actor_email")
 
   @@index([targetType, targetId, createdAt])
   @@index([actorId, createdAt])
+  @@index([projectId, createdAt])
   @@map("audit_log")
 }
 
@@ -1667,10 +2771,34 @@ model ActAsAudit {
   event        String                                  // "start" | "end"
   source       String   @default("api")                // "api" | "self-clear"
   createdAt    DateTime @default(now()) @map("created_at")
+  reason          String?
+  durationMinutes Int?    @map("duration_minutes")
+  endedBy         String? @map("ended_by")             // who or what ended the session, on an end row
 
   @@index([adminId, createdAt])
   @@index([targetUserId, createdAt])
   @@map("act_as_audit")
+}
+
+/// Who owns each custom Nuclei template file (HD-08). The files live in the shared
+/// templates folder (NUCLEI_TEMPLATES_PATH); this table is the owner record. A null
+/// owner is an instance template: every member may select it, only admins change it.
+/// A file with no row (added on the host) is an instance template too. The owner and
+/// promoter ids carry no foreign key on purpose: a row whose owner was deleted by a path
+/// other than DELETE /api/users/[id] (which hands the rows to the deleting admin) keeps
+/// that id, so no member can select the file until an admin promotes it.
+model NucleiTemplate {
+  id           String   @id @default(cuid())
+  path         String   @unique                       // relative to the templates folder, posix
+  ownerUserId  String?  @map("owner_user_id")
+  sha256       String?
+  sizeBytes    Int?     @map("size_bytes")
+  promotedById String?  @map("promoted_by_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@index([ownerUserId])
+  @@map("nuclei_templates")
 }
 
 model FireteamMember {
@@ -1715,6 +2843,10 @@ model Remediation {
   cveIds            String[] @default([]) @map("cve_ids")
   cweIds            String[] @default([]) @map("cwe_ids")
   capecIds          String[] @default([]) @map("capec_ids")
+  // White-box only: where the members' agent sessions placed the flaw in the
+  // project's attached source, `path:line[-end] (role symbol)`, each checked
+  // against that snapshot; the CodeFix agent starts from them.
+  codeLocations     String[] @default([]) @map("code_locations")
   evidence          String   @default("") @db.Text
   attackChainPath   String   @default("") @map("attack_chain_path") @db.Text
   exploitAvailable  Boolean  @default(false) @map("exploit_available")
@@ -1735,18 +2867,158 @@ model Remediation {
   // ── Status tracking ──
   status            String   @default("pending")
   agentSessionId    String   @default("") @map("agent_session_id")
+  // The CodeFix session holding the item refreshes this every 30s; a claim two
+  // minutes stale is free to take, so a crashed agent never locks the item.
+  agentHeartbeatAt  DateTime? @map("agent_heartbeat_at")
   agentNotes        String   @default("") @map("agent_notes") @db.Text
 
   // ── File changes (populated by CodeFix agent) ──
   fileChanges       Json     @default("[]") @map("file_changes")
 
+  // ── Link back to the findings and the run that produced this ──
+  // Before these, nothing tied a remediation to a finding: de-duplication
+  // relied on the LLM's wording, and a mute could not be reflected here at all.
+  // groupKey is the upsert key (one problem, one fix). It is nullable so rows
+  // that predate it keep working: Postgres allows many NULLs in a unique index.
+  groupKey          String?  @map("group_key")
+  findingIds        String[] @default([]) @map("finding_ids")
+  liveMemberCount   Int      @default(0) @map("live_member_count")
+  // affectedAssets lists at most five hosts; this is how many there are.
+  affectedAssetCount Int     @default(0) @map("affected_asset_count")
+  priorityScore     Float    @default(0) @map("priority_score")
+  triageRunId       String   @default("") @map("triage_run_id")
+  // Resolved, but the findings are still being reported. Flagged rather than
+  // reopened, so a scan never undoes a human's decision.
+  stillDetected     Boolean  @default(false) @map("still_detected")
+
   createdAt         DateTime @default(now()) @map("created_at")
   updatedAt         DateTime @updatedAt @map("updated_at")
 
+  @@unique([projectId, groupKey])
   @@index([projectId, status])
   @@index([projectId, severity])
   @@index([projectId, priority])
   @@map("remediations")
+}
+
+// ========== TRIAGE RUNS ==========
+// One triage run, as a first-class object the rest of the product can see.
+// Before this a run existed only in the agent's memory, so version activation,
+// version save, the delta preview, project import and project delete had no way
+// to know one was in flight and could swap or delete the graph underneath it.
+// It is also the only record of who ranked what, with which model.
+model TriageRun {
+  id                String    @id @default(cuid())
+  projectId         String    @map("project_id")
+  project           Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  // The ticket's `sub`: the effective user, which for an admin acting as
+  // someone else is that someone else. realActorUserId is the admin behind it,
+  // so "who actually did this" survives simulation.
+  actorUserId       String    @map("actor_user_id")
+  realActorUserId   String?   @map("real_actor_user_id")
+
+  // running | publishing | completed | completed_partial | failed | stopped
+  status            String    @default("running")
+  startedAt         DateTime  @default(now()) @map("started_at")
+  // The agent refreshes this every 30s. A run whose heartbeat has gone stale
+  // stops blocking activation: a dead process must not hold a project forever.
+  heartbeatAt       DateTime  @default(now()) @map("heartbeat_at")
+  finishedAt        DateTime? @map("finished_at")
+
+  model             String    @default("")
+  scoreModelVersion String    @default("") @map("score_model_version")
+  intelDate         DateTime? @map("intel_date")
+
+  // Counts only: scored, reviewed, cache_hits, not_reviewed, skipped_changed,
+  // false_positives, remediations_*, llm_calls. Never finding text.
+  summary           Json      @default("{}")
+  // A code, never raw provider text: that routinely carries the API key.
+  errorClass        String    @default("") @map("error_class")
+
+  // Who started it: `app` (a person's tab) or `mcp` (an external agent). An
+  // MCP start is spaced and capped per project, counted from these rows.
+  trigger           String    @default("app")
+  // The MCP token's id (never the token) for an `mcp` start.
+  tokenId           String?   @map("token_id")
+  // Where the run is, from its heartbeat, so a caller other than the run's own
+  // tab (another tab, an MCP agent) can show it.
+  phase             String    @default("")
+  progress          Int       @default(0)
+
+  @@index([projectId, status])
+  @@index([projectId, trigger, startedAt])
+  @@map("triage_runs")
+}
+
+// ========== NODE FILTERS ==========
+// Rule-based mutes: an operator writes rules per node kind and they add the
+// existing `:Muted` label to matching findings, stamped `muted_by = 'rule:...'`.
+// The rules and the exemptions live here rather than on the graph, because a
+// graph property is deleted by the prune, the recon asset clear, version
+// activation and import, and these rows survive all four.
+
+model ProjectNodeFilter {
+  projectId    String   @id @map("project_id")
+  project      Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// denylist | allowlist
+  mode         String   @default("denylist")
+  /// Armed: every new full or partial recon applies the rules to what it writes.
+  applyToScans Boolean  @default(false) @map("apply_to_scans")
+  rules        Json     @default("{\"version\":1,\"kinds\":{}}")
+  /// Bumped on every save; the stale-write check and "changed since last apply".
+  revision     Int      @default(0)
+  /// { name, fingerprint } of the preset last loaded; the header badges its name while the rules still hash to it
+  loadedPreset Json?    @map("loaded_preset")
+  updatedBy    String?  @map("updated_by")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("project_node_filters")
+}
+
+/// One "apply to current graph". A live row is a graph writer (lib/graphWriters.ts).
+model NodeFilterRun {
+  id              String    @id @default(cuid())
+  projectId       String    @map("project_id")
+  project         Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  actorUserId     String    @map("actor_user_id")
+  realActorUserId String?   @map("real_actor_user_id")
+  /// running | completed | failed | stopped
+  status          String    @default("running")
+  /// current | both
+  target          String
+  versionId       String    @map("version_id")
+  /// The rules revision this run applies.
+  revision        Int
+  /// Snapshot of the rules at start: the agent applies exactly this, never a request body.
+  rules           Json
+  mode            String
+  /// Counts only: muted, unmuted, guarded, exempt, per kind and rule.
+  stats           Json?
+  error           String?
+  startedAt       DateTime  @default(now()) @map("started_at")
+  heartbeatAt     DateTime  @default(now()) @map("heartbeat_at")
+  finishedAt      DateTime? @map("finished_at")
+
+  @@index([projectId, status])
+  @@map("node_filter_runs")
+}
+
+/// A node an operator unmuted: no rule may mute it again until the exemption is cleared.
+model NodeFilterExemption {
+  id              String   @id @default(cuid())
+  projectId       String   @map("project_id")
+  project         Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// The functional label, one of the muteable finding labels.
+  label           String
+  /// The natural key: id, or finding_id for MalPackageFinding.
+  nodeKey         String   @map("node_key")
+  createdBy       String   @map("created_by")
+  realActorUserId String?  @map("real_actor_user_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@unique([projectId, label, nodeKey])
+  @@map("node_filter_exemptions")
 }
 
 model Report {
@@ -1770,13 +3042,38 @@ model UserAttackSkill {
   id          String   @id @default(cuid())
   userId      String   @map("user_id")
   user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Unique per user by a case- and space-insensitive key computed in SQL
+  // (src/lib/userSkillNames.ts); there is no index, every writer checks it under a lock.
   name        String
   description String?  @db.Text
   content     String   @db.Text
+  // A version saved from a plugin's proposal (README.PLUGINS.md §7.6). Never written by
+  // the skill's PUT, which reads only name, description and content.
+  derivedFromId       String?           @map("derived_from_id")
+  derivedFrom         UserAttackSkill?  @relation("UserAttackSkillLineage", fields: [derivedFromId], references: [id], onDelete: SetNull)
+  derivedVersions     UserAttackSkill[] @relation("UserAttackSkillLineage")
+  // No foreign key: the family outlives the skill it started from.
+  lineageRootId       String?           @map("lineage_root_id")
+  // null: never versioned; 1: the first of a family; 2 and up: saved versions.
+  version             Int?
+  // No foreign keys: override rows and plugin installs can be purged, the skill stays.
+  originChangeSetId   String?           @unique @map("origin_change_set_id")
+  originPluginId      String?           @map("origin_plugin_id")
+  originPluginVersion String?           @map("origin_plugin_version")
+  // Every `pluginId@version` whose proposed text this skill carries: its own origin and its
+  // source's chain, copied when it is saved, so deleting a version in between loses nothing.
+  originChain         String[]          @default([]) @map("origin_chain")
+  // Set when the catalog revokes a version in originChain (quarantinedFor); only the owner clears it.
+  quarantinedAt       DateTime?         @map("quarantined_at")
+  quarantineReason    String?           @map("quarantine_reason")
+  quarantinedFor      String?           @map("quarantined_for")
+  // The revocations its owner released it from after reading it; those never quarantine it again.
+  releasedFor         String[]          @default([]) @map("released_for")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   @@index([userId])
+  @@index([originPluginId, originPluginVersion])
   @@map("user_attack_skills")
 }
 
@@ -1818,9 +3115,32 @@ model UserProjectPreset {
   settings    Json
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
+  // Which door wrote the preset: "ui", "mcp" or "import". An agent-written
+  // preset is applied by a person later, so the drawer badges it.
+  createdVia            String  @default("ui") @map("created_via")
+  updatedVia            String  @default("ui") @map("updated_via")
+  // The display prefix of the MCP token that last wrote it. Not a credential.
+  lastWriterTokenPrefix String? @map("last_writer_token_prefix")
 
   @@index([userId])
   @@map("user_project_presets")
+}
+
+/// A user's saved Mute Rules configuration, loadable into any project they own.
+model UserMuteRulesPreset {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name        String
+  description String   @default("") @db.Text
+  /// denylist | allowlist
+  mode        String   @default("denylist")
+  rules       Json
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([userId])
+  @@map("user_mute_rules_presets")
 }
 
 model UserTradecraftResource {
@@ -1862,8 +3182,410 @@ model UserTradecraftResource {
   createdAt            DateTime @default(now()) @map("created_at")
   updatedAt            DateTime @updatedAt @map("updated_at")
 
+  // Tradecraft 2.0 (phase 1 "Data model"). Every column has a default, so an existing row
+  // reads as a 1.x resource, Live, nothing changed; the 1.x columns above stay current
+  // (2.0 also writes them) so switching off or downgrading keeps working maps (TD-18).
+  storageMode          String   @default("live") @map("storage_mode")
+  // "" = Auto (detected); otherwise one of the type names of resourceType, or "pdf".
+  forcedType           String   @default("") @map("forced_type")
+  // Setting overrides keyed by settingsSpec.json key; list-mode keys hold { mode, items }.
+  overrides            Json     @default("{}")
+  typeOptions          Json     @default("{}") @map("type_options")
+  focus                Json     @default("{}")
+  // Cookies, headers and basic auth: masked in every answer like githubTokenOverride, sent
+  // only to the agent with the internal key; hasLogin is rewritten with every write of it.
+  credentials          Json     @default("{}")
+  hasLogin             Boolean  @default(false) @map("has_login")
+  summarySource        String   @default("generated") @map("summary_source")
+  summaryLocked        Boolean  @default(false) @map("summary_locked")
+  // The effective settings the live generation was ingested with (values and provenance),
+  // and their hash: a different hash today shows the stale badge.
+  settingsSnapshot     Json     @default("{}") @map("settings_snapshot")
+  settingsHash         String   @default("") @map("settings_hash")
+  ingestionReport      Json     @default("{}") @map("ingestion_report")
+  // 1 = only the 1.x `sitemap`; 2 = converted from 1.x; 3 = ingested by 2.0.
+  mapVersion           Int      @default(1) @map("map_version")
+  legacyMapHash        String   @default("") @map("legacy_map_hash")
+  // Which generation of tradecraft_entries is live; a refresh writes n+1 and swaps it in.
+  generation           Int      @default(0)
+  // The claim: the one unfinished job of this resource. A plain id, no foreign key, so a
+  // finished or failed job never blocks; a claim whose job's lease expired is taken over.
+  activeJobId          String?  @map("active_job_id")
+  priority             String   @default("normal")
+  presetKey            String   @default("") @map("preset_key")
+
+  jobs                 TradecraftIngestionJob[]
+  pageIds              TradecraftPageId[]
+  entries              TradecraftEntry[]
+  sections             TradecraftSection[]
+  treeNodes            TradecraftTreeNode[]
+  curations            TradecraftCuration[]
+  projectChoices       TradecraftProjectChoice[]
+
   @@unique([userId, url])
   @@unique([userId, slug])
   @@index([userId])
   @@map("user_tradecraft_resources")
+}
+
+// Tradecraft 2.0 tables. Every one cascades on delete to its resource and/or its user, so
+// deleting either leaves nothing behind (§7.1; src/lib/tradecraft/schemaCascade.test.ts).
+// The agent writes ingestion output with raw SQL (agentic/tradecraft/schema_columns.py
+// pins the column names): `@updatedAt` is applied by the Prisma client only, so the
+// tables it writes also carry a database default, and its UPDATEs set updated_at.
+
+/// One ingestion job. The webapp creates it with a 60 s start lease and claims the resource
+/// in the same transaction; the agent renews the lease of every job it holds every 20 s.
+/// Never holds a secret, page text or a URL with a query string.
+model TradecraftIngestionJob {
+  id               String    @id @default(cuid())
+  userId           String    @map("user_id")
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Null for a job of the whole account (conversion).
+  resourceId       String?   @map("resource_id")
+  resource         UserTradecraftResource? @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  // add | refresh | reingest | bulk | regenerate_summary | convert | pdf_convert
+  kind             String
+  // queued | running | succeeded | failed | cancelled
+  status           String    @default("queued")
+  stage            String    @default("")
+  progress         Json      @default("{}")
+  errorCode        String    @default("") @map("error_code")
+  cancelRequested  Boolean   @default(false) @map("cancel_requested")
+  // No lease reads as expired.
+  leaseUntil       DateTime? @map("lease_until")
+  ownerInstance    String    @default("") @map("owner_instance")
+  bulkId           String?   @map("bulk_id")
+  targetGeneration Int       @default(0) @map("target_generation")
+  // The person who started it, and the administrator acting as them (plain ids, so the
+  // job's record outlives either account's deletion; the owner is userId).
+  actorUserId      String?   @map("actor_user_id")
+  realActorUserId  String?   @map("real_actor_user_id")
+  startedAt        DateTime? @map("started_at")
+  finishedAt       DateTime? @map("finished_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@index([userId, status])
+  @@index([resourceId])
+  @@index([bulkId])
+  @@index([status, leaseUntil])
+  @@map("tradecraft_ingestion_jobs")
+}
+
+/// A stable page number per (resource, canonical URL): the agent sees `<slug>:<id>`. Kept
+/// across refreshes; a resource deleted and added again gets new numbers (TD-4).
+model TradecraftPageId {
+  id         Int      @id @default(autoincrement())
+  resourceId String   @map("resource_id")
+  resource   UserTradecraftResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  url        String
+  createdAt  DateTime @default(now()) @map("created_at")
+  entries    TradecraftEntry[]
+
+  @@unique([resourceId, url])
+  @@map("tradecraft_page_ids")
+}
+
+/// The page store: one row per map entry and generation, holding the page card and, on a
+/// Stored resource, the cleaned text. Readers take only the resource row's live generation.
+/// search_vector is filled by a trigger that scripts/apply-tradecraft-search.mjs creates.
+model TradecraftEntry {
+  id                BigInt    @id @default(autoincrement())
+  userId            String    @map("user_id")
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resourceId        String    @map("resource_id")
+  resource          UserTradecraftResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  generation        Int
+  pageId            Int       @map("page_id")
+  page              TradecraftPageId @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  url               String
+  title             String    @default("")
+  // real | guessed | renamed
+  titleSource       String    @default("guessed") @map("title_source")
+  breadcrumb        String[]  @default([])
+  // [{ "level": 1-3, "text": "..." }]
+  headings          Json      @default("[]")
+  description       String    @default("") @db.Text
+  descriptionSource String    @default("") @map("description_source")
+  // sitemap | tree | crawl | nav | searchindex | pdf | pin | legacy
+  source            String    @default("")
+  // kept | dropped (a dropped entry stays visible in the Map view with its reason)
+  status            String    @default("kept")
+  dropReason        String    @default("") @map("drop_reason")
+  topics            String[]  @default([])
+  kinds             String[]  @default([])
+  technologies      String[]  @default([])
+  entities          String[]  @default([])
+  sizeChars         Int       @default(0) @map("size_chars")
+  storedText        String?   @map("stored_text") @db.Text
+  storedBytes       Int       @default(0) @map("stored_bytes")
+  textHash          String    @default("") @map("text_hash")
+  etag              String    @default("")
+  lastModified      String    @default("") @map("last_modified")
+  fetchedAt         DateTime? @map("fetched_at")
+  searchVector      Unsupported("tsvector")? @map("search_vector")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at")
+  sections          TradecraftSection[]
+
+  @@unique([resourceId, generation, pageId])
+  @@index([userId, resourceId, generation])
+  // A resource delete cascades through tradecraft_page_ids too: one lookup per page id.
+  @@index([pageId])
+  @@index([searchVector], type: Gin)
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([topics], type: Gin)
+  @@index([entities], type: Gin)
+  @@map("tradecraft_entries")
+}
+
+/// A stored page split by its headings (Stored resources only). userId is a plain column:
+/// the entry and the resource carry the cascade.
+model TradecraftSection {
+  id           BigInt   @id @default(autoincrement())
+  entryId      BigInt   @map("entry_id")
+  entry        TradecraftEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  resourceId   String   @map("resource_id")
+  resource     UserTradecraftResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  userId       String   @map("user_id")
+  generation   Int
+  ord          Int
+  heading      String   @default("")
+  level        Int
+  anchor       String   @default("")
+  text         String   @db.Text
+  chars        Int      @default(0)
+  searchVector Unsupported("tsvector")? @map("search_vector")
+
+  @@unique([entryId, ord])
+  @@index([resourceId, generation])
+  @@index([userId])
+  @@index([searchVector], type: Gin)
+  @@map("tradecraft_sections")
+}
+
+/// The resource's tree: folders (navigation, GitHub folders, URL paths) or, for a flat
+/// website, virtual topics, each with its page count and a one-line description.
+model TradecraftTreeNode {
+  id          BigInt   @id @default(autoincrement())
+  resourceId  String   @map("resource_id")
+  resource    UserTradecraftResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  userId      String   @map("user_id")
+  generation  Int
+  path        String
+  parentPath  String   @map("parent_path")
+  label       String
+  pageCount   Int      @default(0) @map("page_count")
+  description String   @default("") @db.Text
+  // folder | topic
+  kind        String   @default("folder")
+
+  @@unique([resourceId, generation, path])
+  @@index([resourceId, generation, parentPath])
+  @@index([userId])
+  @@map("tradecraft_tree_nodes")
+}
+
+/// A person's pins, blocks and renames of one URL of a resource's map, kept across refreshes.
+model TradecraftCuration {
+  id               String   @id @default(cuid())
+  resourceId       String   @map("resource_id")
+  resource         UserTradecraftResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  url              String
+  pinned           Boolean  @default(false)
+  blocked          Boolean  @default(false)
+  renamedTitle     String?  @map("renamed_title")
+  restoredFromDrop Boolean  @default(false) @map("restored_from_drop")
+  createdById      String?  @map("created_by_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([resourceId, url])
+  @@map("tradecraft_curations")
+}
+
+/// A row means "turned off in this project"; a missing row means on (§3.4, R-228).
+model TradecraftProjectChoice {
+  projectId   String   @map("project_id")
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  resourceId  String   @map("resource_id")
+  resource    UserTradecraftResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  createdById String?  @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@id([projectId, resourceId])
+  @@index([resourceId])
+  @@map("tradecraft_project_choices")
+}
+
+// One row per account, written the first time the person changes a Tradecraft setting;
+// a missing row reads as "switch off, nothing changed". Read and written only through
+// src/lib/tradecraft/switch.ts (and, from T3.4, userSettings.ts).
+model TradecraftUserSettings {
+  id                   String    @id @default(cuid())
+  userId               String    @unique @map("user_id")
+  user                 User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Tradecraft 2.0 for this account (the build-time switch, removed from the code at cut-over).
+  v2Enabled            Boolean   @default(false) @map("v2_enabled")
+  v2EnabledAt          DateTime? @map("v2_enabled_at")
+  // Only the values the person changed; the spec (settingsSpec.json) holds every default.
+  ingestion            Json      @default("{}")
+  search               Json      @default("{}")
+  recipes              Json      @default("[]")
+  synonyms             Json      @default("[]")
+  bulkRefreshOfferedAt DateTime? @map("bulk_refresh_offered_at")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  @@map("tradecraft_user_settings")
+}
+
+// ========== PLUGIN PLATFORM ==========
+// Four platform-owned tables, created once; installing a plugin never changes the
+// schema (docs/readmes/README.PLUGINS.md §7.4). Invariants Prisma cannot express
+// (one active override per target, status values, owner and scope consistency) are
+// applied after `db push` by scripts/apply-plugin-constraints.mjs.
+// `@default(cuid())` and `@updatedAt` are applied by the Prisma client, not by the
+// database: a raw SQL insert into these tables must supply `id` and `updated_at`.
+
+/// One row per plugin on this instance: the source of truth the plugins volume and the
+/// runner follow (README.PLUGINS.md §7.4, §9.1). `enabled` is what an admin wants;
+/// `status` is what the platform observed, and only the platform writes it.
+model PluginInstall {
+  pluginId            String    @id @map("plugin_id")
+  enabled             Boolean   @default(false)
+  status              String    @default("available")
+  activeVersion       String?   @map("active_version")
+  previousVersion     String?   @map("previous_version")
+  pendingVersion      String?   @map("pending_version")
+  dataVersion         Int       @default(0) @map("data_version")
+  previousDataVersion Int?      @map("previous_data_version")
+  grantedPermissions  Json      @default("[]") @map("granted_permissions")
+  // Contributions are read from here, never from the volume, on a page load.
+  manifest            Json?
+  // The pinned url and sha256, used to heal a lost volume.
+  catalogEntry        Json?     @map("catalog_entry")
+  // No foreign key: a cascade from the installing admin would uninstall the plugin
+  // for everyone when that admin is deleted.
+  installedBy         String?   @map("installed_by")
+  installedAt         DateTime? @map("installed_at")
+  // A lease instead of an advisory lock: a pooled Prisma connection cannot hold a
+  // session-level lock across requests. Kind and args tell crash recovery what an
+  // interrupted operation was (e.g. an uninstall with {mode: "purge"}).
+  operationId         String?   @map("operation_id")
+  operationKind       String?   @map("operation_kind")
+  operationArgs       Json?     @map("operation_args")
+  leaseExpiresAt      DateTime? @map("lease_expires_at")
+  lastError           String?   @map("last_error") @db.Text
+  // Written only by reconciliation when the signed catalog revokes the installed
+  // version. It stops serving without touching `enabled`, which stays the admin's.
+  revokedReason       String?   @map("revoked_reason") @db.Text
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+  data                PluginData[]
+  overrides           PluginOverride[]
+
+  @@map("plugin_installs")
+}
+
+/// Everything a plugin stores, as JSON, in its own namespace. ownerId is the key the
+/// design names; userId/projectId repeat it as foreign keys so rows die with their
+/// owner (a unique key over nullable columns would not dedupe in Postgres).
+model PluginData {
+  id         String    @id @default(cuid())
+  pluginId   String    @map("plugin_id")
+  // "live", or "migrating:<operationId>" while a data migration runs on a copy.
+  namespace  String    @default("live")
+  ownerType  String    @map("owner_type")
+  ownerId    String    @map("owner_id")
+  userId     String?   @map("user_id")
+  projectId  String?   @map("project_id")
+  collection String
+  key        String
+  value      Json
+  sizeBytes  Int       @map("size_bytes")
+  expiresAt  DateTime? @map("expires_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @updatedAt @map("updated_at")
+  plugin     PluginInstall @relation(fields: [pluginId], references: [pluginId], onDelete: Cascade)
+  user       User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project    Project?      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([pluginId, namespace, ownerType, ownerId, collection, key])
+  @@index([pluginId, namespace, collection])
+  @@index([expiresAt])
+  // Postgres does not index a foreign key itself: without these, deleting one user or
+  // project scans the whole table for rows to cascade.
+  @@index([userId])
+  @@index([projectId])
+  @@map("plugin_data")
+}
+
+/// A value proposed at a behaviour extension point (skill.text). Rows that share a
+/// changeSetId were proposed and are decided together; an approved change set is a
+/// "version" and gets the next revision number for its scope and target group.
+model PluginOverride {
+  id             String    @id @default(cuid())
+  pluginId       String    @map("plugin_id")
+  extensionPoint String    @map("extension_point")
+  scopeType      String    @map("scope_type")
+  scopeId        String    @map("scope_id")
+  userId         String?   @map("user_id")
+  projectId      String?   @map("project_id")
+  targetGroup    String    @map("target_group")
+  targetKey      String    @map("target_key")
+  changeSetId    String    @map("change_set_id")
+  revision       Int?
+  value          String    @db.Text
+  baseSha256     String    @map("base_sha256")
+  status         String    @default("proposed")
+  note           String?   @db.Text
+  meta           Json?
+  // No foreign key, as for PluginInstall.installedBy: deleting an admin who decided a
+  // version must not delete the version from its owner's scope.
+  createdBy      String    @map("created_by")
+  decidedBy      String?   @map("decided_by")
+  decidedAt      DateTime? @map("decided_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  plugin         PluginInstall @relation(fields: [pluginId], references: [pluginId], onDelete: Cascade)
+  user           User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project        Project?      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([extensionPoint, scopeType, scopeId, targetGroup, status])
+  @@index([changeSetId])
+  @@index([pluginId])
+  @@index([userId])
+  @@index([projectId])
+  @@map("plugin_overrides")
+}
+
+/// Instance facts the plugin platform must remember: the highest catalog serial
+/// accepted (a lower one is a replayed catalog), the never-lowered version counters,
+/// the reconcile lease.
+model PluginPlatformState {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("plugin_platform_state")
+}
+
+/// Per-plugin allowlist (GV-16): a plugin with any row is available only to the holders of one of
+/// its listed member permission sets, and to whoever holds platform:plugins; a plugin with none, to
+/// everyone holding plugins:use. Neither column is a foreign key: pluginId is the catalog id, so a
+/// plugin uninstalled keeps its rules for a reinstall, and setId is a PermissionSet id or a built-in
+/// 'builtin:<slug>' (code, no row), so deleting a set is refused while a rule names it
+/// (permissionSetAdmin.ts deleteSet), else the plugin would silently become admin-only.
+model PluginAccessRule {
+  pluginId    String   @map("plugin_id")
+  setId       String   @map("set_id")
+  // No foreign key, as for PluginInstall.installedBy: deleting the admin keeps the rule.
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@id([pluginId, setId])
+  @@index([setId])
+  @@map("plugin_access_rules")
 }

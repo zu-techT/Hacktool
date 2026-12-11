@@ -20,9 +20,12 @@ export const PAGE_WIKI: Record<string, { page: string; anchor?: string }> = {
   projectSettings: { page: 'Project-Settings-Reference' },
   reports:      { page: 'Pentest-Reports' },
   settings:     { page: 'Global-Settings' },
-  settingsUsers:{ page: 'User-Management' },
+  settingsUsers:{ page: 'Identity-and-Access-Management' },
+  adminUsers:   { page: 'Identity-and-Access-Management', anchor: 'where-accounts-are-managed-iam--users' },
   cypherfix:    { page: 'CypherFix-Automated-Remediation' },
+  plugins:      { page: 'Plugins' },
   login:        { page: 'Getting-Started' },
+  navigator:    { page: 'AI-Navigator' },
 }
 
 // ---- Recon Pipeline tools ----------------------------------------------------------
@@ -46,6 +49,7 @@ export const TOOL_WIKI: Record<string, { page: string; anchor?: string }> = {
 
   // HTTP Probing
   Httpx:              { page: 'Project-Settings-Reference', anchor: 'http-prober-httpx' },
+  IpAttribution:      { page: 'Project-Settings-Reference', anchor: 'ip-attribution' },
 
   // Resource Enumeration
   Katana:             { page: 'Project-Settings-Reference', anchor: 'web-crawler-katana' },
@@ -56,6 +60,7 @@ export const TOOL_WIKI: Record<string, { page: string; anchor?: string }> = {
   Gau:                { page: 'Project-Settings-Reference', anchor: 'passive-url-discovery-gau' },
   ParamSpider:        { page: 'Project-Settings-Reference', anchor: 'paramspider-passive-parameter-discovery' },
   Kiterunner:         { page: 'Project-Settings-Reference', anchor: 'api-discovery-kiterunner' },
+  OpenAPI:            { page: 'Project-Settings-Reference', anchor: 'openapi-import' },
   Arjun:              { page: 'Project-Settings-Reference', anchor: 'parameter-discovery-arjun' },
 
   // JS Recon
@@ -72,7 +77,9 @@ export const TOOL_WIKI: Record<string, { page: string; anchor?: string }> = {
   GraphqlScan:        { page: 'GraphQL-Security-Testing' },
   SubdomainTakeover:  { page: 'Subdomain-Takeover-Detection' },
   VhostSni:           { page: 'VHost-and-SNI-Enumeration' },
+  Tlsx:               { page: 'TLS-Certificate-Grab' },
   WebCachePoison:     { page: 'Web-Cache-Poisoning' },
+  RouteExposure:      { page: 'Route-Exposure-Scan' },
 
   // CVE & MITRE
   CveLookup:          { page: 'Project-Settings-Reference', anchor: 'cve-enrichment' },
@@ -98,6 +105,7 @@ export const SECTION_WIKI: Record<string, { page: string; anchor?: string }> = {
   ToolMatrix:       { page: 'AI-Agent-Guide' },
   AttackSkills:     { page: 'Agent-Skills' },
   CypherFixSettings:{ page: 'CypherFix-Automated-Remediation' },
+  SourceCode:       { page: 'White-Box-Mode' },
   EndpointAiClassifier: { page: 'Adversarial-AI-Recon', anchor: 'endpoint-ai-classifier' },
   Github:           { page: 'GitHub-Secret-Hunting' },
   Trufflehog:       { page: 'Secret-Multiscanner' },
@@ -114,7 +122,11 @@ export const SECTION_WIKI: Record<string, { page: string; anchor?: string }> = {
   // the Red Zone tab both point at it, so an operator reaches the same explanation.
   PriorityBoard:     { page: 'Priority-Board' },
   PriorityBoardMute: { page: 'Priority-Board', anchor: 'what-muted-actually-means' },
+  // Mute Rules (rule-based mutes) and Muted Nodes (everything muted, by anyone).
+  NodeFilters:      { page: 'Mute-Rules' },
+  MutedNodes:       { page: 'Muted-Nodes' },
   VersionManager:   { page: 'Scan-Timeline', anchor: 'version-manager' },
+  Logs:             { page: 'Logs' },
   // Tool sections that have a TOOL_WIKI entry are also exposed here for convenience.
   ...({} as Record<string, { page: string; anchor?: string }>),
 }

@@ -43,7 +43,10 @@ import {
   defaultVersionLabel,
   ensureCurrentVersion,
   withSnapshotSlot,
+  tryWithSnapshotSlot,
   SESSION_LABELS,
+  AGENT_FINDING_PREDICATE,
+  isAgentFindingNode,
   SnapshotTooLargeError,
   snapshotMaxBytes,
 } from './scanSnapshot'
@@ -154,11 +157,31 @@ describe('captureGraphSnapshot', () => {
         records: [
           rec({ startId: 'e1', endId: 'e2', relType: 'RESOLVES_TO', relProps: {} }),
           rec({ startId: 'e2', endId: 'e3', relType: 'HAS_PORT', relProps: { seen: { low: 2, high: 0 } } }),
-          // Endpoint outside the captured node set (e.g. a global CVE node or an
-          // excluded chain node) — must be dropped, exactly like on export.
+          // Endpoint outside the captured node set (an excluded chain node) —
+          // must be dropped, exactly like on export.
           rec({ startId: 'e3', endId: 'eOTHER', relType: 'RUNS_SERVICE', relProps: {} }),
+          // A global CVE node is not captured either, but the LINK to it is
+          // (plan 09.5): a project file must never carry shared reference data.
+          rec({ startId: 'e3', endId: 'eCVE', relType: 'HAS_KNOWN_CVE', relProps: {},
+                endRefLabel: 'CVE', endRefKey: 'CVE-2021-44228' }),
         ],
       })
+  })
+
+  test('the reference node is still not captured, and the link record is (plan 09.5)', async () => {
+    const snap = await captureGraphSnapshot('p1')
+    const [nodeCypher, nodeParams] = mockRun.mock.calls[0]
+    expect(nodeCypher).toContain('NONE(l IN labels(n) WHERE l IN $referenceLabels)')
+    expect(nodeParams.referenceLabels).toEqual(['CVE', 'MitreData', 'Capec'])
+    expect(snap.nodes.some(n => n.labels.includes('CVE'))).toBe(false)
+    const port = snap.nodes.find(n => n.labels[0] === 'Port')!
+    expect(snap.referenceLinks).toEqual([{
+      startExportId: port._exportId, endExportId: null, type: 'HAS_KNOWN_CVE',
+      refLabel: 'CVE', refKey: 'CVE-2021-44228', properties: {},
+    }])
+    expect(snap.linkCount).toBe(2)
+    // And it survives the stored bytes.
+    expect(deserializeSnapshot(serializeSnapshot(snap)).referenceLinks).toEqual(snap.referenceLinks)
   })
 
   test('excludes agent session labels in the node query (F1)', async () => {
@@ -167,6 +190,33 @@ describe('captureGraphSnapshot', () => {
     expect(cypher).toContain('NONE(l IN labels(n) WHERE l IN $sessionLabels)')
     expect(params.sessionLabels).toEqual([...SESSION_LABELS])
     expect(params.pid).toBe('p1')
+  })
+
+  test("excludes the agent's own findings in the node query, with the activation's predicate", async () => {
+    await captureGraphSnapshot('p1')
+    const [cypher] = mockRun.mock.calls[0]
+    expect(cypher).toContain(AGENT_FINDING_PREDICATE('n'))
+    expect(AGENT_FINDING_PREDICATE('n')).toBe("NOT (n:Vulnerability AND coalesce(n.source, '') = 'agent')")
+  })
+
+  test("an agent finding's parent and evidence edges drop out with it", async () => {
+    // The node query left the agent finding out, so its edges have one end, or
+    // none, in the captured set.
+    mockRun.mockReset()
+    mockRun
+      .mockResolvedValueOnce({ records: [
+        rec({ labels: ['BaseURL'], props: { url: 'https://app.example.test', project_id: 'p1' }, eid: 'e1' }),
+      ] })
+      .mockResolvedValueOnce({ records: [
+        rec({ startId: 'e1', endId: 'eAgent', relType: 'HAS_VULNERABILITY', relProps: {} }),
+        rec({ startId: 'eChainFinding', endId: 'eAgent', relType: 'EVIDENCES', relProps: {} }),
+        rec({ startId: 'eAgent', endId: 'eCVE', relType: 'INCLUDES_CVE', relProps: {},
+              endRefLabel: 'CVE', endRefKey: 'CVE-2021-44228' }),
+      ] })
+    const snap = await captureGraphSnapshot('p1')
+    expect(snap.nodeCount).toBe(1)
+    expect(snap.relationships).toEqual([])
+    expect(snap.referenceLinks).toEqual([])
   })
 
   test('captures export-fidelity nodes + relationships, counts and per-type summary', async () => {
@@ -191,6 +241,32 @@ describe('captureGraphSnapshot', () => {
     }
     expect(snap.relationships.map(r => r.type).sort()).toEqual(['HAS_PORT', 'RESOLVES_TO'])
     expect(snap.relationships.find(r => r.type === 'HAS_PORT')!.properties.seen).toBe(2)
+  })
+
+  test('reports each node\'s live id beside the payload, never inside what is stored', async () => {
+    // The Recon Delta shows a live row's Node ID. A stored one would point at
+    // whatever node reuses that number after a rescan or an activation.
+    mockRun.mockReset()
+    mockRun
+      .mockResolvedValueOnce({
+        records: [
+          rec({ labels: ['IP'], props: { address: '10.0.0.1', project_id: 'p1' }, eid: '4:db:987654321', nid: '987654321' }),
+          rec({ labels: ['IP'], props: { address: '10.0.0.2', project_id: 'p1' }, eid: '4:db:987654322', nid: '987654322' }),
+        ],
+      })
+      .mockResolvedValueOnce({ records: [] })
+
+    const snap = await captureGraphSnapshot('p1')
+
+    expect(mockRun.mock.calls[0][0]).toContain('toString(id(n)) as nid')
+    const byAddress = Object.fromEntries(
+      snap.nodes.map(n => [n.properties.address, snap.liveNodeIds.get(n._exportId)]))
+    expect(byAddress).toEqual({ '10.0.0.1': '987654321', '10.0.0.2': '987654322' })
+
+    const stored = gunzipSync(serializeSnapshot(snap)).toString('utf8')
+    // Long enough that a random export UUID cannot contain it by chance.
+    expect(stored).not.toContain('98765432')
+    expect(stored).not.toContain('liveNodeIds')
   })
 
   test('closes the Neo4j session even when the query throws', async () => {
@@ -220,6 +296,11 @@ describe('snapshot serialization', () => {
     expect(JSON.parse(gunzipSync(gz).toString())).toEqual(payload)
   })
 
+  test('a snapshot stored before link records restores with none', () => {
+    const back = deserializeSnapshot(serializeSnapshot(payload))
+    expect(back.referenceLinks).toBeUndefined()
+  })
+
   test('deserialize tolerates a payload missing either collection', () => {
     const gz = serializeSnapshot({ nodes: payload.nodes, relationships: [] })
     const back = deserializeSnapshot(gz)
@@ -229,7 +310,7 @@ describe('snapshot serialization', () => {
 
   test('storeSnapshot persists bytes + counts + summary', async () => {
     prismaMock.scanVersion.update.mockResolvedValue({})
-    const res = await storeSnapshot('v1', { ...payload, nodeCount: 2, linkCount: 1, summary: { Subdomain: 1, IP: 1 } })
+    const res = await storeSnapshot('v1', { ...payload, nodeCount: 2, linkCount: 1, summary: { Subdomain: 1, IP: 1 }, liveNodeIds: new Map() })
     expect(res.bytes).toBeGreaterThan(0)
     const arg = prismaMock.scanVersion.update.mock.calls[0][0]
     expect(arg.where).toEqual({ id: 'v1' })
@@ -242,7 +323,7 @@ describe('snapshot serialization', () => {
   test('size guard refuses and does NOT persist an oversized snapshot', async () => {
     process.env.SCAN_SNAPSHOT_MAX_BYTES = '10'
     await expect(
-      storeSnapshot('v1', { ...payload, nodeCount: 2, linkCount: 1, summary: {} })
+      storeSnapshot('v1', { ...payload, nodeCount: 2, linkCount: 1, summary: {}, liveNodeIds: new Map() })
     ).rejects.toBeInstanceOf(SnapshotTooLargeError)
     expect(prismaMock.scanVersion.update).not.toHaveBeenCalled()
   })
@@ -299,6 +380,34 @@ describe('snapshotToGraphPayload', () => {
       relationships: [],
     })
     expect(out.nodes[0].type).toBe('Unknown')
+  })
+
+  test('an agent finding a version saved before D4 holds is dropped with its links', () => {
+    const out = snapshotToGraphPayload({
+      nodes: [
+        { labels: ['BaseURL'], properties: { url: 'https://app.example.test' }, _exportId: 'n1' },
+        { labels: ['Vulnerability'], properties: { id: 'agent-1', source: 'agent' }, _exportId: 'n2' },
+        { labels: ['Vulnerability'], properties: { id: 'nuclei-1', source: 'nuclei' }, _exportId: 'n3' },
+      ],
+      relationships: [
+        { startExportId: 'n1', endExportId: 'n2', type: 'HAS_VULNERABILITY', properties: {} },
+        { startExportId: 'n1', endExportId: 'n3', type: 'HAS_VULNERABILITY', properties: {} },
+      ],
+    })
+    expect(out.nodes.map(n => n.id)).toEqual(['n1', 'n3'])
+    expect(out.links).toEqual([{ source: 'n1', target: 'n3', type: 'HAS_VULNERABILITY' }])
+  })
+
+  test('isAgentFindingNode needs both the label and the source', () => {
+    expect(isAgentFindingNode({ labels: ['Vulnerability', 'Muted'], properties: { source: 'agent' } })).toBe(true)
+    expect(isAgentFindingNode({ labels: ['Vulnerability'], properties: { source: 'nuclei' } })).toBe(false)
+    expect(isAgentFindingNode({ labels: ['ChainFinding'], properties: { source: 'agent' } })).toBe(false)
+    expect(isAgentFindingNode({ labels: ['Vulnerability'], properties: {} })).toBe(false)
+  })
+
+  test('AGENT_FINDING_PREDICATE takes only a Cypher variable name', () => {
+    expect(AGENT_FINDING_PREDICATE('m')).toBe("NOT (m:Vulnerability AND coalesce(m.source, '') = 'agent')")
+    expect(() => AGENT_FINDING_PREDICATE('n) OR (1=1')).toThrow()
   })
 
   test('summarizeGraphPayload counts by rendered type', () => {
@@ -434,5 +543,69 @@ describe('withSnapshotSlot (F5 concurrency cap)', () => {
     // A subsequent acquisition must not deadlock.
     await expect(withSnapshotSlot(async () => 'ok')).resolves.toBe('ok')
     delete process.env.SCAN_SNAPSHOT_MAX_CONCURRENCY
+  })
+})
+
+describe('tryWithSnapshotSlot (the non-blocking acquire)', () => {
+  afterEach(() => { delete process.env.SCAN_SNAPSHOT_MAX_CONCURRENCY })
+
+  test('runs the body and returns its value when a slot is free', async () => {
+    process.env.SCAN_SNAPSHOT_MAX_CONCURRENCY = '1'
+    expect(await tryWithSnapshotSlot(async () => 'captured'))
+      .toEqual({ acquired: true, value: 'captured' })
+  })
+
+  test('REFUSES rather than queueing, and never calls the body', async () => {
+    // The whole point. Queueing a caller that can give up leaves an abandoned
+    // waiter that is woken later and runs a full graph capture nobody awaits,
+    // holding a slot the UI and activation paths need.
+    process.env.SCAN_SNAPSHOT_MAX_CONCURRENCY = '1'
+    let release!: () => void
+    const held = new Promise<void>(r => { release = r })
+    const holder = withSnapshotSlot(() => held)
+    await Promise.resolve()
+
+    const ran = vi.fn()
+    expect(await tryWithSnapshotSlot(async () => ran())).toEqual({ acquired: false })
+    expect(ran).not.toHaveBeenCalled()
+
+    release()
+    await holder
+  })
+
+  test('a refusal does not consume or leak a slot', async () => {
+    process.env.SCAN_SNAPSHOT_MAX_CONCURRENCY = '1'
+    let release!: () => void
+    const held = new Promise<void>(r => { release = r })
+    const holder = withSnapshotSlot(() => held)
+    await Promise.resolve()
+    await tryWithSnapshotSlot(async () => 'never')
+    release()
+    await holder
+
+    expect(await tryWithSnapshotSlot(async () => 'ok')).toEqual({ acquired: true, value: 'ok' })
+  })
+
+  test('releases the slot when the body throws', async () => {
+    process.env.SCAN_SNAPSHOT_MAX_CONCURRENCY = '1'
+    await expect(tryWithSnapshotSlot(async () => { throw new Error('boom') })).rejects.toThrow('boom')
+    expect(await tryWithSnapshotSlot(async () => 'ok')).toEqual({ acquired: true, value: 'ok' })
+  })
+
+  test('it does not starve a blocking waiter that is already queued', async () => {
+    // The blocking variant stays the right tool for the UI, so releasing a
+    // try-slot has to hand off to anyone waiting, exactly as withSnapshotSlot does.
+    process.env.SCAN_SNAPSHOT_MAX_CONCURRENCY = '1'
+    let release!: () => void
+    const held = new Promise<void>(r => { release = r })
+    const holder = withSnapshotSlot(() => held)
+    await Promise.resolve()
+
+    const waiterRan = vi.fn()
+    const waiter = withSnapshotSlot(async () => waiterRan())
+    release()
+    await holder
+    await waiter
+    expect(waiterRan).toHaveBeenCalledOnce()
   })
 })

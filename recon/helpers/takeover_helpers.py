@@ -5,7 +5,7 @@ Helpers for the layered subdomain takeover module.
 
 Layers:
     1. Subjack  (DNS-first, primary, Apache-2.0 Go binary installed in container)
-    2. Nuclei   (fingerprint-based, reuses projectdiscovery/nuclei:latest)
+    2. Nuclei   (fingerprint-based, reuses the pinned projectdiscovery/nuclei image)
        with template flags -t http/takeovers/ -t dns/
 
 Scoring rules: see score_finding().
@@ -14,6 +14,7 @@ Scoring rules: see score_finding().
 from __future__ import annotations
 
 import hashlib
+import re
 from functools import lru_cache
 from typing import Iterable, List, Optional
 
@@ -56,6 +57,8 @@ PROVIDER_FROM_SIGNAL: dict[str, str] = {
     "tilda": "tilda",
     "statuspage": "statuspage",
     "campaignmonitor": "campaignmonitor",
+    "uptimerobot": "uptimerobot",
+    "mailgun": "mailgun",
     # Subjack internal service strings (emitted in Result.service for non-CNAME checks)
     "ns delegation takeover": "ns-delegation",
     "ns takeover": "ns-delegation",
@@ -83,6 +86,7 @@ PROVIDER_FROM_SIGNAL: dict[str, str] = {
     ".github.io": "github-pages",
     ".herokuapp.com": "heroku",
     ".herokussl.com": "heroku",
+    ".herokudns.com": "heroku",
     ".s3.amazonaws.com": "aws-s3",
     ".s3-website": "aws-s3",
     ".cloudfront.net": "aws-cloudfront",
@@ -102,6 +106,7 @@ PROVIDER_FROM_SIGNAL: dict[str, str] = {
     ".netlify.com": "netlify",
     ".vercel.app": "vercel",
     ".pantheonsite.io": "pantheon",
+    ".pantheon.io": "pantheon",
     ".webflow.io": "webflow",
     ".tumblr.com": "tumblr",
     ".statuspage.io": "statuspage",
@@ -110,7 +115,51 @@ PROVIDER_FROM_SIGNAL: dict[str, str] = {
     ".helpscoutdocs.com": "helpscout",
     ".intercom.help": "intercom",
     ".bitbucket.io": "bitbucket",
+    ".stats.uptimerobot.com": "uptimerobot",
+    ".mailgun.org": "mailgun",
+    # Providers the problem-page catalog (page_signals.py) names by their
+    # deleted-service page: the verdict needs the CNAME to point to them.
+    ".uberflip.com": "uberflip",
+    ".animaapp.io": "anima",
+    ".canny.io": "canny",
+    ".hatenablog.com": "hatenablog",
+    ".hatenadiary.com": "hatenablog",
+    ".wixdns.net": "wix",
+    ".framer.app": "framer",
+    ".framer.website": "framer",
+    ".pingdom.com": "pingdom",
+    ".tilda.ws": "tilda",
+    ".akamaiedge.net": "akamai",
+    ".edgekey.net": "akamai",
+    ".edgesuite.net": "akamai",
+    ".akamaized.net": "akamai",
+    ".akamaihd.net": "akamai",
+    ".akamai.net": "akamai",
+    ".azurefd.net": "azure-front-door",
+    ".azureedge.net": "azure-cdn",
 }
+
+
+#: Provider values that name no service: the normalizers' fallbacks, and the
+#: generic Nuclei DNS detections above, whose template id says what they
+#: detect (a CNAME to a dead name, a CNAME to some SaaS), not whose CNAME it
+#: is. The CNAME and certificate checks give these the provider they observe
+#: and never count them as disagreeing with it.
+PLACEHOLDER_PROVIDERS: frozenset[str] = frozenset({
+    "", "unknown", "none", "dangling-cname", "dns-saas",
+})
+
+
+def is_placeholder_provider(provider: Optional[str]) -> bool:
+    return (provider or "").strip().lower() in PLACEHOLDER_PROVIDERS
+
+
+def same_provider_family(a: Optional[str], b: Optional[str]) -> bool:
+    """`azure` (a generic nuclei template) and `azure-app-service` (the CNAME)
+    are one provider; `aws-s3` and `aws-cloudfront` are not."""
+    a, b = (a or "").lower(), (b or "").lower()
+    return bool(a) and bool(b) and (a == b or a.startswith(b + "-") or b.startswith(a + "-"))
+
 
 # Providers where a claim is a single-step registration (name-based namespace,
 # no verification challenge). A confirmed match on these is auto-exploitable
@@ -131,11 +180,19 @@ AUTO_EXPLOITABLE_PROVIDERS: frozenset[str] = frozenset({
 })
 
 
+#: Every S3 endpoint form: bucket.s3.amazonaws.com, the regional
+#: bucket.s3.eu-west-1.amazonaws.com and bucket.s3-eu-west-1.amazonaws.com, the
+#: website and dual-stack ones.
+_S3_CNAME = re.compile(r"(?:^|\.)s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$")
+
+
 def provider_from_cname(cname: Optional[str]) -> Optional[str]:
     """Map a CNAME target hostname to a canonical provider slug, or None."""
     if not cname:
         return None
     lowered = cname.lower().rstrip(".")
+    if _S3_CNAME.search(lowered):
+        return "aws-s3"
     # Check longest CNAME patterns first
     best_match: tuple[int, Optional[str]] = (0, None)
     for signal, provider in PROVIDER_FROM_SIGNAL.items():
@@ -143,6 +200,55 @@ def provider_from_cname(cname: Optional[str]) -> Optional[str]:
             if len(signal) > best_match[0]:
                 best_match = (len(signal), provider)
     return best_match[1]
+
+
+# Issuer-string fragments naming who signed a certificate. That is not the edge
+# serving the host: Google Trust Services also signs Cloudflare's certificates,
+# Amazon (ACM) and Cloudflare sign their customers' own names. So the issuer is
+# recorded (cert_provider) but never names a finding's provider and never
+# disagrees with one; only a SAN on the edge's own domain does (provider_from_sans).
+_ISSUER_PROVIDER_MARKERS: dict[str, str] = {
+    "cloudflare": "cloudflare",
+    # ACM signs for every AWS service and for customers' own names: the
+    # issuer names the AWS family, never S3.
+    "amazon": "aws",
+    "google trust services": "google",
+    "github": "github-pages",
+    "fastly": "fastly",
+    "heroku": "heroku",
+    "shopify": "shopify",
+    "zendesk": "zendesk",
+    "netlify": "netlify",
+}
+
+
+def provider_from_sans(sans: Optional[list]) -> Optional[str]:
+    """The provider whose own edge domain a certificate names in a SAN (a
+    provider's default certificate does), by the suffix table
+    provider_from_cname uses. Works with NO CNAME. A slug or None."""
+    for san in sans or []:
+        if not isinstance(san, str):
+            continue
+        prov = provider_from_cname(san)
+        if prov:
+            return prov
+    return None
+
+
+def provider_from_cert(issuer: Optional[str], sans: Optional[list]) -> Optional[str]:
+    """What a certificate names: the edge from a SAN (provider_from_sans),
+    else who signed it, from issuer-string markers. Only the SAN half may name
+    or contradict a finding's provider; see _ISSUER_PROVIDER_MARKERS.
+    Returns a canonical provider slug or None.
+    """
+    prov = provider_from_sans(sans)
+    if prov:
+        return prov
+    lowered = (issuer or "").lower()
+    for marker, provider in _ISSUER_PROVIDER_MARKERS.items():
+        if marker in lowered:
+            return provider
+    return None
 
 
 # =============================================================================
@@ -671,6 +777,21 @@ def score_finding(
         -40  ai_waf_likely (the AI classifier identified the response as a
              WAF block page disguised as a third-party SaaS unclaimed page —
              strong signal of a fingerprint collision)
+        -25  cert_provider_mismatch (a cert SAN on a provider's edge domain
+             disagrees with the finding's provider — independent fingerprint
+             evidence, no CNAME needed; the issuer alone never sets it)
+        -35  cert_name_match AND cert clean (not expired/self_signed/mismatched):
+             a valid cert naming THIS host proves the SaaS edge serves the legit
+             customer. Stronger than the DNS-only cname_alive -30, and unlike it
+             this ALSO applies to AUTO_EXPLOITABLE_PROVIDERS (they wildcard-
+             resolve and defeat the DNS check by design)
+        +20  cert_provider_default (the edge presents its own default/unclaimed
+             cert rather than the customer's — positive evidence of a claim)
+        +10  cert_absent (the 443 TLS handshake fails entirely — consistent with
+             a dangling target)
+        -30  host_answers_2xx and the CNAME target is not NXDOMAIN: the host
+             served a normal 2xx page, while an unclaimed resource answers with
+             the provider's error page. Applies to every provider
 
     verdict:
         confirmed      if score >= threshold + 10
@@ -711,6 +832,21 @@ def score_finding(
         score -= 30
     if finding.get("ai_waf_likely"):
         score -= 40
+
+    # Certificate-derived signals (Phase 3). Independent of DNS/CNAME.
+    if finding.get("cert_provider_mismatch"):
+        score -= 25
+    cert_clean = not (finding.get("cert_expired") or finding.get("cert_self_signed")
+                      or finding.get("cert_mismatched"))
+    if finding.get("cert_name_match") and cert_clean:
+        # Applies even to auto-exploitable providers, unlike cname_alive.
+        score -= 35
+    if finding.get("cert_provider_default"):
+        score += 20
+    if finding.get("cert_absent"):
+        score += 10
+    if finding.get("host_answers_2xx") and not finding.get("cname_nxdomain"):
+        score -= 30
 
     score = max(0, min(100, score))
 

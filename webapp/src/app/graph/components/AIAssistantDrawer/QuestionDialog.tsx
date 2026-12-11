@@ -4,8 +4,7 @@ import React from 'react'
 import { HelpCircle } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
-import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism'
+import { CodeHighlighter } from './CodeHighlighter'
 import type { QuestionRequestPayload } from '@/lib/websocket-types'
 import styles from './AIAssistantDrawer.module.css'
 
@@ -15,6 +14,8 @@ interface QuestionDialogProps {
   answerText: string
   selectedOptions: string[]
   isLoading: boolean
+  /** False while the socket is down: an answer then could not reach the agent. */
+  isConnected?: boolean
   setAnswerText: (v: string) => void
   setSelectedOptions: (v: string[]) => void
   handleAnswer: () => void
@@ -26,6 +27,7 @@ export function QuestionDialog({
   answerText,
   selectedOptions,
   isLoading,
+  isConnected = true,
   setAnswerText,
   setSelectedOptions,
   handleAnswer,
@@ -43,19 +45,13 @@ export function QuestionDialog({
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
-              code({ className, children, ...props }: any) {
+              code({ className, children, ...props }) {
                 const match = /language-(\w+)/.exec(className || '')
                 const language = match ? match[1] : ''
                 const isInline = !className
 
                 return !isInline && language ? (
-                  <SyntaxHighlighter
-                    style={vscDarkPlus as any}
-                    language={language}
-                    PreTag="div"
-                  >
-                    {String(children).replace(/\n$/, '')}
-                  </SyntaxHighlighter>
+                  <CodeHighlighter language={language} code={String(children).replace(/\n$/, '')} />
                 ) : (
                   <code className={className} {...props}>
                     {children}
@@ -123,11 +119,16 @@ export function QuestionDialog({
           </div>
         )}
       </div>
+      {!isConnected && (
+        <p className={styles.decisionNotConnected} role="status">
+          Not connected to the agent: your answer cannot be sent until the connection is back.
+        </p>
+      )}
       <div className={styles.questionActions}>
         <button
           className={`${styles.answerButton} ${styles.answerButtonSubmit}`}
           onClick={handleAnswer}
-          disabled={isLoading || (questionRequest.format === 'text' ? !answerText.trim() : selectedOptions.length === 0)}
+          disabled={isLoading || !isConnected || (questionRequest.format === 'text' ? !answerText.trim() : selectedOptions.length === 0)}
         >
           Submit Answer
         </button>

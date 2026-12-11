@@ -1,14 +1,17 @@
 'use client'
 
-import React, { useMemo } from 'react'
+import React from 'react'
 import { Bot, Wifi, WifiOff, Loader2, AlertTriangle, Eye, EyeOff, History, Plus, Download, FolderOpen } from 'lucide-react'
 import { ConnectionStatus } from '@/lib/websocket-types'
 import { useTheme } from '@/hooks/useTheme'
 import { Tooltip } from '@/components/ui/Tooltip/Tooltip'
-import { ConversationHistory } from './ConversationHistory'
+import { ConversationHistory, type ConversationSharingControls } from './ConversationHistory'
 import { formatTokenCount } from '@/lib/formatTokens'
+import { describeWsClose } from '@/hooks/agentWsClose'
 import type { Conversation } from '@/hooks/useConversations'
+import type { AgentVulnerabilityMode } from '@/lib/agentVulnerabilities/types'
 import type { ChatItem } from './types'
+import type { TokenTotals } from './hooks/useChatState'
 import styles from './AIAssistantDrawer.module.css'
 
 interface DrawerHeaderProps {
@@ -23,14 +26,44 @@ interface DrawerHeaderProps {
   setShowHistory: (v: boolean) => void
   handleNewChat: () => void
   handleDownloadMarkdown: () => void | Promise<void>
-  chatItems: ChatItem[]
+  chatItems: readonly ChatItem[]
+  /** The session's tokens (useChatState), which a total over chatItems alone would lose past the cap. */
+  tokenTotals: TokenTotals
   onClose: () => void
   onOpenFileSystem?: () => void
   conversations: Conversation[]
   conversationsLoading?: boolean
   handleSelectConversation: (conv: Conversation) => void
-  handleDeleteConversation: (id: string) => void
+  handleDeleteConversation: (id: string, mode: AgentVulnerabilityMode) => void | Promise<void>
   handleHistoryNewChat: () => void
+  /** Why the socket is not connected (the hook's error). */
+  connectionError?: string | null
+  /** The last close the agent sent, kept while reconnecting. */
+  lastClose?: { code: number; reason: string } | null
+  /** The URL dialed, without its query. */
+  socketUrl?: string | null
+  /** The agent service's own health answer, asked once the socket has failed. */
+  agentHealthError?: string | null
+  /** The session list could not be loaded. */
+  conversationsError?: string | null
+  /** Conversation sharing in the history (step 5.8); absent without write sharing in force. */
+  historySharing?: ConversationSharingControls | null
+}
+
+/** The lines under the status that say why the drawer is not connected. */
+export function connectionDetailLines({
+  status, connectionError, lastClose, socketUrl, agentHealthError,
+}: Pick<DrawerHeaderProps, 'status' | 'connectionError' | 'lastClose' | 'socketUrl' | 'agentHealthError'>): string[] {
+  const where = socketUrl ? ` · ${socketUrl}` : ''
+  if (status === ConnectionStatus.FAILED) {
+    const lines = [connectionError || (lastClose ? `Last ${describeWsClose(lastClose.code, lastClose.reason)}${where}` : `Could not connect${where}`)]
+    if (agentHealthError) lines.push(`Agent service: ${agentHealthError}`)
+    return lines
+  }
+  if (status === ConnectionStatus.RECONNECTING && lastClose) {
+    return [`Last ${describeWsClose(lastClose.code, lastClose.reason)}${where}`]
+  }
+  return []
 }
 
 export function DrawerHeader({
@@ -46,6 +79,7 @@ export function DrawerHeader({
   handleNewChat,
   handleDownloadMarkdown,
   chatItems,
+  tokenTotals,
   onClose,
   onOpenFileSystem,
   conversations,
@@ -53,8 +87,15 @@ export function DrawerHeader({
   handleSelectConversation,
   handleDeleteConversation,
   handleHistoryNewChat,
+  connectionError,
+  lastClose,
+  socketUrl,
+  agentHealthError,
+  conversationsError,
+  historySharing,
 }: DrawerHeaderProps) {
   const { isLight } = useTheme()
+  const detailLines = connectionDetailLines({ status, connectionError, lastClose, socketUrl, agentHealthError })
 
   // The header is a dark strip in dark mode and a light strip in light mode, so
   // the status color needs to shift: bright emerald/red read on the dark header,
@@ -85,26 +126,7 @@ export function DrawerHeader({
     }
   }
 
-  // Sum LLM tokens across every root think + every fireteam member. Root
-  // ThinkingItems carry per-turn deltas; fireteam members track cumulative
-  // totals on the panel. Summing both gives the session-wide total.
-  const { totalInput, totalOutput } = useMemo(() => {
-    let inTot = 0
-    let outTot = 0
-    for (const item of chatItems) {
-      if (!('type' in item)) continue
-      if (item.type === 'thinking') {
-        inTot += item.input_tokens ?? 0
-        outTot += item.output_tokens ?? 0
-      } else if (item.type === 'fireteam') {
-        for (const m of item.members) {
-          inTot += m.input_tokens_used ?? 0
-          outTot += m.output_tokens_used ?? 0
-        }
-      }
-    }
-    return { totalInput: inTot, totalOutput: outTot }
-  }, [chatItems])
+  const { input: totalInput, output: totalOutput } = tokenTotals
   const hasTokenTotal = totalInput > 0 || totalOutput > 0
 
   return (
@@ -140,6 +162,18 @@ export function DrawerHeader({
                 </Tooltip>
               )}
             </div>
+            {detailLines.length > 0 && (
+              <div role="status" aria-label="Agent connection detail">
+                {detailLines.map((line, i) => (
+                  <div
+                    key={i}
+                    className={`${styles.connectionDetail} ${status === ConnectionStatus.RECONNECTING ? styles.connectionDetailMuted : ''}`}
+                  >
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
         <div className={styles.headerActions}>
@@ -207,6 +241,8 @@ export function DrawerHeader({
           onSelect={handleSelectConversation}
           onDelete={handleDeleteConversation}
           onNewChat={handleHistoryNewChat}
+          error={conversationsError}
+          sharing={historySharing}
         />
       )}
     </>

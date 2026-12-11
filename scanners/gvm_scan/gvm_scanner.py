@@ -934,6 +934,15 @@ class GVMScanner:
             print(f"    [+] Deleted task {task_id}")
         except Exception as e:
             print(f"    [!] Failed to delete task {task_id}: {e}")
+
+    def stop_task(self, task_id: str):
+        """Ask gvmd to stop a running task. Never raises: it runs on the way out
+        of an interrupt, which an error here must not replace."""
+        try:
+            self.gmp.stop_task(task_id)
+            print(f"    [+] Stopped task {task_id}")
+        except Exception as e:
+            print(f"    [!] Failed to stop task {task_id}: {e}")
     
     def scan_targets(
         self,
@@ -997,7 +1006,15 @@ class GVMScanner:
                     "error": "No report generated",
                     "vulnerabilities": []
                 }
-                
+
+        except KeyboardInterrupt:
+            # Ending this process does not end the OpenVAS scan it started:
+            # left running, gvmd keeps scanning the target for hours with
+            # nobody left to read the report.
+            if task_id:
+                self.stop_task(task_id)
+            raise
+
         except Exception as e:
             print(f"    [!] Scan failed: {e}")
             return {
@@ -1032,16 +1049,26 @@ def extract_targets_from_recon(recon_data: Dict) -> Tuple[Set[str], Set[str]]:
     """
     ips = set()
     hostnames = set()
-    
+
+    # IP mode scans the listed addresses only (D-15). Its dns.subdomains holds
+    # the dashed labels and PTR names, and a PTR name's forward answer need not
+    # be a target at all (B-26). run_ip_recon always writes expanded_ips, so a
+    # file that declares none scans nothing rather than the DNS answers.
+    metadata = recon_data.get("metadata", {}) or {}
+    if metadata.get("ip_mode"):
+        return {str(ip) for ip in metadata.get("expanded_ips") or [] if ip}, hostnames
+
     dns_data = recon_data.get("dns", {})
     if not dns_data:
         return ips, hostnames
-    
-    # Root domain - only include if it has DNS records (respects SUBDOMAIN_LIST filtering)
-    domain = recon_data.get("metadata", {}).get("root_domain", "") or recon_data.get("domain", "")
+
+    # Root domain - only when it is a target and has DNS records. A recon file
+    # written before scope_mode keeps the old default (the root is in).
+    domain = metadata.get("root_domain", "") or recon_data.get("domain", "")
     domain_dns = dns_data.get("domain", {})
-    
-    if domain and domain_dns and domain_dns.get("has_records"):
+    include_root = metadata.get("include_root_domain", "scope_mode" not in metadata)
+
+    if domain and include_root and domain_dns and domain_dns.get("has_records"):
         # Root domain was resolved (included in scan via "." in SUBDOMAIN_LIST or full discovery)
         hostnames.add(domain)
         domain_ips = domain_dns.get("ips", {})
@@ -1108,11 +1135,32 @@ def save_vuln_results(
     output_dir.mkdir(parents=True, exist_ok=True)
     output_file = output_dir / f"gvm_{project_id}.json"
 
-    with open(output_file, 'w') as f:
-        json.dump(results, f, indent=2)
+    write_json_atomic(output_file, results)
 
     print(f"[+] Results saved to: {output_file}")
     return output_file
+
+
+def write_json_atomic(path: Path, data) -> None:
+    """Replace `path` with `data` as JSON in one step.
+
+    A stop can land mid-write (the SIGTERM handler raises, or SIGKILL after the
+    grace period), and an open('w') + dump cut there leaves a truncated file:
+    the previous save is gone and the orchestrator's stop backstop cannot parse
+    what is left. The temp file sits in the same directory so the rename never
+    crosses a filesystem, and open() gives it the mode the file always had.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def update_graph_from_gvm_results(

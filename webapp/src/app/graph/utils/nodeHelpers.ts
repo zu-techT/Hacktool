@@ -64,12 +64,14 @@ const getEndpointUrl = (props: Record<string, unknown>, name: string): string | 
 
 /**
  * Build a browser-openable URL for a node, or null if it's not web-addressable.
- * Prefers an explicit `url`/`endpoint`/`href` property, then handles Endpoint
- * nodes (baseurl + path), then derives one from the node type + name.
+ * Prefers the full link recon kept with its secret in it (`unmasked_url`: a
+ * leaked reset link, a URL that carried a key) so a click opens what was
+ * found, then an explicit `url`/`endpoint`/`href` property, then handles
+ * Endpoint nodes (baseurl + path), then derives one from the node type + name.
  */
 export const getNodeUrl = (node: GraphNode): string | null => {
   const props = node.properties || {}
-  const candidates = [props.url, props.endpoint, props.href]
+  const candidates = [props.unmasked_url, props.url, props.endpoint, props.href]
   for (const c of candidates) {
     if (isHttpUrl(c)) return c
   }
@@ -83,6 +85,10 @@ export const getNodeUrl = (node: GraphNode): string | null => {
 export const getNodeSeverity = (node: GraphNode): string => {
   return (node.properties?.severity as string)?.toLowerCase() || 'unknown'
 }
+
+/** A Vulnerability the RedAmon agent recorded itself (`source: "agent"`): drawn with the agent ring. */
+export const isAgentFindingNode = (node: GraphNode): boolean =>
+  node.type === 'Vulnerability' && !node.isCluster && node.properties?.source === 'agent'
 
 /**
  * Check if a ChainFinding node represents a goal/outcome (exploit success, access gained, etc.)

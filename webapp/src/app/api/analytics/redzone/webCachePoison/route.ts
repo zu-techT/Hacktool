@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { reportCountable } from '@/lib/triage/reportable'
+import { internalError } from '@/lib/routeErrors'
 
 function toNum(val: unknown): number | null {
   if (val == null) return null
@@ -15,8 +17,8 @@ function toNum(val: unknown): number | null {
 // linked to the affected Endpoint and/or BaseURL.
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -25,13 +27,14 @@ export async function GET(request: NextRequest) {
   try {
     const result = await session.run(
       `MATCH (v:Vulnerability {project_id: $pid, source: 'cache_poisoning'})
-       WHERE ${notMuted('v')}
+       WHERE ${notMuted('v')} AND ${reportCountable('v')}
        OPTIONAL MATCH (e:Endpoint)-[:HAS_VULNERABILITY]->(v)
        OPTIONAL MATCH (bu:BaseURL)-[:HAS_VULNERABILITY]->(v)
        WITH v,
             head([x IN collect(DISTINCT coalesce(e.full_url, e.url)) WHERE x IS NOT NULL]) AS epUrl,
             head([x IN collect(DISTINCT bu.url) WHERE x IS NOT NULL]) AS buUrl
-       RETURN coalesce(epUrl, v.matched_at, v.endpoint, buUrl) AS endpointUrl,
+       RETURN toString(id(v))             AS nodeId,
+              coalesce(epUrl, v.matched_at, v.endpoint, buUrl) AS endpointUrl,
               buUrl                       AS baseUrl,
               v.cache_header              AS cacheHeader,
               v.cache_param               AS cacheParam,
@@ -55,6 +58,7 @@ export async function GET(request: NextRequest) {
     )
 
     const rows = result.records.map(r => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       endpointUrl: r.get('endpointUrl') as string | null,
       baseUrl: r.get('baseUrl') as string | null,
       cacheHeader: r.get('cacheHeader') as string | null,
@@ -83,11 +87,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ rows, meta: { totalRows: rows.length, tiers } })
   } catch (error) {
-    console.error('Red-zone webCachePoison error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Query failed', { log: 'Red-zone webCachePoison error' })
   } finally {
     await session.close()
   }

@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 
@@ -61,10 +61,14 @@ from recon.helpers.resource_enum import (
     run_kiterunner_discovery,
     merge_kiterunner_into_by_base_url,
     detect_kiterunner_methods,
+    # OpenAPI helpers
+    build_openapi_inventory,
+    merge_openapi_into_by_base_url,
     # Katana helpers
     run_katana_crawler,
     pull_katana_docker_image,
     # Hakrawler helpers
+    hakrawler_job_budget,
     run_hakrawler_crawler,
     pull_hakrawler_docker_image,
     merge_hakrawler_into_by_base_url,
@@ -77,6 +81,7 @@ from recon.helpers.resource_enum import (
     run_ffuf_discovery,
     pull_ffuf_binary_check,
     merge_ffuf_into_by_base_url,
+    select_base_paths,
     # ZAP Ajax Spider helpers
     pull_zap_ajax_docker_image,
     run_zap_ajax_spider,
@@ -100,6 +105,7 @@ from recon.helpers.resource_enum import (
 # Import via the module (not the names) so monkey-patched catalogues in tests
 # are picked up at call time.
 from recon.helpers import ai_signal_catalog as _ai_catalog
+from recon.helpers.archive_leaks import report_archive_leaks
 
 
 def _build_parent_ai_map(recon_data: dict) -> dict[str, bool]:
@@ -163,8 +169,6 @@ def _annotate_ai_endpoint_classifier(
     path_on = settings.get("RESOURCE_ENUM_AI_PATH_CLASSIFIER_ENABLED", True)
     rag_on = settings.get("RESOURCE_ENUM_AI_RAG_PATH_FLAG_ENABLED", True)
     param_on = settings.get("RESOURCE_ENUM_AI_PARAM_INJECTABLE_FLAG_ENABLED", True)
-    # ai_tool_arg_path resolver is a Phase-15 stub — toggle exists for
-    # forward compatibility but no resolution happens until that lap.
 
     parent_ai_map = _build_parent_ai_map(recon_data)
 
@@ -216,6 +220,83 @@ def _annotate_ai_endpoint_classifier(
 # Main Function
 # =============================================================================
 
+# The cheapest request each archive answers, for the preflight below.
+_ARCHIVE_PROBES = {
+    "wayback": "https://web.archive.org/cdx/search/cdx?url={domain}&limit=1",
+    "commoncrawl": "https://index.commoncrawl.org/collinfo.json",
+}
+
+# The breakers that say a GAU provider is paused: its own archive's, or the
+# OSINT enricher's for the same service.
+_GAU_PROVIDER_BREAKERS = {
+    "wayback": ("wayback",),
+    "commoncrawl": ("commoncrawl",),
+    "otx": ("otx", "otx:url_list"),
+    "urlscan": ("urlscan", "urlscan:search"),
+}
+
+
+def _archive_preflight(domain: str, archives) -> None:
+    """HEAD each archive GAU or ParamSpider is about to use: two tries, 10s each.
+
+    One hung archive used to stall every domain for its full per-domain
+    timeout. Both tries failing pauses the archive's breaker (non-fatal), so
+    no tool spends time on it; a later batch group re-checks it once the
+    cooldown has passed. Only the root domain GAU would send anyway is sent.
+    Never raises.
+    """
+    import requests
+    from recon.helpers import circuit_breaker as cb
+    for archive in archives:
+        url = _ARCHIVE_PROBES.get(archive)
+        if not url:
+            continue
+        breaker = cb.get_breaker(archive, label="Archive", threshold=cb.INTERNAL_THRESHOLD)
+        if not breaker.allow():
+            continue
+        alive = False
+        for _ in range(2):
+            try:
+                resp = requests.head(url.format(domain=quote(domain, safe="")), timeout=10,
+                                     allow_redirects=True)
+            except Exception:  # noqa: BLE001 - a failed try, never a failed scan
+                continue
+            status = cb.status_of(resp)
+            if status is not None and status < 500:
+                alive = True
+                break
+        if alive:
+            breaker.record(cb.Outcome.OK)
+        else:
+            breaker.force_open("archive unreachable (preflight)")
+
+
+def _gau_provider_paused(provider: str) -> bool:
+    from recon.helpers import circuit_breaker as cb
+    return any(cb.is_open(key) for key in _GAU_PROVIDER_BREAKERS.get(provider, ()))
+
+
+def _note_jsluice_feed_cut(feed_cut, crawl_urls, crawled_seeds) -> None:
+    """Keep jsluice's previous findings when the crawl that feeds it fell short.
+
+    jsluice only reads JS files the crawlers found, so a crawler that failed, or
+    a crawl that came back empty from its seeds, means its secrets were not
+    re-checked; without this the prune deletes them as if they were gone. A
+    crawl that found URLs but no JS is not a cut, and neither is a run with every
+    crawler switched off (`crawled_seeds` empty): that is the operator's choice.
+    """
+    if feed_cut:
+        reason = f"crawl incomplete ({', '.join(sorted(set(feed_cut)))})"
+    elif not crawl_urls and crawled_seeds:
+        reason = f"crawl returned no URLs from {len(crawled_seeds)} seed(s)"
+    else:
+        return
+    print(f"[!][jsluice] {reason}: keeping its previous findings out of the prune")
+    from recon.helpers import circuit_breaker as cb
+    cb.note_degraded("resource_enum", sources=("jsluice",),
+                     reason=f"{reason}, JS secrets not re-checked")
+
+
 def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, settings: dict = None) -> dict:
     """
     Run resource enumeration to discover and classify all endpoints.
@@ -243,10 +324,20 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     if settings is None:
         settings = {}
 
+    # Empty-result reports belong to the run that drains them. A previous run in
+    # this process (another domain group) that raised before its drain must not
+    # have its tool failures charged to this one.
+    from recon.helpers.resource_enum import tool_health as _tool_health
+    _tool_health.drain()
+
     effective_settings_display = dict(settings)
     if "ZAP_AJAX_SPIDER_CUSTOM_HEADERS" in effective_settings_display:
         header_count = len(effective_settings_display.get("ZAP_AJAX_SPIDER_CUSTOM_HEADERS") or [])
         effective_settings_display["ZAP_AJAX_SPIDER_CUSTOM_HEADERS"] = f"<{header_count} header(s), redacted>"
+    if "OPENAPI_SOURCES" in effective_settings_display:
+        # A document URL can carry a token in its query.
+        source_count = len(effective_settings_display.get("OPENAPI_SOURCES") or [])
+        effective_settings_display["OPENAPI_SOURCES"] = f"<{source_count} source(s), redacted>"
 
     from recon.helpers import print_effective_settings
     print_effective_settings(
@@ -288,6 +379,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             ("FFUF_AUTO_CALIBRATE", "FFuf"),
             ("FFUF_FOLLOW_REDIRECTS", "FFuf"),
             ("FFUF_SMART_FUZZ", "FFuf"),
+            ("FFUF_SMART_FUZZ_MAX_BASE_PATHS", "FFuf"),
             ("FFUF_WORDLIST", "FFuf"),
             ("FFUF_CUSTOM_HEADERS", "FFuf"),
             ("ZAP_AJAX_SPIDER_ENABLED", "ZAP Ajax Spider"),
@@ -307,6 +399,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             ("ZAP_AJAX_SPIDER_SCOPE_CHECK", "ZAP Ajax Spider"),
             ("ZAP_AJAX_SPIDER_MAX_URLS", "ZAP Ajax Spider"),
             ("ZAP_AJAX_SPIDER_PARALLELISM", "ZAP Ajax Spider"),
+            ("ZAP_AJAX_SPIDER_MAX_SEEDS", "ZAP Ajax Spider"),
             ("ZAP_AJAX_SPIDER_CUSTOM_HEADERS", "ZAP Ajax Spider"),
             ("ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS", "ZAP Ajax Spider"),
             ("KITERUNNER_ENABLED", "Kiterunner"),
@@ -334,13 +427,19 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             ("ARJUN_MAX_ENDPOINTS", "Arjun"),
             ("ARJUN_DISABLE_REDIRECTS", "Arjun"),
             ("ARJUN_CUSTOM_HEADERS", "Arjun"),
+            ("OPENAPI_ENABLED", "OpenAPI"),
+            ("OPENAPI_AUTO_DISCOVER", "OpenAPI"),
+            ("OPENAPI_SOURCES", "OpenAPI"),
+            ("OPENAPI_DISCOVERY_PATHS", "OpenAPI"),
+            ("OPENAPI_TIMEOUT", "OpenAPI"),
+            ("OPENAPI_MAX_DOCUMENTS", "OpenAPI"),
         ],
     )
 
     # Extract settings from passed dict
     # Katana settings
     KATANA_ENABLED = settings.get('KATANA_ENABLED', True)
-    KATANA_DOCKER_IMAGE = settings.get('KATANA_DOCKER_IMAGE', 'projectdiscovery/katana:latest')
+    KATANA_DOCKER_IMAGE = settings.get('KATANA_DOCKER_IMAGE', 'projectdiscovery/katana@sha256:5ef26e3fe506130acd818f098e63c4b295b399af501df29a9509d5c872b5e456')
     KATANA_DEPTH = settings.get('KATANA_DEPTH', 2)
     KATANA_MAX_URLS = settings.get('KATANA_MAX_URLS', 300)
     KATANA_RATE_LIMIT = settings.get('KATANA_RATE_LIMIT', 50)
@@ -354,7 +453,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
 
     # Hakrawler settings
     HAKRAWLER_ENABLED = settings.get('HAKRAWLER_ENABLED', False)
-    HAKRAWLER_DOCKER_IMAGE = settings.get('HAKRAWLER_DOCKER_IMAGE', 'jauderho/hakrawler:latest')
+    HAKRAWLER_DOCKER_IMAGE = settings.get('HAKRAWLER_DOCKER_IMAGE', 'jauderho/hakrawler@sha256:689655aad1fb324f8de25b1ff3204f937d548b926ed8ee379ad0da16626e9655')
     HAKRAWLER_DEPTH = settings.get('HAKRAWLER_DEPTH', 2)
     HAKRAWLER_THREADS = settings.get('HAKRAWLER_THREADS', 5)
     HAKRAWLER_TIMEOUT = settings.get('HAKRAWLER_TIMEOUT', 30)
@@ -373,7 +472,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     JSLUICE_CONCURRENCY = settings.get('JSLUICE_CONCURRENCY', 5)
     JSLUICE_PARALLELISM = settings.get('JSLUICE_PARALLELISM', 3)
     JSLUICE_VERIFY_URLS = settings.get('JSLUICE_VERIFY_URLS', True)
-    JSLUICE_VERIFY_DOCKER_IMAGE = settings.get('JSLUICE_VERIFY_DOCKER_IMAGE', 'projectdiscovery/httpx:latest')
+    JSLUICE_VERIFY_DOCKER_IMAGE = settings.get('JSLUICE_VERIFY_DOCKER_IMAGE', 'projectdiscovery/httpx@sha256:f8275a7c6aaec187249df9eaf4ad9196f4677adfc6a51a47b4aaa1d4db4f8ffc')
     JSLUICE_VERIFY_TIMEOUT = settings.get('JSLUICE_VERIFY_TIMEOUT', 5)
     JSLUICE_VERIFY_RATE_LIMIT = settings.get('JSLUICE_VERIFY_RATE_LIMIT', 50)
     JSLUICE_VERIFY_THREADS = settings.get('JSLUICE_VERIFY_THREADS', 50)
@@ -403,13 +502,15 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     FFUF_FOLLOW_REDIRECTS = settings.get('FFUF_FOLLOW_REDIRECTS', False)
     FFUF_CUSTOM_HEADERS = settings.get('FFUF_CUSTOM_HEADERS', [])
     FFUF_SMART_FUZZ = settings.get('FFUF_SMART_FUZZ', True)
+    FFUF_SMART_FUZZ_MAX_BASE_PATHS = settings.get('FFUF_SMART_FUZZ_MAX_BASE_PATHS', 20)
     FFUF_PARALLELISM = settings.get('FFUF_PARALLELISM', 20)
     FFUF_AI_EXTENSIONS = settings.get('FFUF_AI_EXTENSIONS', False)
+    FFUF_AI_USE_JEV = settings.get('FFUF_AI_USE_JEV', False)
     AI_PIPELINE_MODEL = settings.get('AI_PIPELINE_MODEL', 'claude-opus-4-6')
 
     # ZAP Ajax Spider settings
     ZAP_AJAX_SPIDER_ENABLED = settings.get('ZAP_AJAX_SPIDER_ENABLED', False)
-    ZAP_AJAX_SPIDER_DOCKER_IMAGE = settings.get('ZAP_AJAX_SPIDER_DOCKER_IMAGE', 'ghcr.io/zaproxy/zaproxy:stable')
+    ZAP_AJAX_SPIDER_DOCKER_IMAGE = settings.get('ZAP_AJAX_SPIDER_DOCKER_IMAGE', 'ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c')
     ZAP_AJAX_SPIDER_SEED_MODE = settings.get('ZAP_AJAX_SPIDER_SEED_MODE', 'base_urls')
     ZAP_AJAX_SPIDER_MAX_DURATION = settings.get('ZAP_AJAX_SPIDER_MAX_DURATION', 10)
     ZAP_AJAX_SPIDER_MAX_CRAWL_DEPTH = settings.get('ZAP_AJAX_SPIDER_MAX_CRAWL_DEPTH', 5)
@@ -427,6 +528,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS = settings.get('ZAP_AJAX_SPIDER_EXCLUDE_PATTERNS', [])
     ZAP_AJAX_SPIDER_MAX_URLS = settings.get('ZAP_AJAX_SPIDER_MAX_URLS', 1000)
     ZAP_AJAX_SPIDER_PARALLELISM = settings.get('ZAP_AJAX_SPIDER_PARALLELISM', 1)
+    ZAP_AJAX_SPIDER_MAX_SEEDS = settings.get('ZAP_AJAX_SPIDER_MAX_SEEDS', 250)
 
     # Arjun settings
     ARJUN_ENABLED = settings.get('ARJUN_ENABLED', False)
@@ -445,7 +547,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     # GAU settings - disable in IP mode (archives index by domain, not IP)
     ip_mode = recon_data.get("metadata", {}).get("ip_mode", False)
     GAU_ENABLED = False if ip_mode else settings.get('GAU_ENABLED', False)
-    GAU_DOCKER_IMAGE = settings.get('GAU_DOCKER_IMAGE', 'sxcurity/gau:latest')
+    GAU_DOCKER_IMAGE = settings.get('GAU_DOCKER_IMAGE', 'sxcurity/gau@sha256:e5ad95a6fce296e671b83039d84fc0629afd320cc05ac91972ce83b4ac18b862')
     GAU_PROVIDERS = list(settings.get('GAU_PROVIDERS', ['wayback', 'commoncrawl', 'otx', 'urlscan']))
 
     # If URLScan enrichment already ran and returned data, remove urlscan from GAU
@@ -460,7 +562,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     GAU_YEAR_RANGE = settings.get('GAU_YEAR_RANGE', None)
     GAU_VERBOSE = settings.get('GAU_VERBOSE', False)
     GAU_VERIFY_URLS = settings.get('GAU_VERIFY_URLS', True)
-    GAU_VERIFY_DOCKER_IMAGE = settings.get('GAU_VERIFY_DOCKER_IMAGE', 'projectdiscovery/httpx:latest')
+    GAU_VERIFY_DOCKER_IMAGE = settings.get('GAU_VERIFY_DOCKER_IMAGE', 'projectdiscovery/httpx@sha256:f8275a7c6aaec187249df9eaf4ad9196f4677adfc6a51a47b4aaa1d4db4f8ffc')
     GAU_VERIFY_TIMEOUT = settings.get('GAU_VERIFY_TIMEOUT', 5)
     GAU_VERIFY_RATE_LIMIT = settings.get('GAU_VERIFY_RATE_LIMIT', 50)
     GAU_VERIFY_THREADS = settings.get('GAU_VERIFY_THREADS', 50)
@@ -499,6 +601,15 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     KITERUNNER_METHOD_DETECT_THREADS = settings.get('KITERUNNER_METHOD_DETECT_THREADS', 20)
     KITERUNNER_PARALLELISM = settings.get('KITERUNNER_PARALLELISM', 2)
 
+    # OpenAPI settings. The engine reads them from `settings`; they are read
+    # here for the start-up summary.
+    OPENAPI_ENABLED = settings.get('OPENAPI_ENABLED', True)
+    OPENAPI_AUTO_DISCOVER = settings.get('OPENAPI_AUTO_DISCOVER', False)
+    OPENAPI_SOURCES = settings.get('OPENAPI_SOURCES') or []
+    OPENAPI_DISCOVERY_PATHS = settings.get('OPENAPI_DISCOVERY_PATHS')
+    OPENAPI_TIMEOUT = settings.get('OPENAPI_TIMEOUT', 10)
+    OPENAPI_MAX_DOCUMENTS = settings.get('OPENAPI_MAX_DOCUMENTS', 50)
+
     # Check Docker
     if not is_docker_installed():
         print("[!][ResourceEnum] Docker not found. Please install Docker.")
@@ -511,6 +622,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     # Pull Docker images and ensure Kiterunner binary in parallel
     print("\n[*][ResourceEnum] Setting up tools...")
     kr_binary_path = None
+    # Crawlers meant to feed jsluice that did not deliver (_note_jsluice_feed_cut).
+    jsluice_feed_cut = []
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         if KATANA_ENABLED:
@@ -523,16 +636,46 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             zap_ajax_future = executor.submit(pull_zap_ajax_docker_image, ZAP_AJAX_SPIDER_DOCKER_IMAGE)
         if KITERUNNER_ENABLED and KITERUNNER_WORDLISTS:
             kr_future = executor.submit(ensure_kiterunner_binary, KITERUNNER_WORDLISTS[0])
-        if KATANA_ENABLED:
-            katana_future.result()
-        if HAKRAWLER_ENABLED:
-            hakrawler_future.result()
-        if GAU_ENABLED:
-            gau_future.result()
-        if ZAP_AJAX_SPIDER_ENABLED:
-            zap_ajax_future.result()
+        # Capture each pull result. A failed pull used to be discarded, so the
+        # tool then ran anyway and every docker invocation died on the missing
+        # image; instead the tool is disabled and the gap is noted (informational
+        # -- other crawlers still feed source 'resource_enum', so this must not
+        # prune-protect it).
+        from recon.helpers import circuit_breaker as _cb_pulls
+
+        def _pull_ok(future, tool_flag: str, label: str) -> bool:
+            try:
+                ok = bool(future.result())
+            except Exception as e:  # noqa: BLE001
+                ok = False
+                print(f"[!][{label}] Image setup raised: {e}")
+            if not ok:
+                print(f"[!][{label}] Image/setup unavailable -- skipping {label} this run")
+                _cb_pulls.note_degraded("resource_enum", entries=[
+                    {"source": tool_flag, "reason": "image pull failed", "skipped": 0}])
+            return ok
+
+        if KATANA_ENABLED and not _pull_ok(katana_future, "katana", "Katana"):
+            KATANA_ENABLED = False
+            jsluice_feed_cut.append("katana")
+        if HAKRAWLER_ENABLED and not _pull_ok(hakrawler_future, "hakrawler", "Hakrawler"):
+            HAKRAWLER_ENABLED = False
+            jsluice_feed_cut.append("hakrawler")
+        if GAU_ENABLED and not _pull_ok(gau_future, "gau", "GAU"):
+            GAU_ENABLED = False
+        if ZAP_AJAX_SPIDER_ENABLED and not _pull_ok(zap_ajax_future, "zap_ajax", "ZAP Ajax"):
+            ZAP_AJAX_SPIDER_ENABLED = False
         if KITERUNNER_ENABLED and KITERUNNER_WORDLISTS:
-            kr_binary_path, _ = kr_future.result()
+            try:
+                kr_binary_path, _ = kr_future.result()
+            except Exception as e:  # noqa: BLE001
+                kr_binary_path = None
+                print(f"[!][Kiterunner] Binary setup raised: {e}")
+            if not kr_binary_path:
+                print("[!][Kiterunner] Binary unavailable -- skipping Kiterunner this run")
+                KITERUNNER_ENABLED = False
+                _cb_pulls.note_degraded("resource_enum", entries=[
+                    {"source": "kiterunner", "reason": "binary download failed", "skipped": 0}])
 
     # Build target URLs as the UNION of every available source (deduplicated).
     # Sources merged:
@@ -541,7 +684,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     #      by source 1 — catches new subdomains discovered after httpx ran.
     # Replaces the old cascade where the subdomain fallback was skipped entirely
     # whenever httpx returned even a single URL.
-    ips, hostnames, _ = extract_targets_from_recon(recon_data)
+    ips, hostnames, _ = extract_targets_from_recon(recon_data, settings)
     target_urls = build_target_urls(
         hostnames, ips, recon_data, scan_all_ips=False
     )
@@ -559,6 +702,28 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     if not target_urls:
         print("[!][ResourceEnum] No target URLs found")
         return recon_data
+
+    # Authenticated-session profile: prepend the operator's in-scope auth headers
+    # to every crawl/fuzz tool's own custom-header list, so post-login surface is
+    # reachable. merge_auth_headers is a no-op unless a profile is set and EVERY
+    # target host is in scope (fail closed, never a cross-origin leak); the lines
+    # lead so they stay ahead of each tool's X-Redamon-Ctx tag.
+    from recon.helpers.auth_profile import merge_auth_headers as _merge_auth
+    _auth_hosts = sorted(target_domains)
+    KATANA_CUSTOM_HEADERS = _merge_auth(KATANA_CUSTOM_HEADERS, settings, _auth_hosts)
+    HAKRAWLER_CUSTOM_HEADERS = _merge_auth(HAKRAWLER_CUSTOM_HEADERS, settings, _auth_hosts)
+    FFUF_CUSTOM_HEADERS = _merge_auth(FFUF_CUSTOM_HEADERS, settings, _auth_hosts)
+    ZAP_AJAX_SPIDER_CUSTOM_HEADERS = _merge_auth(ZAP_AJAX_SPIDER_CUSTOM_HEADERS, settings, _auth_hosts)
+    ARJUN_CUSTOM_HEADERS = _merge_auth(ARJUN_CUSTOM_HEADERS, settings, _auth_hosts)
+    KITERUNNER_HEADERS = _merge_auth(KITERUNNER_HEADERS, settings, _auth_hosts)
+
+    # An EXACT group scans its listed hosts: Hakrawler must not follow links
+    # into sibling subdomains, and ParamSpider keeps only the exact hosts.
+    from recon.helpers.recon_scope import recon_scope
+    _exact_group = recon_scope(recon_data).exact
+    if _exact_group and HAKRAWLER_INCLUDE_SUBS:
+        HAKRAWLER_INCLUDE_SUBS = False
+        print("[*][Hakrawler] Listed hosts only (exact scope): subdomain crawling off")
 
     print(f"\n[*][ResourceEnum] Target URLs: {len(target_urls)}")
     print(f"[*][ResourceEnum] Target domains (for GAU): {len(target_domains)}")
@@ -611,6 +776,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
         print(f"[*][FFuf] Timeout: {FFUF_TIMEOUT}s per request, {FFUF_MAX_TIME}s max")
         print(f"[*][FFuf] Auto-calibrate: {FFUF_AUTO_CALIBRATE}")
         print(f"[*][FFuf] Smart fuzz: {FFUF_SMART_FUZZ}")
+        if FFUF_SMART_FUZZ:
+            print(f"[*][FFuf] Smart fuzz max base paths: {FFUF_SMART_FUZZ_MAX_BASE_PATHS}")
         print(f"[*][FFuf] Parallelism: {FFUF_PARALLELISM} concurrent targets")
         if FFUF_EXTENSIONS:
             print(f"[*][FFuf] Extensions: {', '.join(FFUF_EXTENSIONS)}")
@@ -681,7 +848,45 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
         print(f"[*][Arjun] Stable mode: {ARJUN_STABLE}")
         if ARJUN_CUSTOM_HEADERS:
             print(f"[*][Arjun] Custom headers: {len(ARJUN_CUSTOM_HEADERS)}")
+    # OpenAPI settings
+    print(f"[*][OpenAPI] Enabled: {OPENAPI_ENABLED}")
+    if OPENAPI_ENABLED:
+        print(f"[*][OpenAPI] Configured documents: {len(OPENAPI_SOURCES)}")
+        print(f"[*][OpenAPI] Auto-discover: {OPENAPI_AUTO_DISCOVER}")
+        if OPENAPI_AUTO_DISCOVER:
+            paths = OPENAPI_DISCOVERY_PATHS
+            print(f"[*][OpenAPI] Discovery paths: {'defaults' if paths is None else len(paths)}")
+        print(f"[*][OpenAPI] Timeout: {OPENAPI_TIMEOUT}s, max documents: {OPENAPI_MAX_DOCUMENTS}")
     print("=" * 70)
+
+    # Archive health for GAU and ParamSpider (they share Wayback): a paused
+    # archive is left out before any tool spends its per-domain timeout on it.
+    paramspider_paused = False
+    if (GAU_ENABLED or PARAMSPIDER_ENABLED) and target_domains:
+        from recon.helpers import circuit_breaker as _cb
+        archives = [p for p in GAU_PROVIDERS if p in _ARCHIVE_PROBES] if GAU_ENABLED else []
+        if PARAMSPIDER_ENABLED and "wayback" not in archives:
+            archives.append("wayback")
+        # IP mode's root is a synthetic name holding the project id: never
+        # send it to a public archive; probe with a real target host instead.
+        _probe_domain = recon_data.get("domain") or ""
+        if _probe_domain.startswith("ip-targets.") or (recon_data.get("metadata") or {}).get("ip_mode"):
+            _probe_domain = ""
+        _archive_preflight(_probe_domain or sorted(target_domains)[0], archives)
+        if GAU_ENABLED:
+            paused = [p for p in GAU_PROVIDERS if _gau_provider_paused(p)]
+            if paused:
+                GAU_PROVIDERS = [p for p in GAU_PROVIDERS if p not in paused]
+                print(f"[!][GAU] Paused source(s) left out this run: {', '.join(paused)}")
+                _cb.note_degraded("resource_enum", entries=[
+                    {"source": f"gau:{p}", "reason": "source paused", "skipped": len(target_domains)}
+                    for p in paused])
+        if PARAMSPIDER_ENABLED and _cb.is_open("wayback"):
+            paramspider_paused = True
+            print("[!][ParamSpider] Wayback archive is paused - ParamSpider skipped this run")
+            _cb.note_degraded("resource_enum", entries=[
+                {"source": "paramspider:wayback", "reason": "archive paused",
+                 "skipped": len(target_domains)}])
 
     start_time = datetime.now()
 
@@ -724,7 +929,23 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     elif not KITERUNNER_ENABLED and not ZAP_AJAX_SPIDER_ENABLED:
         print("\n[-][ResourceEnum] All URL discovery tools disabled (Katana, Hakrawler, GAU, ParamSpider, Kiterunner, ZAP Ajax Spider)")
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    # Hakrawler gets its own copy: every other consumer reads target_urls as is.
+    # Ordered here, on the main thread, before any crawler starts.
+    hakrawler_seeds = target_urls
+    if HAKRAWLER_ENABLED and settings.get('AI_IN_PIPELINE') and settings.get('HAKRAWLER_JEV_SEED_ORDER'):
+        from recon.helpers.ai_planner.crawl_seed_order import hakrawler_seed_order
+        hakrawler_seeds = hakrawler_seed_order(target_urls, recon_data)
+
+    # The archive URLs the quarantine holds back, as (archive, url): never
+    # requested, reported as archive leaks below.
+    archive_quarantined: list = []
+
+    # Under an RoE ceiling each crawler is held to the whole ceiling, so they run
+    # one at a time (D3). The results below are read in submission order, so each
+    # tool's wait still starts about when the tool does.
+    from recon.helpers import request_pacer
+    crawler_workers = 1 if request_pacer.ceiling_rps(settings) else 4
+    with ThreadPoolExecutor(max_workers=crawler_workers) as executor:
         futures = {}
 
         # Submit Katana crawler if enabled
@@ -744,13 +965,15 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                 KATANA_EXCLUDE_PATTERNS,
                 KATANA_PARALLELISM,
                 KATANA_CONCURRENCY,
+                settings=settings,
+                recon_data=recon_data,
             )
 
         # Submit Hakrawler crawler if enabled
         if HAKRAWLER_ENABLED:
             futures['hakrawler'] = executor.submit(
                 run_hakrawler_crawler,
-                target_urls,
+                hakrawler_seeds,
                 HAKRAWLER_DOCKER_IMAGE,
                 HAKRAWLER_DEPTH,
                 HAKRAWLER_THREADS,
@@ -762,10 +985,12 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                 HAKRAWLER_CUSTOM_HEADERS,
                 KATANA_EXCLUDE_PATTERNS,
                 HAKRAWLER_PARALLELISM,
+                settings=settings,
+                recon_data=recon_data,
             )
 
         # Submit GAU discovery if enabled
-        if GAU_ENABLED and target_domains:
+        if GAU_ENABLED and target_domains and GAU_PROVIDERS:
             futures['gau'] = executor.submit(
                 run_gau_discovery,
                 target_domains,
@@ -779,16 +1004,18 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                 GAU_VERBOSE,
                 URLSCAN_API_KEY,
                 GAU_WORKERS,
+                quarantined_out=archive_quarantined,
             )
 
         # Submit ParamSpider discovery if enabled
-        if PARAMSPIDER_ENABLED and target_domains:
+        if PARAMSPIDER_ENABLED and target_domains and not paramspider_paused:
             futures['paramspider'] = executor.submit(
                 run_paramspider_discovery,
                 target_domains,
                 PARAMSPIDER_PLACEHOLDER,
                 PARAMSPIDER_TIMEOUT,
                 PARAMSPIDER_WORKERS,
+                quarantined_out=archive_quarantined,
             )
 
         # Collect results from all parallel tools
@@ -797,9 +1024,16 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                 if name == 'katana':
                     katana_urls, katana_meta = future.result(timeout=KATANA_TIMEOUT + 120)
                     print(f"\n[+][Katana] Completed: {len(katana_urls)} URLs")
+                    if katana_meta.get("failed"):
+                        jsluice_feed_cut.append("katana")
                 elif name == 'hakrawler':
-                    hakrawler_urls, hakrawler_meta = future.result(timeout=HAKRAWLER_TIMEOUT * 2 + 120)
+                    # HAKRAWLER_TIMEOUT is per URL; the crawl covers every seed.
+                    hakrawler_wait = hakrawler_job_budget(
+                        target_urls, HAKRAWLER_TIMEOUT, HAKRAWLER_PARALLELISM) + 120
+                    hakrawler_urls, hakrawler_meta = future.result(timeout=hakrawler_wait)
                     print(f"[+][Hakrawler] Completed: {len(hakrawler_urls)} URLs")
+                    if hakrawler_meta.get("failed"):
+                        jsluice_feed_cut.append("hakrawler")
                 elif name == 'gau':
                     gau_workers = min(5, len(target_domains))
                     gau_per_domain_timeout = GAU_TIMEOUT * len(GAU_PROVIDERS) + 120
@@ -810,7 +1044,17 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                     paramspider_urls, paramspider_urls_by_domain = future.result(timeout=PARAMSPIDER_TIMEOUT * len(target_domains) + 120)
                     print(f"[+][ParamSpider] Completed: {len(paramspider_urls)} parameterized URLs")
             except Exception as e:
-                print(f"[!][ResourceEnum] {name} failed: {e}")
+                # A timed-out wait stringifies to "", so the type is what tells
+                # the operator what happened; and the result is now incomplete.
+                print(f"[!][ResourceEnum] {name} failed ({type(e).__name__}: {str(e) or 'no detail'}); "
+                      f"continuing WITHOUT its URLs, so this run's URL coverage has a gap")
+                from recon.helpers import circuit_breaker as _cb
+                _cb.note_degraded("resource_enum", entries=[
+                    {"source": name, "reason": f"{type(e).__name__}: results lost",
+                     "skipped": len(target_domains) if name in ("gau", "paramspider")
+                     else len(target_urls)}])
+                if name in ("katana", "hakrawler"):
+                    jsluice_feed_cut.append(name)
 
     # Run Kiterunner in parallel for each wordlist
     if KITERUNNER_ENABLED and target_urls and kr_binary_path and KITERUNNER_WORDLISTS:
@@ -837,7 +1081,9 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                 KITERUNNER_IGNORE_STATUS,
                 KITERUNNER_MATCH_STATUS,
                 KITERUNNER_MIN_CONTENT_LENGTH,
-                KITERUNNER_HEADERS
+                KITERUNNER_HEADERS,
+                settings=settings,
+                recon_data=recon_data,
             )
             return wordlist_name, wordlist_results
 
@@ -869,7 +1115,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
     # Organize discovered endpoints
     if katana_urls:
         print("\n[*][Katana] Organizing endpoints...")
-    organized_data = organize_endpoints(katana_urls)
+    organized_data = organize_endpoints(katana_urls, settings=settings, recon_data=recon_data)
 
     # Mark all Katana endpoints with sources=['katana'] (array format)
     for base_url, base_data in organized_data['by_base_url'].items():
@@ -885,7 +1131,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
 
     if HAKRAWLER_ENABLED and hakrawler_urls:
         print("\n[*][Hakrawler] Organizing and merging endpoints...")
-        hakrawler_organized = organize_endpoints(hakrawler_urls)
+        hakrawler_organized = organize_endpoints(hakrawler_urls, settings=settings, recon_data=recon_data)
         organized_data['by_base_url'], hakrawler_stats = merge_hakrawler_into_by_base_url(
             hakrawler_organized['by_base_url'],
             organized_data['by_base_url'],
@@ -911,8 +1157,16 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
 
     jsluice_urls_pre_verify_count = 0
 
+    # In-scope JS the crawlers saw, before the exclude list hid it. For js_recon
+    # and jsluice only: these never become Endpoints or discovered_urls.
+    crawl_js_urls = sorted(set((katana_meta.get("js_urls") or []) + (hakrawler_meta.get("js_urls") or [])))
+
     if JSLUICE_ENABLED and (JSLUICE_EXTRACT_URLS or JSLUICE_EXTRACT_SECRETS):
-        all_crawl_urls = list(set(katana_urls + hakrawler_urls))
+        all_crawl_urls = sorted(set(katana_urls + hakrawler_urls + crawl_js_urls))
+        if JSLUICE_EXTRACT_SECRETS:
+            _note_jsluice_feed_cut(
+                jsluice_feed_cut, all_crawl_urls,
+                target_urls if (KATANA_ENABLED or HAKRAWLER_ENABLED) else [])
         if all_crawl_urls:
             jsluice_result = run_jsluice_analysis(
                 all_crawl_urls,
@@ -961,6 +1215,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                     print(f"[+][jsluice] Skipped (unverified): {jsluice_stats['jsluice_skipped_unverified']}")
             elif JSLUICE_VERIFY_URLS and jsluice_stats.get("jsluice_verify_total", 0) > 0:
                 print(f"[-][jsluice] No URLs survived validation ({jsluice_stats['jsluice_skipped_blacklist']} blacklisted, {jsluice_stats['jsluice_skipped_unverified']} unverified)")
+        else:
+            print("[-][jsluice] Skipped: the crawl returned no URLs to take JavaScript files from")
 
     # FFuf directory fuzzing (runs after crawlers and jsluice, before GAU merge)
     ffuf_stats = {
@@ -982,7 +1238,10 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                         if len(parts) >= 1 and parts[0]:
                             base_paths.add(parts[0])
                 if base_paths:
-                    discovered_base_paths = sorted(base_paths)[:20]
+                    from recon.helpers.ai_planner.ffuf_base_paths import ranker_for
+                    discovered_base_paths = select_base_paths(
+                        base_paths, FFUF_SMART_FUZZ_MAX_BASE_PATHS,
+                        ranker=ranker_for(settings, recon_data))
                     print(f"[*][FFuf] Smart fuzz: targeting {len(discovered_base_paths)} discovered base paths")
 
             effective_extensions = FFUF_EXTENSIONS
@@ -998,6 +1257,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                     ai_per_target[url] = get_ai_extensions(
                         url, AI_PIPELINE_MODEL, max_extensions=6,
                         cache=fp_cache, user_id=user_id, project_id=project_id,
+                        engine=('jev' if FFUF_AI_USE_JEV else 'llm'),
                     )
                 # Union of per-target extensions (single ffuf job uses one -e list).
                 effective_extensions = sorted({e for exts in ai_per_target.values() for e in exts})
@@ -1023,6 +1283,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                 target_domains,
                 discovered_base_paths,
                 FFUF_PARALLELISM,
+                settings=settings,
+                recon_data=recon_data,
             )
 
             if ffuf_results:
@@ -1067,6 +1329,7 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             logout_avoidance=ZAP_AJAX_SPIDER_LOGOUT_AVOIDANCE,
             scope_check=ZAP_AJAX_SPIDER_SCOPE_CHECK,
             parallelism=ZAP_AJAX_SPIDER_PARALLELISM,
+            max_seeds=ZAP_AJAX_SPIDER_MAX_SEEDS,
         )
 
         if zap_ajax_urls:
@@ -1124,6 +1387,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
                 ARJUN_DISABLE_REDIRECTS,
                 ARJUN_CUSTOM_HEADERS,
                 target_domains,
+                settings=settings,
+                recon_data=recon_data,
             )
 
             if arjun_results:
@@ -1178,11 +1443,11 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
         if GAU_VERIFY_URLS and gau_urls_to_process:
             verified_urls = verify_gau_urls(
                 gau_urls_to_process,
-                GAU_VERIFY_DOCKER_IMAGE,
-                GAU_VERIFY_TIMEOUT,
-                GAU_VERIFY_RATE_LIMIT,
-                GAU_VERIFY_THREADS,
-                GAU_VERIFY_ACCEPT_STATUS
+                docker_image=GAU_VERIFY_DOCKER_IMAGE,
+                threads=GAU_VERIFY_THREADS,
+                timeout=GAU_VERIFY_TIMEOUT,
+                rate_limit=GAU_VERIFY_RATE_LIMIT,
+                accept_status=GAU_VERIFY_ACCEPT_STATUS,
             )
 
         # Detect HTTP methods for GAU URLs using OPTIONS probe
@@ -1232,14 +1497,21 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
         "paramspider_overlap": 0,
         "paramspider_out_of_scope": 0,
     }
+    in_scope_paramspider = []
 
     if PARAMSPIDER_ENABLED and paramspider_urls:
+        from recon.helpers.resource_enum.paramspider_helpers import paramspider_urls_in_scope
+        in_scope_paramspider = paramspider_urls_in_scope(paramspider_urls, target_domains, settings)
+
         print("\n[*][ParamSpider] Merging parameterized endpoints into results...")
         organized_data['by_base_url'], paramspider_stats = merge_paramspider_into_by_base_url(
-            paramspider_urls,
+            in_scope_paramspider,
             organized_data['by_base_url'],
             target_domains,
+            exact=_exact_group,
         )
+        paramspider_stats["paramspider_total"] = len(paramspider_urls)
+        paramspider_stats["paramspider_out_of_scope"] += len(paramspider_urls) - len(in_scope_paramspider)
 
         print(f"[+][ParamSpider] Total URLs: {paramspider_stats['paramspider_total']}")
         if paramspider_stats['paramspider_out_of_scope'] > 0:
@@ -1289,6 +1561,50 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
         if KITERUNNER_DETECT_METHODS and kr_stats.get('kr_with_multiple_methods', 0) > 0:
             print(f"[+][Kiterunner] Endpoints with multiple methods: {kr_stats['kr_with_multiple_methods']}")
 
+    # urlscan's addresses join by_base_url like the archive sources, labelled the
+    # same way, on bases live in this scan only, and BEFORE OpenAPI, which reads
+    # by_base_url for its seeds (a swagger address seen on urlscan becomes an
+    # import when auto-discover is on).
+    from recon.helpers.resource_enum.urlscan_helpers import (
+        live_bases, merge_urlscan_into_by_base_url, title_seed_urls)
+    urlscan_rows = (recon_data.get("urlscan") or {}).get("urls_with_paths") or []
+    if urlscan_rows:
+        organized_data['by_base_url'], us_stats = merge_urlscan_into_by_base_url(
+            urlscan_rows, organized_data['by_base_url'], live_bases(recon_data), target_domains)
+        print(f"[+][URLScan] by_base_url: {us_stats['urlscan_new']} new, "
+              f"{us_stats['urlscan_overlap']} shared with other sources, "
+              f"{us_stats['urlscan_not_live']} on bases not live in this scan (skipped)")
+
+    # OpenAPI runs last, after every crawler has merged, so no tool in this
+    # module ever requests a path known only from a specification. Fail-soft:
+    # an OpenAPI failure costs the run its declarations, never its endpoints.
+    openapi_inventory = None
+    if OPENAPI_ENABLED:
+        try:
+            from recon.helpers.openapi.discovery import SPEC_LIKE_PATH, run_openapi_discovery
+            seed_urls = list(target_urls) + [
+                base.rstrip('/') + path
+                for base, data in organized_data['by_base_url'].items()
+                for path in (data.get('endpoints') or {})
+                if SPEC_LIKE_PATH.search(path)
+            ]
+            # A page titled Swagger UI or ReDoc is a seed whatever its path.
+            title_seeds = title_seed_urls(urlscan_rows,
+                                          (recon_data.get("http_probe") or {}).get("by_url") or {})
+            print("\n[*][OpenAPI] Discovering and parsing API specifications...")
+            openapi_payload = run_openapi_discovery(recon_data, settings, seed_urls,
+                                                    title_seeds=title_seeds)
+            organized_data['by_base_url'], oa_stats = merge_openapi_into_by_base_url(
+                openapi_payload, organized_data['by_base_url'])
+            openapi_inventory = build_openapi_inventory(recon_data, openapi_payload, oa_stats)
+            print(f"[+][OpenAPI] Documents: {len(openapi_payload['documents'])}")
+            print(f"[+][OpenAPI] Operations: {oa_stats['openapi_operations']}")
+            print(f"[+][OpenAPI] New endpoints: {oa_stats['openapi_new']}")
+            print(f"[+][OpenAPI] Overlap with crawled endpoints: {oa_stats['openapi_overlap']}")
+        except Exception:  # noqa: BLE001
+            # Request exceptions can carry credentials: a fixed text only.
+            print("[!][OpenAPI] Ingestion failed; resource enumeration continues")
+
     end_time = datetime.now()
     duration = (end_time - start_time).total_seconds()
 
@@ -1315,19 +1631,30 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
         if urlscan_skipped:
             print(f"[-][ResourceEnum] URLScan skipped {urlscan_skipped} out-of-scope URLs")
 
-    # Combine all discovered URLs (deduplicated, in-scope only)
+    # Combine all discovered URLs (deduplicated, in-scope only). An archive URL's
+    # parameter values are someone's old request (a session, a token the
+    # quarantine's rules missed): nuclei DAST and the recon JSON get them
+    # masked, as urlscan's are.
+    from recon.helpers.url_leaks import mask_url
+    archive_masked = [m for m in (mask_url(u) for u in in_scope_gau + in_scope_paramspider) if m]
     jsluice_in_scope_urls = jsluice_result.get("urls", []) if JSLUICE_ENABLED else []
     ffuf_discovered_urls = [r["url"] for r in ffuf_results] if FFUF_ENABLED else []
     all_discovered_urls = sorted(set(
         katana_urls
         + hakrawler_urls
-        + in_scope_gau
-        + paramspider_urls
+        + archive_masked
         + urlscan_urls
         + jsluice_in_scope_urls
         + ffuf_discovered_urls
         + zap_ajax_urls
     ))
+    # The URLs only web archives reported (GAU, URLScan, ParamSpider all read
+    # history, not the live site): js_recon leaves their JS out when
+    # JS_RECON_INCLUDE_ARCHIVED_JS is off.
+    live_seen = set(katana_urls + hakrawler_urls + crawl_js_urls + jsluice_in_scope_urls
+                    + ffuf_discovered_urls + zap_ajax_urls)
+    archived_only_urls = sorted(
+        {mask_url(u) for u in set(in_scope_gau + urlscan_urls + in_scope_paramspider) - live_seen} - {""})
 
     # Build result structure
     resource_enum_result = {
@@ -1399,6 +1726,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             'kiterunner_method_detection_enabled': KITERUNNER_DETECT_METHODS if KITERUNNER_ENABLED else False,
             'kiterunner_method_detection_mode': KITERUNNER_METHOD_DETECTION_MODE if KITERUNNER_ENABLED else None,
             'kiterunner_stats': kr_stats,
+            # OpenAPI metadata (counts per group live in resource_enum.openapi)
+            'openapi_enabled': OPENAPI_ENABLED,
             # Arjun metadata
             'arjun_enabled': ARJUN_ENABLED,
             'arjun_methods': ARJUN_METHODS if ARJUN_ENABLED else [],
@@ -1413,6 +1742,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             'total_discovered_urls': len(all_discovered_urls)
         },
         'discovered_urls': all_discovered_urls,
+        'js_urls': crawl_js_urls,
+        'archived_urls': archived_only_urls,
         'by_base_url': organized_data['by_base_url'],
         'forms': organized_data['forms'],
         'summary': {
@@ -1464,6 +1795,8 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             'categories': {}
         },
         'jsluice_secrets': jsluice_result.get("secrets", []),
+        'archive_leaks': report_archive_leaks(archive_quarantined, settings,
+                                              recon_data.get("domain") or ""),
         'external_domains': (
             gau_external_domains
             + katana_meta.get("external_domains", [])
@@ -1497,6 +1830,20 @@ def run_resource_enum(recon_data: dict, output_file: Optional[Path] = None, sett
             f"rag={ai_summary.get('rag_paths', 0)}, "
             f"prompt-params={ai_summary.get('prompt_params', 0)}"
         )
+
+    # Empty results that look like a failure become coverage gaps; the
+    # unexplained ones go to the Jev layer. Before the save, so its shadow
+    # records reach the recon JSON.
+    from recon.helpers.ai_planner.tool_health import finish_tool_health
+    finish_tool_health(
+        settings,
+        jev=bool(settings.get('AI_IN_PIPELINE') and settings.get('RESOURCE_ENUM_JEV_TOOL_HEALTH')),
+        recon_data=recon_data,
+        extra_headers=[*KATANA_CUSTOM_HEADERS, *HAKRAWLER_CUSTOM_HEADERS, *FFUF_CUSTOM_HEADERS,
+                       *ZAP_AJAX_SPIDER_CUSTOM_HEADERS, *ARJUN_CUSTOM_HEADERS, *KITERUNNER_HEADERS])
+
+    if openapi_inventory is not None:
+        resource_enum_result['openapi'] = openapi_inventory
 
     # Add to recon_data
     recon_data['resource_enum'] = resource_enum_result

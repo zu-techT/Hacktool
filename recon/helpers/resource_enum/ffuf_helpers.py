@@ -11,12 +11,15 @@ Compiled from source via multi-stage Docker build (pure Go, no CGO).
 
 import json
 import os
+import random
 import shutil
 import subprocess
+import time
 
 from recon.helpers.subprocess_helpers import run_with_heartbeat
+from recon.helpers.resource_enum.classification import classify_endpoint
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
@@ -90,6 +93,8 @@ def _fuzz_single_target(
     cmd.extend(["-of", "json", "-o", output_file])
     cmd.extend(["-s"])  # Silent mode (no banner/progress)
 
+    from recon.helpers.resource_enum import tool_health
+    started = time.time()
     try:
         # Heartbeat every 30s while FFuf fuzzes -- otherwise the drawer goes
         # silent during long wordlist runs (FFuf -s suppresses its own progress).
@@ -98,14 +103,23 @@ def _fuzz_single_target(
             label="FFuf",
             interval=30,
             timeout=max_time + 60,
+            files=[output_file],
         )
 
+        # No output file at all is an FFuf that never got to write one, not a
+        # target with nothing to find (that writes a file with no results).
+        if not os.path.exists(output_file):
+            tool_health.report_empty("ffuf", tool_health.FAILURE, return_code=result.returncode,
+                                     seeds=1, elapsed_s=time.time() - started, stderr=result.stderr)
         if os.path.exists(output_file):
             with open(output_file, 'r') as f:
                 try:
                     ffuf_output = json.load(f)
                 except json.JSONDecodeError:
                     print(f"[!][FFuf] Failed to parse JSON output for {fuzz_url}")
+                    tool_health.report_empty("ffuf", tool_health.FAILURE,
+                                             return_code=result.returncode, seeds=1,
+                                             elapsed_s=time.time() - started, stderr=result.stderr)
                     return results, external_entries
 
             for entry in ffuf_output.get("results", []):
@@ -135,11 +149,18 @@ def _fuzz_single_target(
                     "duration": entry.get("duration", 0),
                     "input_fuzz": entry.get("input", {}).get("FUZZ", ""),
                 })
+            if not results and not external_entries:
+                tool_health.check_empty("ffuf", seeds=1, return_code=result.returncode,
+                                        stderr=result.stderr, elapsed_s=time.time() - started)
 
     except subprocess.TimeoutExpired:
         print(f"[!][FFuf] Timeout exceeded for {fuzz_url}")
+        tool_health.report_empty("ffuf", tool_health.FAILURE, return_code=None, seeds=1,
+                                 elapsed_s=time.time() - started)
     except Exception as e:
         print(f"[!][FFuf] Error fuzzing {fuzz_url}: {e}")
+        tool_health.report_empty("ffuf", tool_health.FAILURE, return_code=None, seeds=1,
+                                 elapsed_s=time.time() - started)
 
     return results, external_entries
 
@@ -163,6 +184,9 @@ def run_ffuf_discovery(
     allowed_hosts: set,
     discovered_base_paths: Optional[List[str]] = None,
     parallelism: int = 3,
+    *,
+    settings: Optional[Mapping] = None,
+    recon_data: Optional[Mapping] = None,
 ) -> Tuple[List[Dict], Dict]:
     """
     Run FFuf directory fuzzer against target URLs.
@@ -188,10 +212,19 @@ def run_ffuf_discovery(
         follow_redirects: Follow HTTP redirects
         allowed_hosts: Set of in-scope hostnames
         discovered_base_paths: Base paths discovered by crawlers to fuzz under
+        settings, recon_data: the run's; under redirects_contained (RoE
+            exclusions, IP mode) follow_redirects is turned off
 
     Returns:
         Tuple of (results_list, {"external_domains": [...]})
     """
+    from recon.helpers.resource_enum.katana_helpers import redirects_contained
+    if follow_redirects and redirects_contained(settings, recon_data):
+        # ffuf -r follows a redirect to any host (Go's default client), so an
+        # admitted target's 302 sends every matching word on to a host the run
+        # refused. ffuf has no same-host mode.
+        follow_redirects = False
+        print("[*][FFuf] Redirects not followed: RoE exclusions or the IP target list are in force")
     print(f"\n[*][FFuf] Running FFuf directory fuzzer...")
     print(f"[*][FFuf] Wordlist: {wordlist}")
     print(f"[*][FFuf] Threads: {threads}")
@@ -215,11 +248,19 @@ def run_ffuf_discovery(
     fuzz_targets = _build_fuzz_targets(target_urls, discovered_base_paths)
     print(f"[*][FFuf] Fuzz targets (root + base paths): {len(fuzz_targets)}")
 
+    # Skip a fuzz target whose host another module already found unreachable:
+    # ffuf otherwise burns its per-target max_time against a dead host. The skip
+    # is noted per host (gap 'resource_enum'), so the prune keeps every finding
+    # on that host; Endpoints are assets, which the prune never touches.
+    from recon.helpers import circuit_breaker as _cb
+    _scope = _cb.scope((), label="FFuf", unit="target(s)")
+    fuzz_targets = [u for u in fuzz_targets if not _scope.skip_if_down(u)]
+
     output_dir = tempfile.mkdtemp(prefix="redamon_ffuf_")
 
     try:
-        effective_threads = max(threads // parallelism, 5)
-        max_workers = min(parallelism, len(fuzz_targets))
+        effective_threads = max(threads // max(parallelism, 1), 5)
+        max_workers = min(parallelism, len(fuzz_targets)) if fuzz_targets else 1
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {}
@@ -244,6 +285,7 @@ def run_ffuf_discovery(
 
     finally:
         shutil.rmtree(output_dir, ignore_errors=True)
+        _scope.finish("resource_enum", host_source="resource_enum")
 
     unique_results = _deduplicate_results(all_results)
     print(f"[+][FFuf] Discovered {len(unique_results)} unique endpoints")
@@ -284,6 +326,57 @@ def _build_fuzz_targets(
                     seen_targets.add(target)
 
     return fuzz_targets
+
+
+def select_base_paths(
+    base_paths: Iterable[str],
+    cap: int,
+    *,
+    rng: Optional[random.Random] = None,
+    ranker: Optional[Callable[[List[str], int], Optional[List[str]]]] = None,
+) -> List[str]:
+    """Pick up to `cap` base paths to smart-fuzz under. The single seam.
+
+    Without a `ranker` the pick is a RANDOM sample: unbiased, where the old
+    alphabetical cut systematically favoured early-letter dirs. A `ranker`
+    (the Jev base-path hook) is asked only when the cap actually cuts; it gets
+    the sorted candidates and the cap and returns its order, or None to keep
+    the random pick. Its answer is filtered to real candidates, and any slot it
+    leaves is filled from the random pick, so the result has exactly as many
+    paths either way: a ranker changes which survive, never how many.
+
+    Never raises: the full-pipeline caller has no guard around this call, and in
+    partial recon a raise would leave smart fuzz off for the whole run.
+
+    The input is sorted first only to give it a canonical order: `base_paths`
+    is usually a set of strings, whose iteration order changes with every
+    process's hash seed, so without it a seeded `rng` would still pick a
+    different sample on every run.
+    """
+    if cap <= 0:
+        return []
+    items = sorted(base_paths)
+    if len(items) <= cap:
+        return items
+    picker = rng or random
+    if ranker is not None:
+        try:
+            ranked = ranker(list(items), cap)
+        except Exception as e:  # noqa: BLE001 - a ranker failure is the random pick
+            print(f"[!][FFuf] Base-path ranker failed ({type(e).__name__}) - using the random pick")
+            ranked = None
+        if ranked:
+            known = set(items)
+            chosen: List[str] = []
+            for path in ranked:
+                if isinstance(path, str) and path in known and path not in chosen:
+                    chosen.append(path)
+                if len(chosen) == cap:
+                    return chosen
+            if chosen:
+                rest = [p for p in items if p not in set(chosen)]
+                return chosen + picker.sample(rest, cap - len(chosen))
+    return picker.sample(items, cap)
 
 
 def _deduplicate_results(results: List[Dict]) -> List[Dict]:
@@ -362,12 +455,16 @@ def merge_ffuf_into_by_base_url(
 
         status = result.get("status", 200)
         method = "GET"
-        category = _classify_ffuf_endpoint(path, status, result.get("content_type", ""))
+        # The shared word in `category` (what every module writes); ffuf's own
+        # label, which Route Exposure reads for its 403 hint, in `ffuf_category`.
+        ffuf_category = _classify_ffuf_endpoint(path, status, result.get("content_type", ""))
+        category = classify_endpoint(path, [method], {})
 
         endpoint = {
             'methods': [method],
             'sources': ['ffuf'],
             'category': category,
+            'ffuf_category': ffuf_category,
             'parameters': {'query': [], 'body': [], 'path': []},
             'parameter_count': {'query': 0, 'body': 0, 'path': 0, 'total': 0},
             'urls_found': 1,

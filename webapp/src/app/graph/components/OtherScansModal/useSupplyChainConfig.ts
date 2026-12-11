@@ -1,6 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useMemo } from 'react'
+import { ApiError, toApiError } from '@/lib/apiError'
+import { PROJECT_READ_FAILED, useProjectRow, type ProjectRow } from '@/hooks/useProjectRow'
 
 export type SupplyChainSource = 'upload' | 'github' | 'org'
 
@@ -14,6 +16,8 @@ export interface SupplyChainConfig {
 
 export interface SupplyChainConfigState extends SupplyChainConfig {
   loading: boolean
+  /** Why the saved input could not be read; "not configured" would then be a false answer. */
+  error: string | null
   /** The SELECTED source has a usable value. A configured repository must not
    *  make Start clickable while the upload source is the one selected. */
   ready: boolean
@@ -40,6 +44,27 @@ function describe(c: SupplyChainConfig): string {
   return c.sbomFile
 }
 
+const READ_FAILED = 'Could not read the scan input'
+
+function configOf(p: ProjectRow): SupplyChainConfig {
+  const raw = String(p.supplyChainInputMode ?? 'upload')
+  return {
+    source: raw === 'github' || raw === 'org' ? raw : 'upload',
+    sbomFile: String(p.supplyChainSbomFile ?? ''),
+    repoUrl: String(p.supplyChainRepoUrl ?? ''),
+    repoRef: String(p.supplyChainRepoRef ?? ''),
+    org: String(p.supplyChainOrgName ?? ''),
+  }
+}
+
+/** The card's words for a failed read; a reason the server gave is kept. */
+function failureText(err: unknown): string {
+  const failure = toApiError(err, READ_FAILED)
+  return failure.reason === PROJECT_READ_FAILED
+    ? new ApiError({ ...failure, reason: READ_FAILED }).message
+    : failure.message
+}
+
 /**
  * The Supply-Chain scan's configured input, read for the Other Scans card.
  *
@@ -48,46 +73,25 @@ function describe(c: SupplyChainConfig): string {
  * Multiscanner's sources. So the card has to read the saved project to know
  * whether Start can be enabled at all.
  *
- * `enabled` is the modal's open state: the settings can be changed in another
- * tab and this must not serve a value cached from a previous opening.
+ * `enabled` is the modal's open state. The row is the one every reader of the project shares
+ * (useProjectRow), read again at each opening all the same: the settings can be changed in another
+ * tab, and this must not serve a value cached from a previous opening.
  */
 export function useSupplyChainConfig(
   projectId: string | undefined,
   enabled: boolean,
 ): SupplyChainConfigState {
-  const [config, setConfig] = useState<SupplyChainConfig>(EMPTY)
-  const [loading, setLoading] = useState(false)
-
-  const load = useCallback(async () => {
-    if (!projectId || !enabled) return
-    setLoading(true)
-    try {
-      const res = await fetch(`/api/projects/${projectId}`)
-      if (!res.ok) return
-      const p = await res.json()
-      const raw = String(p.supplyChainInputMode ?? 'upload')
-      setConfig({
-        source: raw === 'github' || raw === 'org' ? raw : 'upload',
-        sbomFile: String(p.supplyChainSbomFile ?? ''),
-        repoUrl: String(p.supplyChainRepoUrl ?? ''),
-        repoRef: String(p.supplyChainRepoRef ?? ''),
-        org: String(p.supplyChainOrgName ?? ''),
-      })
-    } catch {
-      // A failed read must not break the modal: the card falls back to "not
-      // configured", which is the safe answer (Start stays disabled).
-    } finally {
-      setLoading(false)
-    }
-  }, [projectId, enabled])
-
-  useEffect(() => { void load() }, [load])
-
+  const { data: row, error, isFetching, refetch } = useProjectRow(enabled ? projectId : null)
+  const config = useMemo(() => (row ? configOf(row) : EMPTY), [row])
+  // A failed read must not break the modal: Start stays disabled (the safe answer), and the card
+  // says the read failed rather than "not configured".
+  const failure = useMemo(() => (error ? failureText(error) : null), [error])
   return {
     ...config,
-    loading,
+    loading: isFetching,
+    error: failure,
     ready: readySource(config),
     target: describe(config),
-    reload: () => { void load() },
+    reload: () => { void refetch() },
   }
 }

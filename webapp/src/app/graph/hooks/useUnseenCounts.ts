@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useUserPreferences } from '@/hooks/useUserPreferences'
 import { BADGED_TABS, type UnseenResponse } from '../unseen/registry'
 
@@ -16,6 +16,24 @@ const SEEN_AT_KEY = 'unseenSeenAt'
  * while multiplying that fan-out by every open browser tab.
  */
 const POLL_MS = 60_000
+
+/**
+ * The first poll waits for an idle moment: its fan-out took seconds at mount
+ * and competed with the graph read for the same connections. The timeout bounds
+ * the wait on a page that is never idle.
+ */
+const FIRST_POLL_IDLE_TIMEOUT_MS = 3000
+/** Where requestIdleCallback is missing (Safari), a short delay lets the graph's render go first. */
+const FIRST_POLL_FALLBACK_MS = 50
+
+function whenIdle(run: () => void): () => void {
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    const id = window.requestIdleCallback(run, { timeout: FIRST_POLL_IDLE_TIMEOUT_MS })
+    return () => window.cancelIdleCallback(id)
+  }
+  const timer = setTimeout(run, FIRST_POLL_FALLBACK_MS)
+  return () => clearTimeout(timer)
+}
 
 type ProjectMarks = Record<string, string>
 type SeenAtPrefs = Record<string, ProjectMarks>
@@ -43,8 +61,11 @@ function sameCounts(a: Record<string, number>, b: Record<string, number>): boole
  *     scan's findings.
  *  3. **Open means seen.** The active tab is re-marked on every poll, so a tab
  *     the user is actually looking at never accumulates a badge.
+ *
+ * `ready` holds the polling back; the graph page passes whether its graph read
+ * has answered, so the badges never queue ahead of the map.
  */
-export function useUnseenCounts(projectId: string | null, activeTab: string | null) {
+export function useUnseenCounts(projectId: string | null, activeTab: string | null, ready = true) {
   const { prefs, isLoading, updatePref } = useUserPreferences()
   const [counts, setCounts] = useState<Record<string, number>>({})
   // Not derived from `counts`: Node Inspector and All Nodes each cover the whole
@@ -62,9 +83,9 @@ export function useUnseenCounts(projectId: string | null, activeTab: string | nu
   // them. Same reason `activeTab` is a ref: switching tabs must not restart the
   // interval or the badges would refetch on every click.
   const marksRef = useRef(marks)
-  marksRef.current = marks
+  useLayoutEffect(() => { marksRef.current = marks }, [marks])
   const activeTabRef = useRef(activeTab)
-  activeTabRef.current = activeTab
+  useLayoutEffect(() => { activeTabRef.current = activeTab }, [activeTab])
 
   /** serverNow - clientNow, from the last response. */
   const skewRef = useRef(0)
@@ -108,9 +129,13 @@ export function useUnseenCounts(projectId: string | null, activeTab: string | nu
 
   // Switching project must not leave the previous project's numbers on screen
   // until the next poll answers - they would be read as this project's.
-  useEffect(() => {
+  const [countsFor, setCountsFor] = useState(projectId)
+  if (countsFor !== projectId) {
+    setCountsFor(projectId)
     setCounts({})
     setTotal(0)
+  }
+  useEffect(() => {
     syncedRef.current = false
   }, [projectId])
 
@@ -118,7 +143,7 @@ export function useUnseenCounts(projectId: string | null, activeTab: string | nu
     // Waiting for the preferences blob is not an optimisation: firing early
     // would send an empty watermark map, and the seeding branch would then
     // overwrite every real watermark the user has with `now`.
-    if (!projectId || isLoading) return
+    if (!projectId || isLoading || !ready) return
 
     let cancelled = false
 
@@ -129,6 +154,7 @@ export function useUnseenCounts(projectId: string | null, activeTab: string | nu
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ projectId, marks: marksRef.current }),
+          priority: 'low',
         })
         if (!res.ok || cancelled) return
         const data = (await res.json()) as UnseenResponse
@@ -173,13 +199,14 @@ export function useUnseenCounts(projectId: string | null, activeTab: string | nu
       }
     }
 
-    poll()
+    const cancelFirst = whenIdle(() => { void poll() })
     const timer = setInterval(poll, POLL_MS)
     return () => {
       cancelled = true
+      cancelFirst()
       clearInterval(timer)
     }
-  }, [projectId, isLoading, stamp, writeMarks])
+  }, [projectId, isLoading, ready, stamp, writeMarks])
 
   return { counts, total, markSeen }
 }

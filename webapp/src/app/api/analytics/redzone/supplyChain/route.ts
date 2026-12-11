@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { reportCountable } from '@/lib/triage/reportable'
+import { internalError } from '@/lib/routeErrors'
 
 function toNum(val: unknown): number {
   if (val && typeof val === 'object' && 'low' in val) return (val as { low: number }).low
@@ -23,8 +25,8 @@ const SUPPLY_CHAIN_FINDING_TYPES = [
 
 export async function GET(request: NextRequest) {
   const projectId = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId })
+  if (auth instanceof NextResponse) return auth
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
   }
@@ -33,7 +35,7 @@ export async function GET(request: NextRequest) {
   try {
     const result = await session.run(
       `MATCH (j:JsReconFinding {project_id: $pid})
-       WHERE j.finding_type IN $types AND ${notMuted('j')}
+       WHERE j.finding_type IN $types AND ${notMuted('j')} AND ${reportCountable('j')}
        OPTIONAL MATCH (bu:BaseURL)-[:HAS_JS_FILE]->(parent:JsReconFinding {finding_type: 'js_file'})-[:HAS_JS_FINDING]->(j)
        OPTIONAL MATCH (buDirect:BaseURL)-[:HAS_JS_FILE]->(j)
        OPTIONAL MATCH (sd:Subdomain)-[:HAS_BASE_URL]->(bu)
@@ -42,7 +44,8 @@ export async function GET(request: NextRequest) {
             coalesce(bu, buDirect)           AS baseurl,
             coalesce(sd.name, sdDirect.name) AS subdomain,
             parent
-       RETURN j.id                  AS id,
+       RETURN toString(id(j))       AS nodeId,
+              j.id                  AS id,
               j.finding_type        AS findingType,
               j.severity            AS severity,
               j.confidence          AS confidence,
@@ -69,6 +72,7 @@ export async function GET(request: NextRequest) {
     )
 
     const rows = result.records.map(r => ({
+      nodeId: (r.get('nodeId') as string | null) ?? null,
       id: (r.get('id') as string) || '',
       findingType: (r.get('findingType') as string) || 'unknown',
       severity: (r.get('severity') as string) || 'info',
@@ -100,11 +104,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Red-zone supplyChain error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' },
-      { status: 500 }
-    )
+    return internalError(error, 'Query failed', { log: 'Red-zone supplyChain error' })
   } finally {
     await session.close()
   }

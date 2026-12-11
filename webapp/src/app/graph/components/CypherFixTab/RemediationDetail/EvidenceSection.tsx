@@ -1,10 +1,11 @@
 'use client'
 
 import { memo } from 'react'
-import { AlertTriangle, Link, Terminal } from 'lucide-react'
+import { AlertTriangle, FileCode2, Link, Terminal } from 'lucide-react'
 import { ExternalLink } from '@/components/ui'
-import { capecToUrl, cveToUrl, cweToUrl, ipToUrl } from '@/lib/url-utils'
-import type { Remediation } from '@/lib/cypherfix-types'
+import { codePlace, codeRoleText, parseCodeLocation } from '@/lib/codeLocations'
+import { capecToUrl, cveToUrl, cweToUrl } from '@/lib/url-utils'
+import { affectedAssetLabels, affectedAssetTotal, type Remediation } from '@/lib/cypherfix-types'
 import styles from './RemediationDetail.module.css'
 
 interface EvidenceSectionProps {
@@ -12,7 +13,8 @@ interface EvidenceSectionProps {
 }
 
 export const EvidenceSection = memo(function EvidenceSection({ remediation }: EvidenceSectionProps) {
-  const assets = Array.isArray(remediation.affectedAssets) ? remediation.affectedAssets : []
+  const assets = affectedAssetLabels(remediation.affectedAssets)
+  const total = affectedAssetTotal(remediation)
 
   return (
     <div className={styles.section}>
@@ -26,21 +28,14 @@ export const EvidenceSection = memo(function EvidenceSection({ remediation }: Ev
         <div className={styles.subsection}>
           <h5 className={styles.subsectionTitle}>
             <Link size={12} />
-            Affected Assets ({assets.length})
+            {total > assets.length
+              ? `Affected Assets (${total}), showing ${assets.length}`
+              : `Affected Assets (${total})`}
           </h5>
           <div className={styles.assetList}>
             {assets.map((asset, i) => (
               <div key={i} className={styles.assetItem}>
-                <span className={styles.assetType}>{asset.type}</span>
-                <span className={styles.assetName}>{asset.name}</span>
-                {asset.url && <span className={styles.assetUrl}><ExternalLink href={asset.url}>{asset.url}</ExternalLink></span>}
-                {asset.ip && (
-                  <span className={styles.assetIp}>
-                    <ExternalLink href={ipToUrl(asset.ip, asset.port ?? undefined)}>
-                      {asset.ip}{asset.port ? `:${asset.port}` : ''}
-                    </ExternalLink>
-                  </span>
-                )}
+                <span className={styles.assetName}>{asset}</span>
               </div>
             ))}
           </div>
@@ -62,6 +57,32 @@ export const EvidenceSection = memo(function EvidenceSection({ remediation }: Ev
               <span key={id} className={styles.capecTag}><ExternalLink href={capecToUrl(id)}>{id}</ExternalLink></span>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* White-box only: where the agent placed the flaw in the attached source */}
+      {(remediation.codeLocations?.length ?? 0) > 0 && (
+        <div className={styles.subsection} data-testid="remediation-code-locations">
+          <h5 className={styles.subsectionTitle}>
+            <FileCode2 size={12} />
+            Root cause in code ({remediation.codeLocations!.length})
+          </h5>
+          <div className={styles.assetList}>
+            {remediation.codeLocations!.map(raw => {
+              const loc = parseCodeLocation(raw)
+              const meta = [codeRoleText(loc.role), loc.symbol].filter(Boolean).join(' · ')
+              return (
+                <div key={raw} className={styles.assetItem} title={raw}>
+                  <code className={styles.assetName}>{codePlace(loc)}</code>
+                  {meta && <span className={styles.codeMeta}>{meta}</span>}
+                </div>
+              )
+            })}
+          </div>
+          <p className={styles.codeNote}>
+            From a white-box session of the RedAmon agent, checked against the source attached then.
+            CodeFix starts from these places and reads each one first, since the repository may have changed.
+          </p>
         </div>
       )}
 

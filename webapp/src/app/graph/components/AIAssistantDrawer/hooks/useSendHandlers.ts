@@ -1,8 +1,12 @@
 import { useCallback, useRef, KeyboardEvent } from 'react'
 import type { ApprovalRequestPayload, QuestionRequestPayload, ToolConfirmationRequestPayload } from '@/lib/websocket-types'
-import type { ChatItem, Message, FireteamItem, FireteamMemberPanel } from '../types'
+import type { Conversation } from '@/hooks/useConversations'
+import type { ChatItem, Message, FireteamItem } from '../types'
 import type { PlanWaveItem } from '../AgentTimeline'
 import { saveProjectSession } from '../sessionMemory'
+import { wrapNodeContextQuery } from '@/lib/agentQueryEnvelope'
+import { fetchJson, formatApiError, toApiError } from '@/lib/apiError'
+import { fireteamUndoKey, withFireteamWaveDecided, type AnswerUndo } from './answerUndo'
 
 interface ChatSkillSummary {
   id: string
@@ -32,13 +36,14 @@ interface SendHandlersDeps {
   setIsStopped: (v: boolean) => void
   setIsStopping: (v: boolean) => void
   setChatItems: React.Dispatch<React.SetStateAction<ChatItem[]>>
-  chatItems: ChatItem[]
+  chatItems: readonly ChatItem[]
   // Active skill (persistent)
   activeSkill: ActiveSkill | null
   setActiveSkill: (v: ActiveSkill | null) => void
   // Interaction state
   awaitingApproval: boolean
   setAwaitingApproval: (v: boolean) => void
+  approvalRequest: ApprovalRequestPayload | null
   setApprovalRequest: (v: ApprovalRequestPayload | null) => void
   modificationText: string
   setModificationText: (v: string) => void
@@ -52,6 +57,7 @@ interface SendHandlersDeps {
   setSelectedOptions: (v: string[]) => void
   awaitingToolConfirmation: boolean
   setAwaitingToolConfirmation: (v: boolean) => void
+  toolConfirmationRequest: ToolConfirmationRequestPayload | null
   setToolConfirmationRequest: (v: ToolConfirmationRequestPayload | null) => void
   // Refs
   isProcessingApproval: React.MutableRefObject<boolean>
@@ -62,13 +68,15 @@ interface SendHandlersDeps {
   awaitingToolConfirmationRef: React.MutableRefObject<boolean>
   pendingApprovalToolId: React.MutableRefObject<string | null>
   pendingApprovalWaveId: React.MutableRefObject<string | null>
+  answerUndo: React.MutableRefObject<AnswerUndo>
   // WebSocket senders
-  sendQuery: (q: string) => void
+  /** `shown`: the text the chat shows for `q` when it differs (a chat skill's context is sent, not shown). */
+  sendQuery: (q: string, shown?: string) => void
   sendGuidance: (m: string) => void
   sendSkillInject: (payload: { skill_id: string; skill_name: string; content: string }) => void
   sendApproval: (decision: 'approve' | 'modify' | 'abort', modification?: string) => void
-  sendToolConfirmation: (decision: 'approve' | 'modify' | 'reject', modifications?: Record<string, any>) => void
-  sendFireteamMemberConfirmation: (wave_id: string, member_id: string, decision: 'approve' | 'reject', modifications?: Record<string, any>) => void
+  sendToolConfirmation: (decision: 'approve' | 'modify' | 'reject', modifications?: Record<string, unknown>) => void
+  sendFireteamMemberConfirmation: (wave_id: string, member_id: string, decision: 'approve' | 'reject', modifications?: Record<string, unknown>) => void
   sendAnswer: (answer: string) => void
   sendStop: () => void
   sendResume: () => void
@@ -79,9 +87,15 @@ interface SendHandlersDeps {
   projectId: string
   userId: string
   sessionId: string
-  createConversation: (sessionId: string) => Promise<any>
-  saveMessage: (type: string, data: any) => void
-  updateConvMeta: (updates: Record<string, any>) => Promise<void>
+  createConversation: (sessionId: string) => Promise<Conversation | null>
+  saveMessage: (type: string, data: unknown) => void
+  updateConvMeta: (updates: Record<string, unknown>) => Promise<void>
+  /**
+   * Drops a restore still reading (useConversationRestoration). Called first by everything that binds
+   * the session on screen or starts a run on it, so a restore answering later cannot move the socket
+   * to the saved session while that run streams into the one on screen.
+   */
+  cancelPendingRestore?: () => void
 }
 
 export function useSendHandlers(deps: SendHandlersDeps) {
@@ -90,17 +104,17 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     isLoading, setIsLoading, setIsStopped, setIsStopping,
     setChatItems, chatItems,
     activeSkill, setActiveSkill,
-    awaitingApproval, setAwaitingApproval, setApprovalRequest, modificationText, setModificationText,
+    awaitingApproval, setAwaitingApproval, approvalRequest, setApprovalRequest, modificationText, setModificationText,
     awaitingQuestion, setAwaitingQuestion, questionRequest, setQuestionRequest,
     answerText, setAnswerText, selectedOptions, setSelectedOptions,
-    awaitingToolConfirmation, setAwaitingToolConfirmation, setToolConfirmationRequest,
+    awaitingToolConfirmation, setAwaitingToolConfirmation, toolConfirmationRequest, setToolConfirmationRequest,
     isProcessingApproval, awaitingApprovalRef,
     isProcessingQuestion, awaitingQuestionRef,
     isProcessingToolConfirmation, awaitingToolConfirmationRef,
-    pendingApprovalToolId, pendingApprovalWaveId,
+    pendingApprovalToolId, pendingApprovalWaveId, answerUndo,
     sendQuery, sendGuidance, sendSkillInject, sendApproval, sendToolConfirmation, sendFireteamMemberConfirmation, sendAnswer, sendStop, sendResume, sendToolStop,
     conversationId, setConversationId, projectId, userId, sessionId,
-    createConversation, saveMessage, updateConvMeta,
+    createConversation, saveMessage, updateConvMeta, cancelPendingRestore,
   } = deps
 
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -121,11 +135,11 @@ export function useSendHandlers(deps: SendHandlersDeps) {
   const activateSkill = useCallback(async (skillId: string, skillName?: string): Promise<ChatSkillFull | null> => {
     let fullSkill: ChatSkillFull
     try {
-      const res = await fetch(`/api/users/${userId}/chat-skills/${skillId}`)
-      if (!res.ok) throw new Error('Failed to fetch skill content')
-      fullSkill = await res.json()
-    } catch {
-      addSystemMessage(`Failed to load Chat Skill${skillName ? ` '${skillName}'` : ''}. Please try again.`)
+      fullSkill = await fetchJson<ChatSkillFull>(`/api/users/${userId}/chat-skills/${skillId}`, undefined, 'Failed to fetch skill content')
+    } catch (err) {
+      // A 404 means the skill was deleted, which no retry fixes; the status tells it apart.
+      const reason = `Failed to load Chat Skill${skillName ? ` '${skillName}'` : ''}`
+      addSystemMessage(`${formatApiError({ ...toApiError(err, reason), reason })}. Please try again.`)
       return null
     }
 
@@ -169,11 +183,9 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     // Fetch all user chat skills
     let skills: ChatSkillSummary[]
     try {
-      const res = await fetch(`/api/users/${userId}/chat-skills`)
-      if (!res.ok) throw new Error('Failed to fetch chat skills')
-      skills = await res.json()
-    } catch {
-      addSystemMessage('Failed to fetch chat skills. Please try again.')
+      skills = await fetchJson<ChatSkillSummary[]>(`/api/users/${userId}/chat-skills`, undefined, 'Failed to fetch chat skills')
+    } catch (err) {
+      addSystemMessage(`${formatApiError({ ...toApiError(err, 'Failed to fetch chat skills'), reason: 'Failed to fetch chat skills' })}. Please try again.`)
       return
     }
 
@@ -297,7 +309,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
         }
 
         try {
-          sendQuery(finalQuestion)
+          sendQuery(finalQuestion, remainingMessage)
         } catch {
           setIsLoading(false)
         }
@@ -307,9 +319,48 @@ export function useSendHandlers(deps: SendHandlersDeps) {
       conversationId, projectId, sessionId, createConversation, setConversationId,
       setChatItems, setIsLoading, sendQuery, sendGuidance, saveMessage, updateConvMeta, chatItems])
 
+  // Start a node-scoped conversation: sends the wrapped node context + the
+  // user's request as the very first message of a fresh session. Mirrors the
+  // non-loading branch of handleSend; the caller guarantees a clean session.
+  // No title PATCH here: the by-session messages route titles the chat from
+  // the persisted user_message (see conversationTitleFromUserMessage).
+  const sendNodeContextQuery = useCallback(async (payload: { nodeLabel: string; context: string; request: string }) => {
+    const request = payload.request.trim()
+    if (!request) return
+    cancelPendingRestore?.()
+
+    const finalQuestion = wrapNodeContextQuery(payload.nodeLabel, payload.context, request)
+
+    if (!conversationId && projectId && userId && sessionId) {
+      const conv = await createConversation(sessionId)
+      if (conv) {
+        setConversationId(conv.id)
+        saveProjectSession(projectId, conv.id)
+      }
+    }
+
+    const userMessage: Message = {
+      type: 'message',
+      id: `user-${Date.now()}`,
+      role: 'user',
+      content: finalQuestion,
+      timestamp: new Date(),
+    }
+    setChatItems(prev => [...prev, userMessage])
+    setIsLoading(true)
+
+    try {
+      sendQuery(finalQuestion)
+    } catch {
+      setIsLoading(false)
+    }
+  }, [conversationId, projectId, userId, sessionId, createConversation, setConversationId,
+      setChatItems, setIsLoading, sendQuery, cancelPendingRestore])
+
   const handleSend = useCallback(async () => {
     const question = inputValue.trim()
     if (!question || awaitingApproval || awaitingQuestion || awaitingToolConfirmation) return
+    cancelPendingRestore?.()
 
     // Intercept /skill commands
     if (question.startsWith('/skill')) {
@@ -376,14 +427,14 @@ export function useSendHandlers(deps: SendHandlersDeps) {
       }
 
       try {
-        sendQuery(finalQuestion)
+        sendQuery(finalQuestion, question)
       } catch {
         setIsLoading(false)
       }
     }
   }, [inputValue, isLoading, awaitingApproval, awaitingQuestion, awaitingToolConfirmation,
       sendQuery, sendGuidance, sendSkillInject, activeSkill, handleSkillCommand, conversationId, projectId, userId, sessionId,
-      createConversation, saveMessage, updateConvMeta, chatItems,
+      createConversation, saveMessage, updateConvMeta, chatItems, cancelPendingRestore,
       setChatItems, setInputValue, setIsLoading, setConversationId])
 
   const handleApproval = useCallback((decision: 'approve' | 'modify' | 'abort') => {
@@ -407,6 +458,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
         : 'Aborted phase transition',
       timestamp: new Date(),
     }
+    answerUndo.current.approval = approvalRequest ? { request: approvalRequest, messageId: decisionMessage.id } : null
     setChatItems(prev => [...prev, decisionMessage])
 
     try {
@@ -419,7 +471,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     } finally {
       setTimeout(() => { isProcessingApproval.current = false }, 1000)
     }
-  }, [modificationText, sendApproval, awaitingApproval,
+  }, [modificationText, sendApproval, awaitingApproval, approvalRequest, answerUndo,
       setAwaitingApproval, setApprovalRequest, setIsLoading, setChatItems, setModificationText])
 
   const handleTimelineToolConfirmation = useCallback((itemId: string, decision: 'approve' | 'reject') => {
@@ -428,33 +480,35 @@ export function useSendHandlers(deps: SendHandlersDeps) {
 
     // Locate the pending card. Fireteam member escalations live inside
     // FireteamItem.members[*].planWaves; regular pending cards live at the
-    // top of chatItems.
-    let fireteamHit: {
-      fireteamId: string
-      memberId: string
-      fireteamIdx: number
-      memberIdx: number
-      waveIdx: number
-    } | null = null
+    // top of chatItems. Only ids leave this search: chatItems is the last
+    // rendered window, and the timeline's own one may have shifted since.
+    let fireteamHit: { fireteamId: string; memberId: string; wave: PlanWaveItem; waveIdx: number } | null = null
 
     for (let i = 0; i < chatItems.length && !fireteamHit; i++) {
       const it = chatItems[i]
       if (!('type' in it)) continue
       if (it.type !== 'fireteam') continue
       const ft = it as FireteamItem
-      for (let m = 0; m < ft.members.length; m++) {
-        const member = ft.members[m]
+      for (const member of ft.members) {
         const w = member.planWaves.findIndex(pw => pw.id === itemId)
         if (w >= 0) {
-          fireteamHit = {
-            fireteamId: ft.fireteam_id,
-            memberId: member.member_id,
-            fireteamIdx: i,
-            memberIdx: m,
-            waveIdx: w,
-          }
+          fireteamHit = { fireteamId: ft.fireteam_id, memberId: member.member_id, wave: member.planWaves[w], waveIdx: w }
           break
         }
+      }
+    }
+
+    if (fireteamHit) {
+      answerUndo.current.fireteam[fireteamUndoKey(fireteamHit.fireteamId, fireteamHit.memberId)] = {
+        wave: fireteamHit.wave,
+        waveIdx: fireteamHit.waveIdx,
+      }
+    } else {
+      answerUndo.current.toolConfirmation = {
+        request: toolConfirmationRequest,
+        item: chatItems.find((it: ChatItem) => it.id === itemId) ?? null,
+        toolId: pendingApprovalToolId.current,
+        waveId: pendingApprovalWaveId.current,
       }
     }
 
@@ -469,46 +523,16 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     }
 
     if (fireteamHit) {
-      // Nested fireteam escalation path.
-      setChatItems((prev: ChatItem[]) => {
-        const next = prev.slice()
-        const ft = next[fireteamHit!.fireteamIdx] as FireteamItem
-        const member = ft.members[fireteamHit!.memberIdx]
-        let updatedPlanWaves: PlanWaveItem[]
-        if (decision === 'reject') {
-          // Mark the wave as error so the operator sees the rejection record
-          // in the member's history.
-          const updatedWave: PlanWaveItem = {
-            ...member.planWaves[fireteamHit!.waveIdx],
-            status: 'error',
-            interpretation: 'Rejected by user',
-          }
-          updatedPlanWaves = [
-            ...member.planWaves.slice(0, fireteamHit!.waveIdx),
-            updatedWave,
-            ...member.planWaves.slice(fireteamHit!.waveIdx + 1),
-          ]
-        } else {
-          // Drop the pending card; the member resumes and will emit real
-          // tool events into its panel.
-          updatedPlanWaves = [
-            ...member.planWaves.slice(0, fireteamHit!.waveIdx),
-            ...member.planWaves.slice(fireteamHit!.waveIdx + 1),
-          ]
-        }
-        const updatedMember: FireteamMemberPanel = { ...member, planWaves: updatedPlanWaves }
-        next[fireteamHit!.fireteamIdx] = {
-          ...ft,
-          members: [
-            ...ft.members.slice(0, fireteamHit!.memberIdx),
-            updatedMember,
-            ...ft.members.slice(fireteamHit!.memberIdx + 1),
-          ],
-        }
-        return next
-      })
+      const { fireteamId, memberId } = fireteamHit
+      // A failed card update must not stop the answer or keep the lock, which every later
+      // confirmation of the chat waits on.
       try {
-        sendFireteamMemberConfirmation(fireteamHit.fireteamId, fireteamHit.memberId, decision)
+        setChatItems((prev: ChatItem[]) => withFireteamWaveDecided(prev, fireteamId, memberId, itemId, decision))
+      } catch (err) {
+        console.error('[fireteam] the confirmation card was not updated:', err)
+      }
+      try {
+        sendFireteamMemberConfirmation(fireteamId, memberId, decision)
       } catch {
         /* swallow; the registry entry will time out server-side */
       } finally {
@@ -532,22 +556,20 @@ export function useSendHandlers(deps: SendHandlersDeps) {
       pendingApprovalToolId.current = null
       pendingApprovalWaveId.current = null
     } else {
-      setChatItems((prev: ChatItem[]) => {
-        const matchingItem = prev.find(
-          (item: ChatItem) => 'type' in item && item.id === itemId
-            && (item.type === 'plan_wave' || item.type === 'tool_execution'),
-        )
-        if (matchingItem && 'type' in matchingItem) {
-          if (matchingItem.type === 'plan_wave') {
-            pendingApprovalWaveId.current = itemId
-            pendingApprovalToolId.current = null
-          } else {
-            pendingApprovalToolId.current = itemId
-            pendingApprovalWaveId.current = null
-          }
+      setChatItems((prev: ChatItem[]) => prev.map((item: ChatItem) => {
+        if (!('type' in item) || item.id !== itemId) return item
+        if (item.type === 'plan_wave') {
+          pendingApprovalWaveId.current = itemId
+          pendingApprovalToolId.current = null
+          return { ...item, approving: true }
         }
-        return prev
-      })
+        if (item.type === 'tool_execution') {
+          pendingApprovalToolId.current = itemId
+          pendingApprovalWaveId.current = null
+          return { ...item, approving: true }
+        }
+        return item
+      }))
     }
 
     try {
@@ -557,7 +579,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     } finally {
       setTimeout(() => { isProcessingToolConfirmation.current = false }, 1000)
     }
-  }, [chatItems, sendToolConfirmation, sendFireteamMemberConfirmation,
+  }, [chatItems, sendToolConfirmation, sendFireteamMemberConfirmation, toolConfirmationRequest, answerUndo,
       setAwaitingToolConfirmation, setToolConfirmationRequest, setIsLoading, setChatItems])
 
   const handleAnswer = useCallback(() => {
@@ -582,6 +604,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
       content: `Answer: ${answer}`,
       timestamp: new Date(),
     }
+    answerUndo.current.question = { request: questionRequest, messageId: answerMessage.id, answerText, selectedOptions }
     setChatItems(prev => [...prev, answerMessage])
 
     try {
@@ -595,7 +618,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
     } finally {
       setTimeout(() => { isProcessingQuestion.current = false }, 1000)
     }
-  }, [questionRequest, answerText, selectedOptions, sendAnswer, awaitingQuestion,
+  }, [questionRequest, answerText, selectedOptions, sendAnswer, awaitingQuestion, answerUndo,
       setAwaitingQuestion, setQuestionRequest, setIsLoading, setChatItems, setAnswerText, setSelectedOptions])
 
   const handleStop = useCallback(() => {
@@ -714,11 +737,12 @@ export function useSendHandlers(deps: SendHandlersDeps) {
   }, [chatItems, sendToolStop, setChatItems])
 
   const handleResume = useCallback(() => {
+    cancelPendingRestore?.()
     sendResume()
     setIsStopped(false)
     setIsStopping(false)
     setIsLoading(true)
-  }, [sendResume, setIsStopped, setIsStopping, setIsLoading])
+  }, [sendResume, setIsStopped, setIsStopping, setIsLoading, cancelPendingRestore])
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -748,6 +772,7 @@ export function useSendHandlers(deps: SendHandlersDeps) {
   return {
     inputRef,
     handleSend,
+    sendNodeContextQuery,
     handleApproval,
     handleTimelineToolConfirmation,
     handleAnswer,

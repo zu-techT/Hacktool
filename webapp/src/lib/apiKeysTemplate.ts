@@ -16,10 +16,11 @@
  */
 
 import { credentialField } from './credentialFields'
+import { ROTATION_TOOL_NAMES } from './rotationTools'
 
 const MAX_FILE_SIZE = 100 * 1024 // 100 KB
 
-const ALLOWED_KEY_FIELDS = [
+export const ALLOWED_KEY_FIELDS = [
   // GitHub & Supply Chain
   'githubAccessToken',
   'supplyChainGithubToken',
@@ -76,52 +77,17 @@ const ALLOWED_KEY_FIELDS = [
   'trufflehogGitToken',
 ] as const
 
-const ALLOWED_TUNNEL_FIELDS = [
+export const ALLOWED_TUNNEL_FIELDS = [
   'ngrokAuthtoken',
   'chiselServerUrl',
   'chiselAuth',
 ] as const
 
-const ALLOWED_ROTATION_TOOLS = [
-  'tavily', 'shodan', 'serp', 'nvd', 'vulners', 'urlscan',
-  'fofa', 'otx', 'netlas', 'virustotal', 'zoomeye', 'criminalip',
-  'securitytrails', 'viewdns',
-  'quake', 'hunter', 'publicwww', 'hunterhow', 'onyphe', 'driftnet', 'wpscan',
-  'pdcp',
-] as const
-
 /**
- * Labels for the keys the API Keys tab renders inline. The keys that live in a
- * credential drawer take their label from the catalogue instead, so there is
- * exactly one place to change any given one.
+ * Labels for the tunnel settings, which are not credentials of a tool. Every other key takes
+ * its label from the catalogue, so there is exactly one place to change any given one.
  */
 const INLINE_KEY_LABELS: Record<string, string> = {
-  tavilyApiKey: 'Tavily API Key',
-  shodanApiKey: 'Shodan API Key',
-  serpApiKey: 'SerpAPI Key',
-  wpscanApiToken: 'WPScan API Token',
-  pdcpApiKey: 'PDCP API Key',
-  nvdApiKey: 'NVD API Key',
-  vulnersApiKey: 'Vulners API Key',
-  urlscanApiKey: 'URLScan API Key',
-  censysApiToken: 'Censys API Token',
-  censysOrgId: 'Censys Organization ID',
-  fofaApiKey: 'FOFA API Key',
-  otxApiKey: 'AlienVault OTX Key',
-  netlasApiKey: 'Netlas API Key',
-  virusTotalApiKey: 'VirusTotal API Key',
-  zoomEyeApiKey: 'ZoomEye API Key',
-  criminalIpApiKey: 'Criminal IP API Key',
-  securitytrailsApiKey: 'SecurityTrails API Key',
-  viewdnsApiKey: 'ViewDNS API Key',
-  quakeApiKey: 'Quake API Key',
-  hunterApiKey: 'Hunter API Key',
-  publicWwwApiKey: 'PublicWWW API Key',
-  hunterHowApiKey: 'HunterHow API Key',
-  googleApiKey: 'Google Custom Search API Key',
-  googleApiCx: 'Google Custom Search CX',
-  onypheApiKey: 'Onyphe API Key',
-  driftnetApiKey: 'Driftnet API Key',
   ngrokAuthtoken: 'ngrok Auth Token',
   chiselServerUrl: 'Chisel Server URL',
   chiselAuth: 'Chisel Auth',
@@ -142,10 +108,15 @@ function labelIndex(fields: readonly string[]): Map<string, string> {
   return index
 }
 
-const KEY_BY_TEMPLATE_NAME = labelIndex(ALLOWED_KEY_FIELDS)
+/** A label a key had before it was renamed: a template filled in under it still imports. */
+const RENAMED_KEY_LABELS: Record<string, string> = {
+  'GitHub Secret Hunt Token': 'githubAccessToken',
+}
+
+const KEY_BY_TEMPLATE_NAME = new Map([...labelIndex(ALLOWED_KEY_FIELDS), ...Object.entries(RENAMED_KEY_LABELS)])
 const TUNNEL_BY_TEMPLATE_NAME = labelIndex(ALLOWED_TUNNEL_FIELDS)
 
-const ALLOWED_ROTATION_SET = new Set<string>(ALLOWED_ROTATION_TOOLS)
+const ALLOWED_ROTATION_SET = new Set<string>(ROTATION_TOOL_NAMES)
 
 // ---------------------------------------------------------------------------
 // Template generation
@@ -175,7 +146,7 @@ export function buildTemplate(
   const rotation: Record<string, { extraKeys: string[]; rotateEveryN: number } | { _comment: string }> = {
     _comment: 'Optional. Add extra keys for rotation. rotateEveryN = switch key every N API calls.' as never,
   }
-  for (const tool of ALLOWED_ROTATION_TOOLS) {
+  for (const tool of ROTATION_TOOL_NAMES) {
     rotation[tool] = { extraKeys: [], rotateEveryN: 10 }
   }
 

@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { rowCap } from '../rowCap'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
 import { getGraphSession } from '@/app/api/graph/neo4j'
 import { notMuted } from '@/lib/graphMute'
+import { reportCountable } from '@/lib/triage/reportable'
+import { DECLARED_ONLY } from '@/lib/declaredOnly'
 import { corroborateAttackFindings, type RawAttackRow } from '@/lib/report/aiAttackFindings'
+import { internalError } from '@/lib/routeErrors'
 
 function toNum(val: unknown): number | null {
   if (val == null) return null
@@ -18,8 +21,8 @@ function toNum(val: unknown): number | null {
  */
 export async function GET(request: NextRequest) {
   const pid = request.nextUrl.searchParams.get('projectId')
-  const __denied = await guardProject(pid || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'graph:read', { projectId: pid })
+  if (auth instanceof NextResponse) return auth
   if (!pid) return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
 
   const session = getGraphSession()
@@ -27,9 +30,10 @@ export async function GET(request: NextRequest) {
     // --- MCP tool-poisoning / exfiltration / annotation findings ---
     const findings = await session.run(
       `MATCH (v:Vulnerability {project_id: $pid, source: 'ai_surface_recon'})
-       WHERE ${notMuted('v')}
+       WHERE ${notMuted('v')} AND ${reportCountable('v')}
        OPTIONAL MATCH (e:Endpoint)-[:HAS_VULNERABILITY]->(v)
-       RETURN v.severity AS severity, v.type AS type, v.name AS name,
+       RETURN toString(id(v)) AS nodeId,
+              v.severity AS severity, v.type AS type, v.name AS name,
               v.ai_owasp_llm_id AS owasp, v.ai_atlas_technique AS atlas,
               v.ai_payload_class AS payloadClass, v.evidence AS evidence, v.id AS findingId,
               coalesce(e.baseurl, '') AS baseUrl, e.path AS endpointPath,
@@ -42,18 +46,22 @@ export async function GET(request: NextRequest) {
     const params = await session.run(
       `MATCH (p:Parameter {project_id: $pid}) WHERE p.is_ai_prompt_injectable = true
        OPTIONAL MATCH (e:Endpoint)-[:HAS_PARAMETER]->(p)
-       RETURN p.name AS name, coalesce(e.path, p.endpoint_path) AS endpointPath,
+       RETURN toString(id(p)) AS nodeId,
+              p.name AS name, coalesce(e.path, p.endpoint_path) AS endpointPath,
               coalesce(e.baseurl, p.baseurl) AS baseUrl,
               p.ai_tool_arg_path AS toolArgPath, p.position AS position,
-              p.updated_at AS updatedAt
+              p.updated_at AS updatedAt,
+              ${DECLARED_ONLY('e')} AS declaredOnly
        ORDER BY p.name LIMIT ${rowCap()}`,
       { pid })
 
     // --- RAG ingestion points (indirect-prompt-injection vectors) ---
     const rag = await session.run(
       `MATCH (ep:Endpoint {project_id: $pid}) WHERE ep.is_ai_rag_ingest = true
-       RETURN ep.baseurl AS baseUrl, ep.path AS path, ep.method AS method,
-              ep.ai_interface_type AS interfaceType, ep.updated_at AS updatedAt
+       RETURN toString(id(ep)) AS nodeId,
+              ep.baseurl AS baseUrl, ep.path AS path, ep.method AS method,
+              ep.ai_interface_type AS interfaceType, ep.updated_at AS updatedAt,
+              ${DECLARED_ONLY('ep')} AS declaredOnly
        ORDER BY ep.baseurl, ep.path LIMIT ${rowCap()}`,
       { pid })
 
@@ -63,7 +71,8 @@ export async function GET(request: NextRequest) {
        OPTIONAL MATCH (p:Port)-[:HAS_TECHNOLOGY]->(t)
        OPTIONAL MATCH (ip:IP)-[:HAS_PORT]->(p)
        WITH t, [hp IN collect(DISTINCT (ip.address + ':' + toString(p.number))) WHERE hp <> ':'] AS hostPorts
-       RETURN t.name AS name, t.category AS category, t.version AS version, hostPorts AS exposedOn,
+       RETURN toString(id(t)) AS nodeId,
+              t.name AS name, t.category AS category, t.version AS version, hostPorts AS exposedOn,
               t.updated_at AS updatedAt
        ORDER BY t.category, t.name LIMIT ${rowCap()}`,
       { pid })
@@ -72,7 +81,8 @@ export async function GET(request: NextRequest) {
     const unauth = await session.run(
       `MATCH (ep:Endpoint {project_id: $pid})
        WHERE ep.ai_interface_type = 'mcp' AND coalesce(ep.ai_mcp_auth_required, false) = false
-       RETURN ep.baseurl AS baseUrl, ep.path AS path, ep.ai_mcp_server_name AS serverName,
+       RETURN toString(id(ep)) AS nodeId,
+              ep.baseurl AS baseUrl, ep.path AS path, ep.ai_mcp_server_name AS serverName,
               ep.ai_mcp_tool_count AS toolCount, ep.updated_at AS updatedAt
        ORDER BY ep.baseurl LIMIT ${rowCap()}`,
       { pid })
@@ -83,7 +93,7 @@ export async function GET(request: NextRequest) {
     const tested = await session.run(
       `MATCH (v:Vulnerability {project_id: $pid})
        WHERE v.source IN ['garak', 'pyrit', 'giskard', 'promptfoo']
-         AND ${notMuted('v')}
+         AND ${notMuted('v')} AND ${reportCountable('v')}
        OPTIONAL MATCH (parent)-[:HAS_VULNERABILITY]->(v)
        // One row per finding even when it has several parents (Endpoint + IP);
        // prefer the most specific parent so corroboration isn't double-counted.
@@ -93,7 +103,8 @@ export async function GET(request: NextRequest) {
                       WHEN 'BaseURL' IN labels(parent) THEN 1
                       ELSE 2 END)
        WITH v, head(collect(parent)) AS parent
-       RETURN v.source AS source, v.severity AS severity, v.type AS type,
+       RETURN toString(id(v)) AS nodeId,
+              v.source AS source, v.severity AS severity, v.type AS type,
               v.ai_owasp_llm_id AS owaspLlmId, v.ai_asr AS asr, v.ai_trials AS trials,
               v.ai_payload_class AS payloadClass, v.ai_transcript_ref AS transcriptRef,
               v.evidence AS evidence, v.ai_probe_pack_version AS probePackVersion,
@@ -111,10 +122,12 @@ export async function GET(request: NextRequest) {
       probePackVersion: (r.get('probePackVersion') as string) || null,
       target: (r.get('target') as string) || null, endpointPath: (r.get('endpointPath') as string) || null,
       updatedAt: r.get('updatedAt') ?? null,
+      nodeId: (r.get('nodeId') as string | null) ?? null,
     }))
 
     const sheets = {
       testedVulns: corroborateAttackFindings(rawTested).map(f => ({
+        nodeId: f.nodeId ?? null,
         severity: f.severity,
         owasp: f.owaspLlmId,
         attack: f.attackChip,
@@ -126,6 +139,7 @@ export async function GET(request: NextRequest) {
         updatedAt: f.updatedAt ?? null,
       })),
       findings: findings.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         severity: r.get('severity'), type: r.get('type'), name: r.get('name'),
         owasp: r.get('owasp'), atlas: r.get('atlas'), payloadClass: r.get('payloadClass'),
         evidence: r.get('evidence'), findingId: r.get('findingId'),
@@ -133,21 +147,27 @@ export async function GET(request: NextRequest) {
         updatedAt: r.get('updatedAt') ?? null,
       })),
       injectableParams: params.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         name: r.get('name'), endpointPath: r.get('endpointPath'), baseUrl: r.get('baseUrl'),
         toolArgPath: r.get('toolArgPath'), position: r.get('position'),
+        declaredOnly: r.get('declaredOnly') === true,
         updatedAt: r.get('updatedAt') ?? null,
       })),
       ragPoints: rag.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         baseUrl: r.get('baseUrl'), path: r.get('path'), method: r.get('method'),
         interfaceType: r.get('interfaceType'),
+        declaredOnly: r.get('declaredOnly') === true,
         updatedAt: r.get('updatedAt') ?? null,
       })),
       exposedRuntimes: exposed.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         name: r.get('name'), category: r.get('category'), version: r.get('version'),
         exposedOn: (r.get('exposedOn') as string[]) || [],
         updatedAt: r.get('updatedAt') ?? null,
       })),
       unauthenticatedMcp: unauth.records.map((r: { get: (key: string) => unknown }) => ({
+        nodeId: (r.get('nodeId') as string | null) ?? null,
         baseUrl: r.get('baseUrl'), path: r.get('path'), serverName: r.get('serverName'),
         toolCount: toNum(r.get('toolCount')),
         updatedAt: r.get('updatedAt') ?? null,
@@ -166,9 +186,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (error) {
-    console.error('Red-zone aiRisk error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Query failed' }, { status: 500 })
+    return internalError(error, 'Query failed', { log: 'Red-zone aiRisk error' })
   } finally {
     await session.close()
   }

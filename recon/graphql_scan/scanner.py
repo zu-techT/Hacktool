@@ -17,13 +17,36 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .discovery import discover_graphql_endpoints, filter_by_roe
+from .discovery import discover_graphql_endpoints, filter_by_roe, roe_settings_for
 from .introspection import (
     test_introspection, extract_operations, calculate_schema_hash,
-    detect_sensitive_fields
+    detect_sensitive_fields, CERT_REFUSED
 )
 from .normalizers import normalize_introspection_finding, aggregate_findings
 from .auth import build_auth_headers
+from recon.helpers import request_pacer
+
+
+class _PacedRetry(Retry):
+    """A retry is one more request: it takes its own slot of the RoE pacer."""
+
+    def sleep(self, response=None) -> None:
+        request_pacer.back_off_on_429(response)
+        super().sleep(response)
+        request_pacer.acquire()
+
+
+class _PacedAdapter(HTTPAdapter):
+    """Every request of the session, each redirect hop included, takes a slot of
+    the process-wide RoE pacer first. GRAPHQL_RATE_LIMIT only spaces the
+    endpoints' start; the requests inside each one, across the concurrent
+    workers, are what the ceiling counts."""
+
+    def send(self, request, *args, **kwargs):
+        request_pacer.acquire()
+        response = super().send(request, *args, **kwargs)
+        request_pacer.back_off_on_429(response)
+        return response
 
 
 def _build_retry_session(retry_count: int, backoff: float) -> requests.Session:
@@ -35,21 +58,36 @@ def _build_retry_session(retry_count: int, backoff: float) -> requests.Session:
     """
     retry_count = max(0, min(10, int(retry_count)))  # clamp 0-10
     backoff = max(0.0, min(10.0, float(backoff)))    # clamp 0-10 seconds
-    retry = Retry(
+    retry = _PacedRetry(
         total=retry_count,
         backoff_factor=backoff,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=frozenset(["GET", "POST"]),
         raise_on_status=False,
     )
-    adapter = HTTPAdapter(max_retries=retry)
+    adapter = _PacedAdapter(max_retries=retry)
     session = requests.Session()
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return session
 
 
+# The run's report scope while run_graphql_scan runs (one scan per process).
+_GQL_SCOPE = None
+
+
 def run_graphql_scan(combined_result: dict, settings: dict) -> dict:
+    """Run the GraphQL scan; see _run_graphql_scan. Owns the host-health scope."""
+    global _GQL_SCOPE
+    from recon.helpers import circuit_breaker as _cb
+    _GQL_SCOPE = _cb.scope((), label="GraphQL", unit="host(s)")
+    try:
+        return _run_graphql_scan(combined_result, settings)
+    finally:
+        _GQL_SCOPE = None
+
+
+def _run_graphql_scan(combined_result: dict, settings: dict) -> dict:
     """
     Run GraphQL security scan on discovered endpoints.
 
@@ -124,9 +162,10 @@ def run_graphql_scan(combined_result: dict, settings: dict) -> dict:
         combined_result['graphql_scan'] = graphql_results
         return combined_result
 
-    # Filter by RoE
-    roe_settings = combined_result.get('metadata', {}).get('roe', {})
-    in_scope_endpoints = filter_by_roe(discovered_endpoints, roe_settings)
+    # Filter by RoE: the run's own settings first. Full recon stamps no
+    # metadata.roe (only partial recon's graph builder does), so reading that
+    # alone applied no exclusion at all in a full scan.
+    in_scope_endpoints = filter_by_roe(discovered_endpoints, roe_settings_for(combined_result, settings))
     skipped_count = len(discovered_endpoints) - len(in_scope_endpoints)
 
     if skipped_count > 0:
@@ -230,6 +269,12 @@ def run_graphql_scan(combined_result: dict, settings: dict) -> dict:
             except Exception as e:
                 print(f"[!][GraphQL] Error testing {endpoint}: {str(e)}")
 
+    _note_certificate_refused_hosts(graphql_results)
+    # Hosts skipped as unreachable: the prune keeps their previous findings.
+    if _GQL_SCOPE is not None:
+        _GQL_SCOPE.finish("graphql_scan", host_source="graphql_scan",
+                          payload=graphql_results)
+
     # Aggregate vulnerability statistics
     vuln_summary = aggregate_findings(graphql_results['vulnerabilities'])
     graphql_results['summary']['vulnerabilities_found'] = vuln_summary['total_findings']
@@ -254,6 +299,41 @@ def run_graphql_scan(combined_result: dict, settings: dict) -> dict:
               f"Info: {vuln_summary['by_severity']['info']}")
 
     return combined_result
+
+
+_GRAPHQL_SOURCES = ("graphql_scan", "graphql_cop")
+
+
+def _note_certificate_refused_hosts(graphql_results: dict) -> None:
+    """Keep GraphQL's earlier findings on the hosts whose certificate it refused.
+
+    With GRAPHQL_VERIFY_SSL on, such a host answered but GraphQL checked
+    nothing on it. The host is cut for GraphQL's own sources only (README
+    "Degrade by host before degrading by source"): the other modules reached
+    it, so their stale findings there are pruned as usual, and it is never
+    reported as down.
+    """
+    from recon.helpers import circuit_breaker as _cb
+    try:
+        hosts = sorted({
+            _cb.host_key(endpoint)
+            for endpoint, data in (graphql_results.get('endpoints') or {}).items()
+            if str((data or {}).get('error') or '').startswith(CERT_REFUSED)
+        } - {''})
+    except Exception:  # noqa: BLE001 - unknown hosts: keep every GraphQL finding
+        _cb.note_degraded("graphql_scan", sources=_GRAPHQL_SOURCES,
+                          reason="certificate-refused hosts unknown")
+        return
+    if not hosts:
+        return
+    _cb.note_degraded("graphql_scan", hosts=hosts, host_source=_GRAPHQL_SOURCES[0],
+                      aliases=_GRAPHQL_SOURCES[1:], source_only_hosts=True,
+                      reason="TLS certificate refused (GRAPHQL_VERIFY_SSL on)")
+    shown = ", ".join(_cb.safe_text(h) for h in hosts[:_cb.LOG_HOSTS_MAX])
+    if len(hosts) > _cb.LOG_HOSTS_MAX:
+        shown += f" (+{len(hosts) - _cb.LOG_HOSTS_MAX} more)"
+    print(f"[!][GraphQL] {len(hosts)} host(s) not checked, their TLS certificate was "
+          f"refused (Verify SSL is on); their earlier GraphQL findings are kept: {shown}")
 
 
 def run_graphql_scan_isolated(combined_result: dict, settings: dict) -> dict:
@@ -298,8 +378,21 @@ def test_single_endpoint(endpoint: str, auth_headers: dict,
         depth_limit: TypeRef fragment recursion depth for full introspection.
 
     Returns:
-        Dict with endpoint data and vulnerabilities
+        Dict with endpoint data and vulnerabilities, or None when the endpoint
+        is not GraphQL or its host is known unreachable this run.
     """
+    # Gate here, once per endpoint, never inside test_introspection (a leaf the
+    # tests drive with fixed responses): a host another module already found
+    # dead is skipped instead of costing ~4 guessed endpoints x retries.
+    try:
+        from recon.helpers import circuit_breaker as _cb
+        if _GQL_SCOPE is not None:
+            if not _GQL_SCOPE.allow_host(endpoint):
+                return None
+        elif not _cb.host_health.allow(endpoint):
+            return None
+    except Exception:  # noqa: BLE001 - a fault here tests as today
+        pass
     result = {
         'endpoint_data': {
             'tested': True,

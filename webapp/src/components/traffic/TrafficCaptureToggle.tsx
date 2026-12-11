@@ -1,70 +1,38 @@
 'use client'
 
-import { useEffect, useState } from 'react'
-import { Toggle, useToast } from '@/components/ui'
+import { Toggle } from '@/components/ui'
+import { useCaptureRouting } from './useCaptureRouting'
 
 /**
- * Per-project TrafficMind capture-routing toggle.
+ * Per-project TrafficMind capture-routing toggle, used by the settings matrix.
  *
- * Reads and writes the project's `captureProxyEnabled` flag directly (PUT
- * /api/projects/[id]) - the change applies immediately and takes effect on the
- * project's next session. Shows the current project name next to the switch so
- * the operator always knows which project they are toggling.
+ * Reads and writes the project's `captureProxyEnabled` flag through useCaptureRouting (PUT
+ * /api/projects/[id]) - the change applies immediately and takes effect on the project's next
+ * session. Shows the current project name next to the switch so the operator always knows which
+ * project they are toggling.
  *
- * `initialEnabled` lets a parent that already knows the value (e.g. the settings
- * matrix) skip the self-fetch; when omitted the component fetches it once.
+ * `initialEnabled` lets a parent that already knows the value (e.g. the settings matrix) skip the
+ * self-fetch; when omitted the component fetches it once. The save sends the row's `updatedAt` as it
+ * was read (`initialVersion`, or the self-fetch's): a value someone else changed since is refused,
+ * and the toggle then shows the row as it is now (step 5.2).
  */
 export function TrafficCaptureToggle({
   projectId,
   projectName,
   initialEnabled,
+  initialVersion,
   showName = true,
   size = 'default',
 }: {
   projectId: string
   projectName?: string | null
   initialEnabled?: boolean
+  /** The row's `updatedAt` when `initialEnabled` was read with it. */
+  initialVersion?: string | null
   showName?: boolean
   size?: 'small' | 'default' | 'large'
 }) {
-  const [enabled, setEnabled] = useState<boolean | null>(
-    initialEnabled === undefined ? null : initialEnabled
-  )
-  const [saving, setSaving] = useState(false)
-  const toast = useToast()
-
-  useEffect(() => {
-    if (initialEnabled !== undefined) { setEnabled(initialEnabled); return }
-    let cancelled = false
-    setEnabled(null)
-    if (!projectId) return
-    fetch(`/api/projects/${projectId}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((p) => { if (!cancelled && p) setEnabled(!!p.captureProxyEnabled) })
-      .catch(() => { if (!cancelled) setEnabled(false) })
-    return () => { cancelled = true }
-  }, [projectId, initialEnabled])
-
-  async function onToggle(next: boolean) {
-    if (saving || !projectId) return
-    const prev = enabled
-    setEnabled(next)
-    setSaving(true)
-    try {
-      const res = await fetch(`/api/projects/${projectId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ captureProxyEnabled: next }),
-      })
-      if (!res.ok) throw new Error(String(res.status))
-      toast.success(`Traffic capture ${next ? 'enabled' : 'disabled'}${projectName ? ` for ${projectName}` : ''}`)
-    } catch {
-      setEnabled(prev ?? false)
-      toast.error('Failed to update traffic capture setting')
-    } finally {
-      setSaving(false)
-    }
-  }
+  const { enabled, saving, setCapture } = useCaptureRouting({ projectId, projectName, initialEnabled, initialVersion })
 
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -76,7 +44,7 @@ export function TrafficCaptureToggle({
       )}
       <Toggle
         checked={!!enabled}
-        onChange={onToggle}
+        onChange={setCapture}
         disabled={enabled === null || saving}
         size={size}
         aria-label={`Toggle traffic capture${projectName ? ` for ${projectName}` : ''}`}

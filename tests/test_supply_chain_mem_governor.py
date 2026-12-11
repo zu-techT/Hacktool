@@ -32,9 +32,9 @@ sys.path.insert(0, ROOT)
 import resource_governor as rg
 from supply_chain_common import analyzer_dispatch as ad
 
-# Load recon/project_settings.py by PATH under a unique name. There are four
-# `project_settings.py` files in this repo (recon, agentic, supply_chain_scan,
-# ai_attack_surface_scan) and a bare `import project_settings` resolves to
+# Load recon/project_settings.py by PATH under a unique name. Several
+# `project_settings.py` files exist in this repo (recon, agentic, and several
+# scanners) and a bare `import project_settings` resolves to
 # whichever one reached sys.modules first: green alone, wrong module in a full
 # suite run. Same trick test_agent_mem_governor uses for the agentic copy.
 _spec = importlib.util.spec_from_file_location(
@@ -236,8 +236,11 @@ class TestImportMiningBudgets(SupplyChainGovBase):
     them: two real in-memory accumulators outside the governor entirely."""
 
     def test_keys_are_registered_as_byte_budget_keys(self):
-        self.assertIn('SUPPLY_CHAIN_IMPORT_MAX_FILES', ps._GOV_BUDGET_KEYS)
-        self.assertIn('SUPPLY_CHAIN_IMPORT_MAX_BYTES', ps._GOV_BUDGET_KEYS)
+        # The table moved into recon_settings/registry.yaml; project_settings
+        # queries it rather than holding a second copy.
+        budget = ps._gov_budget_keys()
+        self.assertIn('SUPPLY_CHAIN_IMPORT_MAX_FILES', budget)
+        self.assertIn('SUPPLY_CHAIN_IMPORT_MAX_BYTES', budget)
 
     def test_keys_have_shipped_defaults(self):
         self.assertEqual(ps.DEFAULT_SETTINGS['SUPPLY_CHAIN_IMPORT_MAX_FILES'], 200)

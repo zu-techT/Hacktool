@@ -6,8 +6,8 @@
  *                                    ("Save current as a version", Section 5)
  */
 import { NextRequest, NextResponse } from 'next/server'
+import { requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
-import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
 import { writeAudit } from '@/lib/audit'
 import {
   captureGraphSnapshot,
@@ -16,20 +16,20 @@ import {
 } from '@/lib/scanSnapshot'
 import { rotateToNextVersion } from '@/lib/scanTimeline'
 import { isActivationInProgress } from '@/lib/activationLock'
+import { CurrentVersionMovedError, GRAPH_LOCK_HOLDER_PHRASE, tryWithGraphLock } from '@/lib/projectGraphLock'
 import { describeScanWriters, describeSecondaryScanWriters } from '@/lib/graphWriters'
 import { applyRetentionSafe } from '@/lib/scanRetention'
 import { sanitizeVersionLabel } from '@/lib/scanVersionLabel'
+import { internalError, withRouteErrors } from '@/lib/routeErrors'
 
 interface RouteParams {
   params: Promise<{ id: string }>
 }
 
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+export const GET = withRouteErrors('Failed to list versions', async (request: NextRequest, { params }: RouteParams) => {
   const { id } = await params
-  const eff = await requireEffectiveUser()
-  if (eff instanceof NextResponse) return eff
-  const access = await requireProjectAccess(eff, id)
-  if (access instanceof NextResponse) return access
+  const auth = await requirePermission(request, 'recon:read', { projectId: id })
+  if (auth instanceof NextResponse) return auth
 
   try {
     // A project that predates the Scan Timeline gets its v1 (= the live graph)
@@ -46,12 +46,19 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       link_count: number | null
       created_at: Date
       snapshot_bytes: number | null
+      degraded_sources: number | null
     }>>`
-      SELECT id, seq, label, is_current, pinned, node_count, link_count, created_at,
-             octet_length(snapshot) AS snapshot_bytes
-      FROM scan_versions
-      WHERE project_id = ${id}
-      ORDER BY seq DESC
+      SELECT sv.id, sv.seq, sv.label, sv.is_current, sv.pinned, sv.node_count,
+             sv.link_count, sv.created_at,
+             octet_length(sv.snapshot) AS snapshot_bytes,
+             (SELECT sj.degraded_sources
+                FROM scan_jobs sj
+               WHERE sj.version_id = sv.id AND sj.kind = 'full_recon'
+               ORDER BY sj.created_at DESC
+               LIMIT 1) AS degraded_sources
+      FROM scan_versions sv
+      WHERE sv.project_id = ${id}
+      ORDER BY sv.seq DESC
     `
 
     return NextResponse.json({
@@ -65,6 +72,9 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
         linkCount: r.link_count,
         createdAt: r.created_at,
         snapshotBytes: r.snapshot_bytes ?? 0,
+        // Finding sources the run behind this version could not fully re-check
+        // (circuit breakers). null = unknown/complete, N>0 = partial.
+        degradedSources: r.degraded_sources,
         // A version with no bytes cannot be restored into Neo4j (4A.6). The
         // current version is the live graph, so it is never "activatable".
         activatable: !r.is_current && (r.snapshot_bytes ?? 0) > 0,
@@ -72,21 +82,28 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       activating: await isActivationInProgress(id),
     }, { headers: { 'Cache-Control': 'private, no-cache' } })
   } catch (error) {
-    console.error('[scanTimeline] version list failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to list versions' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to list versions', { log: '[scanTimeline] version list failed' })
   }
-}
+})
 
-export async function POST(request: NextRequest, { params }: RouteParams) {
+export const POST = withRouteErrors('Failed to save the current graph as a version', async (request: NextRequest, { params }: RouteParams) => {
   const { id } = await params
-  const eff = await requireEffectiveUser()
-  if (eff instanceof NextResponse) return eff
-  const access = await requireProjectAccess(eff, id)
-  if (access instanceof NextResponse) return access
+  const auth = await requirePermission(request, 'scan:versions', { projectId: id })
+  if (auth instanceof NextResponse) return auth
+  const eff = auth.effective
 
+  // S-4: held from the checks through the rotate, so neither a scan start nor an
+  // activation can change the graph or the current version in between.
+  const held = await tryWithGraphLock(id, 'version-save', () => saveCurrentAsVersion(request, id, eff.userId))
+  if (held.acquired) return held.value
+  const busy = GRAPH_LOCK_HOLDER_PHRASE[held.heldBy]
+  return NextResponse.json(
+    { error: `Cannot save a version while ${busy} for this project. Try again once it finishes.`, busy },
+    { status: 409 }
+  )
+})
+
+async function saveCurrentAsVersion(request: NextRequest, id: string, actorId: string): Promise<NextResponse> {
   // Freezing reads the whole live graph, so it must not run while anything is
   // rewriting it: an activation swap, or a scan/partial recon mid-write (Risk 1 -
   // a snapshot of a half-built graph is worse than no snapshot).
@@ -143,7 +160,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     await applyRetentionSafe(id)
 
     await writeAudit({
-      actorId: eff.userId,
+      actorId,
       action: 'scan-version.save-current',
       targetType: 'scanVersion',
       targetId: current.id,
@@ -155,10 +172,9 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       currentVersion: created,
     })
   } catch (error) {
-    console.error('[scanTimeline] save-current failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to save the current graph as a version' },
-      { status: 500 }
-    )
+    if (error instanceof CurrentVersionMovedError) {
+      return NextResponse.json({ error: error.message }, { status: 409 })
+    }
+    return internalError(error, 'Failed to save the current graph as a version', { log: '[scanTimeline] save-current failed' })
   }
 }

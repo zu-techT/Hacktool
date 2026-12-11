@@ -1,23 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { internalError } from '@/lib/routeErrors'
 import prisma from '@/lib/prisma'
 import { isInternalRequest } from '@/lib/session'
 import { requireEffectiveUser, requireConversationAccessBySession } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
+import { conversationRunRefusal } from '@/lib/authz/conversationRun'
+import { requireConversationRead } from '@/lib/authz/conversationAccess'
+
+/** A member as the agent posts it; `tools` is the current name of the `skills` column. */
+interface FireteamMemberInput {
+  memberIdKey: string
+  name: string
+  task?: string
+  tools?: string[]
+  skills?: string[]
+}
 
 // POST /api/conversations/by-session/[sessionId]/fireteams
 // Create a new Fireteam row and its FireteamMember rows. Called by the agent with
-// X-Internal-Key (carve-out); browser callers must own the session.
+// X-Internal-Key (carve-out, only on a conversation of the run's own person and
+// project); browser callers must own the session.
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ sessionId: string }> }
 ) {
   try {
     const { sessionId } = await params
+    const internal = isInternalRequest(request)
 
-    if (!isInternalRequest(request)) {
+    if (!internal) {
       const eff = await requireEffectiveUser()
       if (eff instanceof NextResponse) return eff
       const guard = await requireConversationAccessBySession(eff, sessionId)
       if (guard instanceof NextResponse) return guard
+      const auth = await requirePermission(request, 'agent:chat', { projectId: guard.conversation.projectId })
+      if (auth instanceof NextResponse) return auth
     }
 
     const body = await request.json()
@@ -47,6 +64,9 @@ export async function POST(
       conversation = await prisma.conversation.create({
         data: { userId, projectId, sessionId },
       })
+    } else if (internal) {
+      const refused = conversationRunRefusal(conversation, body, sessionId)
+      if (refused) return refused
     }
 
     const fireteam = await prisma.fireteam.create({
@@ -60,7 +80,7 @@ export async function POST(
         planRationale: planRationale ?? '',
         status: 'running',
         members: {
-          create: members.map((m: any) => ({
+          create: members.map((m: FireteamMemberInput) => ({
             memberIdKey: m.memberIdKey,
             name: m.name,
             task: m.task ?? '',
@@ -80,13 +100,13 @@ export async function POST(
 
     return NextResponse.json({ id: fireteam.id, members: fireteam.members.map(m => ({ id: m.id })) }, { status: 201 })
   } catch (error) {
-    console.error('Failed to create fireteam:', error)
-    return NextResponse.json({ error: 'Failed to create fireteam' }, { status: 500 })
+    return internalError(error, 'Failed to create fireteam')
   }
 }
 
 // GET /api/conversations/by-session/[sessionId]/fireteams
-// List all fireteams for a session. Used by frontend session resume.
+// List all fireteams for a session. Used by frontend session resume, and by a read-only view of another
+// person's conversation (step 5.8's rules, as the conversation's own GET).
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ sessionId: string }> }
@@ -97,8 +117,8 @@ export async function GET(
     if (!isInternalRequest(request)) {
       const eff = await requireEffectiveUser()
       if (eff instanceof NextResponse) return eff
-      const guard = await requireConversationAccessBySession(eff, sessionId)
-      if (guard instanceof NextResponse) return guard
+      const read = await requireConversationRead(request, eff, { sessionId })
+      if (read instanceof NextResponse) return read
     }
 
     const conversation = await prisma.conversation.findUnique({ where: { sessionId } })
@@ -112,7 +132,6 @@ export async function GET(
     })
     return NextResponse.json({ fireteams })
   } catch (error) {
-    console.error('Failed to list fireteams:', error)
-    return NextResponse.json({ error: 'Failed to list fireteams' }, { status: 500 })
+    return internalError(error, 'Failed to list fireteams')
   }
 }

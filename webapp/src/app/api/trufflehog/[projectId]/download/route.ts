@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requireLevel, requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
 import { readFile, readdir } from 'fs/promises'
 import path from 'path'
 import { TRUFFLEHOG_SOURCE_IDS } from '@/lib/trufflehogSources'
+import { internalError } from '@/lib/routeErrors'
 
 // Path to TruffleHog output directory (mounted volume or local path)
 const TRUFFLEHOG_OUTPUT_PATH = process.env.TRUFFLEHOG_OUTPUT_PATH || '/data/trufflehog-output'
@@ -55,8 +56,11 @@ async function findRunFiles(projectId: string): Promise<string[]> {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'recon:read', { projectId })
+    if (auth instanceof NextResponse) return auth
+    // A raw output (the secrets TruffleHog found): a read share needs Raw data & files (step 4.7).
+    const raw = requireLevel(auth, 'R*')
+    if (raw) return raw
 
     const project = await prisma.project.findUnique({
       where: { id: projectId },
@@ -99,11 +103,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       },
     })
   } catch (error) {
-    console.error('Error downloading TruffleHog data:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
-      { status: 500 },
-    )
+    return internalError(error, 'Failed to download Secret Multiscanner data', { log: 'Error downloading TruffleHog data' })
   }
 }
 
@@ -111,12 +111,16 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 export async function HEAD(request: NextRequest, { params }: RouteParams) {
   try {
     const { projectId } = await params
-    const __denied = await guardProject(projectId)
-    if (__denied) return __denied
+    const auth = await requirePermission(request, 'recon:read', { projectId })
+    if (auth instanceof NextResponse) return auth
+    const raw = requireLevel(auth, 'R*')
+    if (raw) return raw
 
     const files = await findRunFiles(projectId)
     return new NextResponse(null, { status: files.length > 0 ? 200 : 404 })
-  } catch {
+  } catch (error) {
+    // A HEAD answer has no body, so the cause only reaches the log.
+    console.error('Error checking TruffleHog data:', error)
     return new NextResponse(null, { status: 500 })
   }
 }

@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { guardProject } from '@/lib/access'
+import { requirePermission } from '@/lib/authz/guards'
+import { withRouteErrors } from '@/lib/routeErrors'
+import { agentErrorResponse, callAgent } from '../../agentProxy'
 
-const AGENT_API_URL = process.env.AGENT_API_URL || process.env.NEXT_PUBLIC_AGENT_API_URL || 'http://localhost:8080'
+const FAILED = 'Failed to reset'
 
-export async function POST(request: NextRequest) {
+export const POST = withRouteErrors(FAILED, async (request: NextRequest) => {
   let body: { projectId?: string }
   try {
     body = await request.json()
@@ -13,22 +15,15 @@ export async function POST(request: NextRequest) {
   if (!body.projectId) {
     return NextResponse.json({ error: 'projectId required' }, { status: 400 })
   }
-  const __denied = await guardProject(body.projectId || '')
-  if (__denied) return __denied
+  const auth = await requirePermission(request, 'workspace:write', { projectId: body.projectId || '' })
+  if (auth instanceof NextResponse) return auth
 
-  try {
-    const resp = await fetch(`${AGENT_API_URL}/workspace/reset`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-    const data = await resp.json()
-    return NextResponse.json(data, { status: resp.status })
-  } catch (error) {
-    console.error('workspace/reset proxy error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to reset' },
-      { status: 502 }
-    )
-  }
-}
+  const call = await callAgent('/workspace/reset', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }, FAILED)
+  if (!call.ok) return call.response
+  if (!call.res.ok) return agentErrorResponse(call.res, FAILED)
+  return NextResponse.json(await call.res.json())
+})

@@ -1,10 +1,15 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
-import { Loader2, Plus, Play, Pause, Trash2, CalendarClock } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { Loader2, Plus, Play, Pause, Trash2, CalendarClock, UserCheck } from 'lucide-react'
 import { useAlertModal, useToast, WikiInfoButton } from '@/components/ui'
 import { ScanQueuePanel, kindLabel } from './ScanQueuePanel'
 import { usePaged, Pager } from './pagination'
+import { scopeStartProblem } from '@/lib/scopeGroups'
+import { fetchJson, toApiError } from '@/lib/apiError'
+import { useRefusal } from '@/hooks/useRefusal'
+import { fetchProjectRow, useProjectRow } from '@/hooks/useProjectRow'
 import styles from './ScanScheduleTable.module.css'
 
 interface Schedule {
@@ -18,6 +23,20 @@ interface Schedule {
   enabled: boolean
   nextRunAt: string | null
   lastRunAt: string | null
+  /** Who created it (absent from an older server). */
+  createdBy?: Person | null
+  /**
+   * Why the schedule stopped itself (step 5.5): `actor_no_access` when the person it runs as lost
+   * access to the project, `ownership_transferred` when it was the old owner's and the project changed
+   * owner (step 5.12). Only a confirmation turns it back on. Absent from an older server.
+   */
+  pausedReason?: string | null
+}
+
+/** A person the timeline names: who created a schedule or started a run. */
+interface Person {
+  name: string | null
+  email: string
 }
 
 interface Job {
@@ -32,7 +51,12 @@ interface Job {
   createdAt: string
   nodeCount: number | null
   ramReason: string | null
+  /** Finding sources a full_recon could not fully re-check (circuit breakers).
+   *  null = unknown/complete, N>0 = partial. */
+  degradedSources: number | null
   version: { seq: number; label: string } | null
+  /** Who started it, where the run records it (absent from an older server). */
+  startedBy?: Person | null
 }
 
 interface ScanScheduleTableProps {
@@ -45,6 +69,10 @@ function fmt(iso: string | null): string {
   return Number.isNaN(d.getTime()) ? '-' : d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
 }
 
+function personLabel(p: Person | null | undefined): string {
+  return p ? p.name || p.email : '-'
+}
+
 function duration(job: Job): string {
   if (!job.startedAt || !job.finishedAt) return '-'
   const ms = new Date(job.finishedAt).getTime() - new Date(job.startedAt).getTime()
@@ -52,6 +80,10 @@ function duration(job: Job): string {
   const mins = Math.floor(ms / 60000)
   return mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`
 }
+
+// Both pauses wait for a confirmation, which makes the confirmer the schedule's actor (step 5.5): the
+// person it ran as lost access, or the project changed owner and it was the old owner's (step 5.12).
+const pausedForAccess = (s: Schedule) => s.pausedReason === 'actor_no_access' || s.pausedReason === 'ownership_transferred'
 
 function describeSchedule(s: Schedule): string {
   if (s.mode === 'once') return `once at ${fmt(s.runAt)}`
@@ -68,7 +100,10 @@ function describeSchedule(s: Schedule): string {
  * with the reason, rather than silently not happening.
  */
 export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
-  const { alertError, dangerConfirm } = useAlertModal()
+  const { alertError, confirm, dangerConfirm } = useAlertModal()
+  // A read share lists schedules and runs (recon:read) and changes none (step 4.11).
+  const scheduleRefusal = useRefusal('recon:schedule', projectId)?.text ?? null
+  const historyRefusal = useRefusal('scan:versions_delete', projectId)?.text ?? null
   const toast = useToast()
   const [schedules, setSchedules] = useState<Schedule[]>([])
   const [jobs, setJobs] = useState<Job[]>([])
@@ -79,6 +114,15 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
   // Run-history multi-select (checkboxes on the left of the history table).
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [clearing, setClearing] = useState(false)
+  // The paused-for-scope badge, from the project's saved scope (the shared row): computed live, not
+  // from run history, since an MCP rescope or an RoE apply pauses schedules too, and fixing the list
+  // must clear the badge at once.
+  const queryClient = useQueryClient()
+  const { data: projectRow } = useProjectRow(projectId)
+  const scopeProblem = useMemo(
+    () => (projectRow ? scopeStartProblem(projectRow as unknown as Parameters<typeof scopeStartProblem>[0]) : null),
+    [projectRow],
+  )
 
   // create form
   const [mode, setMode] = useState<Schedule['mode']>('interval')
@@ -96,20 +140,23 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
     if (!projectId) return
     setLoading(true)
     setLoadError(null)
+    // The row read again with the list, so the badge is checked live. Best-effort: the schedules
+    // load does not wait on it, and a failed read keeps the row held.
+    fetchProjectRow(queryClient, projectId).catch(() => {})
     try {
-      const res = await fetch(`/api/projects/${projectId}/schedules`)
-      const body = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(body.error || 'Failed to load schedules')
+      const body = await fetchJson<{ schedules?: Schedule[]; jobs?: Job[] }>(
+        `/api/projects/${projectId}/schedules`, undefined, 'Failed to load schedules',
+      )
       setSchedules(body.schedules ?? [])
       setJobs(body.jobs ?? [])
       // Drop any selection that no longer maps to a visible row.
       setSelected(new Set())
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err))
+      setLoadError(toApiError(err, 'Failed to load schedules').message)
     } finally {
       setLoading(false)
     }
-  }, [projectId])
+  }, [projectId, queryClient])
 
   useEffect(() => { load() }, [load])
 
@@ -117,7 +164,7 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
     if (!projectId) return
     setCreating(true)
     try {
-      const res = await fetch(`/api/projects/${projectId}/schedules`, {
+      await fetchJson(`/api/projects/${projectId}/schedules`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -128,15 +175,12 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
           ...(mode === 'interval' ? { intervalMinutes: Number(intervalMinutes) } : {}),
           ...(mode === 'cron' ? { cronExpr } : {}),
         }),
-      })
-      const body = await res.json()
-      if (!res.ok) {
-        alertError(String(body.error || 'Could not create the schedule'), 'Schedule not created')
-        return
-      }
+      }, 'Could not create the schedule')
       toast.info('Schedule created')
       setLabel('')
       load()
+    } catch (err) {
+      alertError(toApiError(err, 'Could not create the schedule').message, 'Schedule not created')
     } finally {
       setCreating(false)
     }
@@ -146,17 +190,43 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
     if (!projectId) return
     setBusyId(s.id)
     try {
-      const res = await fetch(`/api/projects/${projectId}/schedules/${s.id}`, {
+      await fetchJson(`/api/projects/${projectId}/schedules/${s.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
-      })
-      const body = await res.json()
-      if (!res.ok) {
-        alertError(String(body.error || 'Could not update the schedule'), 'Schedule')
-        return
-      }
+      }, 'Could not update the schedule')
       load()
+    } catch (err) {
+      alertError(toApiError(err, 'Could not update the schedule').message, 'Schedule')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  // A schedule paused because its actor lost access is taken over, never re-enabled as that person
+  // (D-13): the confirmation makes the person confirming its actor.
+  const confirmSchedule = async (s: Schedule) => {
+    if (!projectId) return
+    const why = s.pausedReason === 'ownership_transferred'
+      ? `The project changed owner and it ran as ${personLabel(s.createdBy)}, so it paused.`
+      : `${personLabel(s.createdBy)} no longer has access to this project, so it paused.`
+    const yes = await confirm(
+      `Run this schedule (${describeSchedule(s)}) as you from now on? ${why} Its next run is counted from now; ` +
+      'missed runs are not caught up.',
+      'Confirm schedule',
+    )
+    if (!yes) return
+    setBusyId(s.id)
+    try {
+      await fetchJson(`/api/projects/${projectId}/schedules/${s.id}/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }, 'Could not confirm the schedule')
+      toast.info('Schedule confirmed: it now runs as you')
+      load()
+    } catch (err) {
+      alertError(toApiError(err, 'Could not confirm the schedule').message, 'Schedule')
     } finally {
       setBusyId(null)
     }
@@ -171,14 +241,11 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
     if (!confirmed) return
     setBusyId(s.id)
     try {
-      const res = await fetch(`/api/projects/${projectId}/schedules/${s.id}`, { method: 'DELETE' })
-      const body = await res.json()
-      if (!res.ok) {
-        alertError(String(body.error || 'Could not delete the schedule'), 'Schedule')
-        return
-      }
+      await fetchJson(`/api/projects/${projectId}/schedules/${s.id}`, { method: 'DELETE' }, 'Could not delete the schedule')
       toast.info('Schedule deleted')
       load()
+    } catch (err) {
+      alertError(toApiError(err, 'Could not delete the schedule').message, 'Schedule')
     } finally {
       setBusyId(null)
     }
@@ -211,19 +278,16 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
     if (!confirmed) return
     setClearing(true)
     try {
-      const res = await fetch(`/api/projects/${projectId}/schedules/history`, {
+      const body = await fetchJson<{ deleted?: number }>(`/api/projects/${projectId}/schedules/history`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: Array.from(selected) }),
-      })
-      const body = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        alertError(String(body.error || 'Could not clear run history'), 'Run history')
-        return
-      }
+      }, 'Could not clear run history')
       const deleted = body.deleted ?? n
       toast.info(`Deleted ${deleted} run ${deleted === 1 ? 'record' : 'records'}`)
       load()
+    } catch (err) {
+      alertError(toApiError(err, 'Could not clear run history').message, 'Run history')
     } finally {
       setClearing(false)
     }
@@ -296,7 +360,8 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
             Label
             <input className={styles.input} value={label} maxLength={120} onChange={e => setLabel(e.target.value)} placeholder="optional" />
           </label>
-          <button className={styles.createBtn} onClick={create} disabled={creating || !projectId}>
+          <button className={styles.createBtn} onClick={create} disabled={creating || !projectId || !!scheduleRefusal}
+            title={scheduleRefusal ?? undefined}>
             {creating ? <Loader2 size={13} className={styles.spinner} /> : <Plus size={13} />}
             <span>Add schedule</span>
           </button>
@@ -306,12 +371,12 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
           <thead>
             <tr>
               <th>Label</th><th>Schedule</th><th>Previous graph</th>
-              <th>Next run</th><th>Last run</th><th>State</th><th>Actions</th>
+              <th>Next run</th><th>Last run</th><th>Created by</th><th>State</th><th>Actions</th>
             </tr>
           </thead>
           <tbody>
             {schedules.length === 0 && (
-              <tr><td colSpan={7} className={styles.empty}>No scheduled scans.</td></tr>
+              <tr><td colSpan={8} className={styles.empty}>No scheduled scans.</td></tr>
             )}
             {schedPage.slice.map(s => (
               <tr key={s.id}>
@@ -320,25 +385,52 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
                 <td>{s.scanMode === 'new' ? 'keep as version' : 'overwrite'}</td>
                 <td className={styles.muted}>{s.enabled ? fmt(s.nextRunAt) : '-'}</td>
                 <td className={styles.muted}>{fmt(s.lastRunAt)}</td>
+                <td className={styles.muted} title={s.createdBy?.email}>{personLabel(s.createdBy)}</td>
                 <td>
                   <span className={s.enabled ? styles.badgeOn : styles.badgeOff}>
                     {s.enabled ? 'Enabled' : 'Disabled'}
                   </span>
+                  {pausedForAccess(s) && (
+                    <span className={styles.accessBadge}>
+                      {s.pausedReason === 'ownership_transferred'
+                        ? <>paused: the project changed owner and it ran as {personLabel(s.createdBy)}; confirm to run it as you</>
+                        : <>paused: {personLabel(s.createdBy)} no longer has access to this project; confirm to run it as you</>}
+                    </span>
+                  )}
+                  {scopeProblem && (
+                    <span className={styles.scopeBadge} title={scopeProblem.message}>
+                      {s.enabled ? 'next run will be refused' : 'paused'}: the saved scope is no longer valid
+                      {scopeProblem.invalid.length > 0 && ` (${scopeProblem.invalid.map(i => i.entry).join(', ')})`}
+                      ; edit the target list{s.enabled ? '' : ' and re-enable'}
+                    </span>
+                  )}
                 </td>
                 <td className={styles.actions}>
-                  <button
-                    className={styles.iconBtn}
-                    disabled={busyId === s.id}
-                    onClick={() => patch(s, { enabled: !s.enabled })}
-                    title={s.enabled ? 'Disable' : 'Enable'}
-                  >
-                    {s.enabled ? <Pause size={13} /> : <Play size={13} />}
-                  </button>
+                  {pausedForAccess(s) && !s.enabled ? (
+                    <button
+                      className={styles.iconBtn}
+                      disabled={busyId === s.id || !!scopeProblem || !!scheduleRefusal}
+                      onClick={() => confirmSchedule(s)}
+                      title={scheduleRefusal ?? (scopeProblem ? 'Fix the target list before confirming' : 'Confirm: run it as you')}
+                      aria-label="Confirm schedule"
+                    >
+                      <UserCheck size={13} />
+                    </button>
+                  ) : (
+                    <button
+                      className={styles.iconBtn}
+                      disabled={busyId === s.id || (!s.enabled && !!scopeProblem) || !!scheduleRefusal}
+                      onClick={() => patch(s, { enabled: !s.enabled })}
+                      title={scheduleRefusal ? scheduleRefusal : s.enabled ? 'Disable' : scopeProblem ? 'Fix the target list before enabling' : 'Enable'}
+                    >
+                      {s.enabled ? <Pause size={13} /> : <Play size={13} />}
+                    </button>
+                  )}
                   <button
                     className={`${styles.iconBtn} ${styles.dangerBtn}`}
-                    disabled={busyId === s.id}
+                    disabled={busyId === s.id || !!scheduleRefusal}
                     onClick={() => remove(s)}
-                    title="Delete schedule"
+                    title={scheduleRefusal ?? 'Delete schedule'}
                   >
                     <Trash2 size={13} />
                   </button>
@@ -358,7 +450,8 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
         <div className={styles.historyHead}>
           <h3 className={styles.heading}>Run history</h3>
           {selected.size > 0 && (
-            <button className={styles.clearBtn} onClick={deleteSelected} disabled={clearing}>
+            <button className={styles.clearBtn} onClick={deleteSelected} disabled={clearing || !!historyRefusal}
+              title={historyRefusal ?? undefined}>
               {clearing ? <Loader2 size={13} className={styles.spinner} /> : <Trash2 size={13} />}
               <span>Delete selected ({selected.size})</span>
             </button>
@@ -378,12 +471,12 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
                 />
               </th>
               <th>Type</th><th>Trigger</th><th>Mode</th><th>Status</th><th>Version</th>
-              <th>Started</th><th>Duration</th><th className={styles.num}>Nodes</th><th>Reason</th>
+              <th>Started</th><th>Started by</th><th>Duration</th><th className={styles.num}>Nodes</th><th>Reason</th>
             </tr>
           </thead>
           <tbody>
             {jobs.length === 0 && (
-              <tr><td colSpan={10} className={styles.empty}>No scans recorded yet.</td></tr>
+              <tr><td colSpan={11} className={styles.empty}>No scans recorded yet.</td></tr>
             )}
             {historyPage.slice.map(j => (
               <tr key={j.id} className={selected.has(j.id) ? styles.rowSelected : undefined}>
@@ -407,9 +500,16 @@ export function ScanScheduleTable({ projectId }: ScanScheduleTableProps) {
                   }>
                     {j.status}
                   </span>
+                  {typeof j.degradedSources === 'number' && j.degradedSources > 0 && (
+                    <span className={styles.partialBadge}
+                      title="Some finding sources could not be fully re-checked this run">
+                      partial — {j.degradedSources} source{j.degradedSources === 1 ? '' : 's'} skipped
+                    </span>
+                  )}
                 </td>
                 <td className={styles.muted}>{j.version ? `v${j.version.seq}` : '-'}</td>
                 <td className={styles.muted}>{fmt(j.startedAt ?? j.createdAt)}</td>
+                <td className={styles.muted} title={j.startedBy?.email}>{personLabel(j.startedBy)}</td>
                 <td className={styles.muted}>{duration(j)}</td>
                 <td className={styles.num}>{j.nodeCount ?? '-'}</td>
                 <td className={styles.muted}>{j.ramReason ?? '-'}</td>

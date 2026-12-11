@@ -5,8 +5,8 @@
  * POST /api/projects/[id]/schedules   create a schedule (validated + RAM-checked)
  */
 import { NextRequest, NextResponse } from 'next/server'
+import { requireAlso, requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
-import { requireEffectiveUser, requireProjectAccess } from '@/lib/access'
 import { writeAudit } from '@/lib/audit'
 import {
   validateSchedule,
@@ -14,6 +14,8 @@ import {
   ScheduleValidationError,
 } from '@/lib/scanSchedule'
 import { fetchScanEnvelope } from '@/lib/scanEnvelope'
+import { IP_HOSTNAME_SELECT, scopeStartProblem } from '@/lib/scopeGroups'
+import { internalError, withRouteErrors } from '@/lib/routeErrors'
 
 interface RouteParams {
   params: Promise<{ id: string }>
@@ -24,12 +26,20 @@ interface RouteParams {
 // finished queue jobs) is capped, then merged and re-capped newest-first.
 const JOB_HISTORY_LIMIT = 1000
 
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+/** A person a schedule or run names, as the timeline shows them. */
+interface Person { name: string | null; email: string }
+
+async function peopleByIds(ids: Array<string | null>): Promise<Map<string, Person>> {
+  const wanted = [...new Set(ids.filter((id): id is string => typeof id === 'string' && id !== ''))]
+  if (wanted.length === 0) return new Map()
+  const rows = await prisma.user.findMany({ where: { id: { in: wanted } }, select: { id: true, name: true, email: true } })
+  return new Map(rows.map(r => [r.id, { name: r.name, email: r.email }]))
+}
+
+export const GET = withRouteErrors('Failed to list schedules', async (request: NextRequest, { params }: RouteParams) => {
   const { id } = await params
-  const eff = await requireEffectiveUser()
-  if (eff instanceof NextResponse) return eff
-  const access = await requireProjectAccess(eff, id)
-  if (access instanceof NextResponse) return access
+  const auth = await requirePermission(request, 'recon:read', { projectId: id })
+  if (auth instanceof NextResponse) return auth
 
   try {
     const [schedules, jobs, queueHistory] = await Promise.all([
@@ -59,9 +69,17 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
         take: JOB_HISTORY_LIMIT,
         select: {
           id: true, kind: true, status: true, error: true, blockedReason: true,
-          enqueuedAt: true, startedAt: true, finishedAt: true, scheduleId: true,
+          enqueuedAt: true, startedAt: true, finishedAt: true, scheduleId: true, userId: true,
         },
       }),
+    ])
+
+    // Who created each schedule and who started each run, where the row records it: on a shared
+    // project that is not always the reader (SH-24). Names only, read once for every row.
+    const people = await peopleByIds([
+      ...schedules.map(s => s.userId),
+      ...jobs.map(j => j.initiatedByUserId),
+      ...queueHistory.map(q => q.userId),
     ])
 
     // ScanJob status vocabulary, so one column reads consistently.
@@ -79,8 +97,10 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       createdAt: q.enqueuedAt,
       nodeCount: null,
       ramReason: q.error || q.blockedReason || null,
+      degradedSources: null,
       scheduleId: q.scheduleId,
       version: null,
+      startedBy: people.get(q.userId) ?? null,
     }))
 
     return NextResponse.json(
@@ -91,6 +111,7 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
           estimatedEnvelopeBytes: s.estimatedEnvelopeBytes === null
             ? null
             : Number(s.estimatedEnvelopeBytes),
+          createdBy: people.get(s.userId) ?? null,
         })),
         jobs: [
           ...jobs.map(j => ({
@@ -104,8 +125,10 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
             createdAt: j.createdAt,
             nodeCount: j.nodeCount,
             ramReason: j.ramReason,
+            degradedSources: j.degradedSources,
             scheduleId: j.scheduleId,
             version: j.version ? { seq: j.version.seq, label: j.version.label } : null,
+            startedBy: j.initiatedByUserId ? people.get(j.initiatedByUserId) ?? null : null,
           })),
           ...queueRuns,
         ]
@@ -115,22 +138,21 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       { headers: { 'Cache-Control': 'private, no-cache' } }
     )
   } catch (error) {
-    console.error('[scanTimeline] schedule list failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to list schedules' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to list schedules', { log: '[scanTimeline] schedule list failed' })
   }
-}
+})
 
-export async function POST(request: NextRequest, { params }: RouteParams) {
+export const POST = withRouteErrors('Failed to create the schedule', async (request: NextRequest, { params }: RouteParams) => {
   const { id } = await params
-  const eff = await requireEffectiveUser()
-  if (eff instanceof NextResponse) return eff
-  const access = await requireProjectAccess(eff, id)
-  if (access instanceof NextResponse) return access
+  const auth = await requirePermission(request, 'recon:schedule', { projectId: id })
+  if (auth instanceof NextResponse) return auth
+  const eff = auth.effective
 
   const body = await request.json().catch(() => null)
+  // A schedule starts a full recon later, as its author: the author must be able to start one.
+  const refused = requireAlso(auth, 'recon:scan')
+    ?? ((body as { scanMode?: unknown } | null)?.scanMode === 'overwrite' ? requireAlso(auth, 'recon:overwrite') : null)
+  if (refused) return refused
 
   let validated
   try {
@@ -140,6 +162,30 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: err.message }, { status: 400 })
     }
     throw err
+  }
+
+  // An enabled schedule on a scope the current rules refuse would only be
+  // refused and paused at its first run; say so now, as re-enabling one does.
+  // A disabled one may be created, to be enabled after the target is fixed.
+  if (validated.enabled) {
+    const project = await prisma.project.findUnique({
+      where: { id },
+      select: {
+        ipMode: true, domainBatchMode: true, domainBatchHosts: true, targetDomain: true, subdomainList: true,
+        engagementKind: true, ...IP_HOSTNAME_SELECT,
+      },
+    })
+    const problem = project ? scopeStartProblem(project) : null
+    if (problem) {
+      return NextResponse.json(
+        {
+          error: `${problem.message} Edit the target list, then create this schedule.`,
+          code: 'scope_invalid',
+          invalidEntries: problem.invalid,
+        },
+        { status: 422 },
+      )
+    }
   }
 
   try {
@@ -210,10 +256,6 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       },
     })
   } catch (error) {
-    console.error('[scanTimeline] schedule create failed:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to create the schedule' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to create the schedule', { log: '[scanTimeline] schedule create failed' })
   }
-}
+})

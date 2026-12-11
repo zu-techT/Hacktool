@@ -1,17 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requirePermission } from '@/lib/authz/guards'
 import prisma from '@/lib/prisma'
-import { requireEffectiveUser, assertOwner } from '@/lib/access'
+import { internalError } from '@/lib/routeErrors'
+import { assertOwner } from '@/lib/access'
+import { projectPresetForRead } from '@/lib/reconPresets/server'
+import { clearPresetBadges } from '@/lib/reconPresets/badges'
 
 interface RouteParams {
   params: Promise<{ id: string }>
 }
 
-export async function GET(_request: NextRequest, { params }: RouteParams) {
+export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
+    const auth = await requirePermission(request, 'self:presets')
+    if (auth instanceof NextResponse) return auth
+    const eff = auth.effective
 
     const preset = await prisma.userProjectPreset.findUnique({
       where: { id },
@@ -23,22 +28,21 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     const denied = assertOwner(eff, preset.userId)
     if (denied) return denied
 
-    return NextResponse.json(preset)
+    // The preset fields only: a preset stored before storage was filtered can
+    // carry a target or a credential, and applying ignores those anyway.
+    return NextResponse.json({ ...preset, settings: projectPresetForRead(preset.settings).settings })
   } catch (error) {
-    console.error('Failed to fetch preset:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to fetch preset' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to fetch preset')
   }
 }
 
-export async function DELETE(_request: NextRequest, { params }: RouteParams) {
+export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params
 
-    const eff = await requireEffectiveUser()
-    if (eff instanceof NextResponse) return eff
+    const auth = await requirePermission(request, 'preset:write')
+    if (auth instanceof NextResponse) return auth
+    const eff = auth.effective
 
     const preset = await prisma.userProjectPreset.findUnique({
       where: { id },
@@ -51,14 +55,15 @@ export async function DELETE(_request: NextRequest, { params }: RouteParams) {
     const denied = assertOwner(eff, preset.userId)
     if (denied) return denied
 
-    await prisma.userProjectPreset.delete({ where: { id } })
+    // The projects that loaded it keep their settings and lose only the badge
+    // that names it.
+    const badgesCleared = await prisma.$transaction(async tx => {
+      await tx.userProjectPreset.delete({ where: { id } })
+      return clearPresetBadges(tx, preset.userId, id)
+    })
 
-    return NextResponse.json({ success: true })
+    return NextResponse.json({ success: true, badgesCleared })
   } catch (error) {
-    console.error('Failed to delete preset:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to delete preset' },
-      { status: 500 }
-    )
+    return internalError(error, 'Failed to delete preset')
   }
 }

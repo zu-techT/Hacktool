@@ -16,6 +16,11 @@
  * state, not agent-run state. Chains are conversation-scoped and already purged
  * when their conversation goes away, so snapshotting them would both pollute
  * diffs and let an activation restore dead-session chains.
+ *
+ * The agent's own findings (`Vulnerability {source: 'agent'}`) are excluded too:
+ * they belong to the project, not to a scan, and outlive a version switch like
+ * the chains that evidence them; the activation re-anchors them to whatever the
+ * restored version holds.
  */
 import { gzipSync, gunzipSync } from 'zlib'
 import { randomUUID } from 'crypto'
@@ -24,6 +29,14 @@ import { getGraphSession } from '@/app/api/graph/neo4j'
 import { serializeGraphProperties } from '@/lib/graphSerialize'
 import { MUTED_LABEL } from '@/lib/graphMute'
 import { getNodeName, type FormattedGraphData, type Neo4jNode } from '@/app/api/graph/format'
+import {
+  NOT_A_REFERENCE_NODE,
+  PROJECT_RELATIONSHIPS_CYPHER,
+  REFERENCE_LABELS_PARAM,
+  referenceLinkOf,
+  splitCapturedRelationships,
+  type ReferenceLink,
+} from '@/lib/graphReferenceLinks'
 
 /** Agent-run (session) labels that are never part of a recon version. */
 export const SESSION_LABELS = [
@@ -33,6 +46,21 @@ export const SESSION_LABELS = [
   'ChainDecision',
   'ChainFailure',
 ] as const
+
+/**
+ * "Not an agent finding", as Cypher on the node variable `n`. One text for the
+ * capture and the activation's clear (graphRestore.ts), so a version never
+ * holds an agent finding and an activation never deletes one.
+ */
+export const AGENT_FINDING_PREDICATE = (n: string): string => {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)) throw new Error(`not a Cypher variable: ${n}`)
+  return `NOT (${n}:Vulnerability AND coalesce(${n}.source, '') = 'agent')`
+}
+
+/** The same test on a stored node: a version saved before D4 may still hold some. */
+export function isAgentFindingNode(node: { labels: string[]; properties: Record<string, unknown> }): boolean {
+  return node.labels.includes('Vulnerability') && node.properties?.source === 'agent'
+}
 
 export interface SnapshotNode {
   labels: string[]
@@ -50,6 +78,8 @@ export interface SnapshotRelationship {
 export interface SnapshotPayload {
   nodes: SnapshotNode[]
   relationships: SnapshotRelationship[]
+  /** Edges to the global CVE / MitreData / Capec nodes; absent in snapshots stored before them. */
+  referenceLinks?: ReferenceLink[]
 }
 
 export interface CapturedSnapshot extends SnapshotPayload {
@@ -57,6 +87,16 @@ export interface CapturedSnapshot extends SnapshotPayload {
   linkCount: number
   /** Per-primary-label node counts, for the Recon Delta scorecard. */
   summary: Record<string, number>
+  /**
+   * Each captured node's Neo4j internal id (`id(n)`), by `_exportId`: the Node
+   * ID the Recon Delta shows for a row on the live side.
+   *
+   * Kept OFF the nodes on purpose, so `serializeSnapshot` (nodes and
+   * relationships only) never stores it. An internal id is only true of the
+   * graph it was read from; after a rescan or an activation the number can
+   * belong to a different node, so a stored one would point at the wrong thing.
+   */
+  liveNodeIds: Map<string, string>
 }
 
 /** Hard ceiling on the stored (gzipped) snapshot. Refuse rather than bloat Postgres. */
@@ -98,17 +138,56 @@ export async function withSnapshotSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** `{ acquired: false }` means no slot was free; `fn` was never called. */
+export type TrySlotResult<T> = { acquired: true; value: T } | { acquired: false }
+
+/**
+ * `withSnapshotSlot`, but it REFUSES instead of queueing.
+ *
+ * The blocking variant is right for the UI and activation paths: a person
+ * waiting a few seconds for a version to swap in is the intended behaviour, and
+ * `waiters` is how that is arranged.
+ *
+ * It is wrong for a caller that can give up, and the reason is specific.
+ * `waiters` is unbounded and holds no notion of the caller still being there,
+ * so racing the acquire against a timer does not cancel anything: the abandoned
+ * waiter stays queued, is resolved when a slot frees, and then runs `fn()` to
+ * completion for a caller that left - an orphaned full graph capture nobody is
+ * awaiting, still holding a slot the UI needs. Rate limiting does not help
+ * either, since it bounds arrivals while the queue absorbs the rest and
+ * executes every one of them.
+ *
+ * So: acquire only if a slot is free right now, and otherwise say so. It is a
+ * plain check with no await before the increment, which is what makes it safe
+ * against the interleaving the `while` above exists for.
+ */
+export async function tryWithSnapshotSlot<T>(fn: () => Promise<T>): Promise<TrySlotResult<T>> {
+  if (running >= snapshotMaxConcurrency()) return { acquired: false }
+  running += 1
+  try {
+    return { acquired: true, value: await fn() }
+  } finally {
+    running -= 1
+    const next = waiters.shift()
+    if (next) next()
+  }
+}
+
 /**
  * Read the project's live recon graph in export fidelity.
  *
  * Same node + relationship queries the project exporter uses, plus the session
- * label exclusion. A relationship is kept only when BOTH endpoints are in the
- * captured node set, so chain→recon edges (and edges to global, project-less
- * enrichment nodes) drop out exactly as they do on export.
+ * label and agent finding exclusions. A relationship is kept only when BOTH
+ * endpoints are in the captured node set, so chain→recon edges, and an agent
+ * finding's parent and evidence edges, drop out exactly as they do on export.
+ * An edge to a global CVE / MitreData / Capec node is kept as a link record
+ * (graphReferenceLinks.ts); the node itself never is.
  *
- * The caller must guarantee no scan / partial recon / activation is writing the
- * graph (Sections 3.3 and 4A.3 enforce this via the activation lock), otherwise
- * the capture may be of a mid-write graph.
+ * Nothing here stops a writer, so a caller that stores the capture as a version
+ * must first check the writers (graphWriters.ts) while holding the project graph
+ * lock (projectGraphLock.ts) through its last write, as the scan start, the
+ * version save and the activation do; otherwise the capture may be of a
+ * mid-write graph.
  */
 export async function captureGraphSnapshot(projectId: string): Promise<CapturedSnapshot> {
   return withSnapshotSlot(async () => {
@@ -117,17 +196,23 @@ export async function captureGraphSnapshot(projectId: string): Promise<CapturedS
       const nodesResult = await session.run(
         `MATCH (n) WHERE n.project_id = $pid
            AND NONE(l IN labels(n) WHERE l IN $sessionLabels)
-         RETURN labels(n) as labels, properties(n) as props, elementId(n) as eid`,
-        { pid: projectId, sessionLabels: [...SESSION_LABELS] }
+           AND ${AGENT_FINDING_PREDICATE('n')}
+           AND ${NOT_A_REFERENCE_NODE}
+         RETURN labels(n) as labels, properties(n) as props, elementId(n) as eid,
+                toString(id(n)) as nid`,
+        { pid: projectId, sessionLabels: [...SESSION_LABELS], ...REFERENCE_LABELS_PARAM }
       )
 
       const elementIdToExportId = new Map<string, string>()
+      const liveNodeIds = new Map<string, string>()
       const summary: Record<string, number> = {}
 
       const nodes: SnapshotNode[] = nodesResult.records.map(record => {
         const eid = record.get('eid') as string
         const exportId = randomUUID()
         elementIdToExportId.set(eid, exportId)
+        const nid = record.get('nid')
+        if (typeof nid === 'string') liveNodeIds.set(exportId, nid)
         const labels = record.get('labels') as string[]
         const primary = functionalLabel(labels)
         summary[primary] = (summary[primary] || 0) + 1
@@ -138,32 +223,18 @@ export async function captureGraphSnapshot(projectId: string): Promise<CapturedS
         }
       })
 
-      const relsResult = await session.run(
-        `MATCH (a)-[r]->(b)
-         WHERE a.project_id = $pid OR b.project_id = $pid
-         RETURN elementId(a) as startId, elementId(b) as endId,
-                type(r) as relType, properties(r) as relProps`,
-        { pid: projectId }
-      )
-
-      const relationships: SnapshotRelationship[] = relsResult.records
-        .filter(record =>
-          elementIdToExportId.has(record.get('startId') as string) &&
-          elementIdToExportId.has(record.get('endId') as string)
-        )
-        .map(record => ({
-          startExportId: elementIdToExportId.get(record.get('startId') as string)!,
-          endExportId: elementIdToExportId.get(record.get('endId') as string)!,
-          type: record.get('relType') as string,
-          properties: serializeGraphProperties((record.get('relProps') as Record<string, unknown>) || {}),
-        }))
+      const relsResult = await session.run(PROJECT_RELATIONSHIPS_CYPHER, { pid: projectId })
+      const { relationships, referenceLinks } = splitCapturedRelationships(
+        relsResult.records, elementIdToExportId, serializeGraphProperties)
 
       return {
         nodes,
         relationships,
+        referenceLinks,
         nodeCount: nodes.length,
         linkCount: relationships.length,
         summary,
+        liveNodeIds,
       }
     } finally {
       await session.close()
@@ -175,6 +246,7 @@ export function serializeSnapshot(payload: SnapshotPayload): Buffer {
   return gzipSync(Buffer.from(JSON.stringify({
     nodes: payload.nodes,
     relationships: payload.relationships,
+    ...(payload.referenceLinks?.length ? { referenceLinks: payload.referenceLinks } : {}),
   })))
 }
 
@@ -183,6 +255,9 @@ export function deserializeSnapshot(buf: Buffer | Uint8Array): SnapshotPayload {
   return {
     nodes: Array.isArray(parsed?.nodes) ? parsed.nodes : [],
     relationships: Array.isArray(parsed?.relationships) ? parsed.relationships : [],
+    ...(Array.isArray(parsed?.referenceLinks)
+      ? { referenceLinks: parsed.referenceLinks.map(referenceLinkOf).filter(Boolean) as ReferenceLink[] }
+      : {}),
   }
 }
 
@@ -267,10 +342,13 @@ export function functionalLabel(labels: string[]): string {
  * delta a finding that vanished because somebody muted it would otherwise be
  * reported under `resolvedVulnerabilities`, i.e. as fixed. The STORED snapshot
  * keeps them, so mute still survives export, import and version-activate.
+ *
+ * An agent finding a version saved before D4 holds is dropped too, so the
+ * Recon Delta never reports one as resolved against a live capture that has none.
  */
 export function snapshotToGraphPayload(snapshot: SnapshotPayload): FormattedGraphData {
   const nodes = snapshot.nodes
-    .filter(n => !snapshotNodeIsMuted(n.labels))
+    .filter(n => !snapshotNodeIsMuted(n.labels) && !isAgentFindingNode(n))
     .map(n => ({
       id: n._exportId,
       name: getNodeName({ labels: n.labels, properties: n.properties } as Neo4jNode),

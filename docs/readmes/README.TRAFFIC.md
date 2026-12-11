@@ -65,12 +65,12 @@ become authoritative. Nothing a target ever touched is trusted to name a tenant.
 
 | Component | Container | Network | Holds secret? | Source |
 |---|---|---|---|---|
-| Capture proxy | `redamon-capture-proxy` | `pentest-net` only | No | [`scanners/capture_proxy/capture_addon.py`](../../scanners/capture_proxy/capture_addon.py) |
+| Capture proxy | `redamon-capture-proxy` | `pentest-net`, plus every live per-user Kali sandbox network | No | [`scanners/capture_proxy/capture_addon.py`](../../scanners/capture_proxy/capture_addon.py) |
 | Ingest worker | `redamon-traffic-ingest` | `redamon` only | Yes (scoped DB role) | [`scanners/capture_proxy/ingest_worker.py`](../../scanners/capture_proxy/ingest_worker.py) |
 | Tag primitive | (library, 3 copies) | n/a | key held by minters only | [`scanners/capture_proxy/redamon_ctx.py`](../../scanners/capture_proxy/redamon_ctx.py) |
 | Egress guard | (library, in proxy) | n/a | No | [`scanners/capture_proxy/egress.py`](../../scanners/capture_proxy/egress.py) |
 | Record shaping | (library, in proxy) | n/a | No | [`scanners/capture_proxy/capture_lib.py`](../../scanners/capture_proxy/capture_lib.py) |
-| Orchestrator control | `recon-orchestrator` | `redamon` + `pentest-net` | Yes | [`recon_orchestrator/container_manager.py:968`](../../recon_orchestrator/container_manager.py#L968) |
+| Orchestrator control | `recon-orchestrator` | `redamon` + `pentest-net` | Yes | [`recon_orchestrator/container_manager.py`](../../recon_orchestrator/container_manager.py) (`start_capture_proxy`) |
 | UI + API | `webapp` | `redamon` | Yes (full DSN) | [`webapp/src/app/traffic/`](../../webapp/src/app/traffic/) |
 | Agent tools | `agent` | `redamon` | Yes (full DSN) | [`agentic/traffic_tools.py`](../../agentic/traffic_tools.py) |
 
@@ -82,7 +82,8 @@ target-facing network with no credentials; the ingest worker is put on the
 internal network with a scoped role. They share only code.
 
 **Base image:** `python:3.12-slim` (Debian slim). Only two pip installs:
-`mitmproxy~=11.1` (the interception engine, used by the proxy role) and
+`mitmproxy==11.1.3` (the interception engine, used by the proxy role, pinned
+exactly because the addon relies on its internals) and
 `psycopg[binary]~=3.2` (Postgres driver, used only by the ingest role and unusable
 in the proxy since it has no route to Postgres and no credential). Everything else
 is Python stdlib.
@@ -99,8 +100,8 @@ is Python stdlib.
 
 ```mermaid
 flowchart LR
-    subgraph untrusted["pentest-net (untrusted, no secrets)"]
-        TOOL["offensive tool<br/>(katana, nuclei, curl,<br/>httpx, playwright...)"]
+    subgraph untrusted["pentest-net + each person's sandbox network (untrusted, no secrets)"]
+        TOOL["offensive tool<br/>(katana, nuclei, curl,<br/>httpx, playwright...)<br/>in recon or a Kali sandbox"]
         PROXY["redamon-capture-proxy<br/>mitmdump + addon"]
         TARGET["target host<br/>(attacker-controlled)"]
     end
@@ -139,14 +140,16 @@ carrying the tenant claim in a signed but as-yet-unverified form.
 ## 4. Stage 1: Producers and the signed context tag
 
 Capture is **off by default** and controlled by a **two-level gate**
-([`schema.prisma:129-142`](../../webapp/prisma/schema.prisma#L129-L142)):
+([`schema.prisma`](../../webapp/prisma/schema.prisma), the `captureProxyEnabled` columns):
 
 1. **Global capability switch** `UserSettings.captureProxyEnabled` (operator-level).
    Flipping this is what actually spawns or stops the proxy + ingest containers
    via the orchestrator. If it is off, no capture container runs at all.
-2. **Per-project routing gate** `Project.captureProxyEnabled` (the "HTTP Traffic
-   Capture" toggle in the project form,
-   [`TrafficCaptureSection.tsx`](../webapp/src/components/projects/ProjectForm/sections/TrafficCaptureSection.tsx)).
+2. **Per-project routing gate** `Project.captureProxyEnabled` (the "Traffic
+   capture" toggle in the project form's scan modules,
+   [`ScanModulesSection.tsx`](../../webapp/src/components/projects/ProjectForm/sections/ScanModulesSection.tsx),
+   and the per-project switch in the TrafficMind settings,
+   [`TrafficCaptureToggle.tsx`](../../webapp/src/components/traffic/TrafficCaptureToggle.tsx)).
    This decides whether *that project's* traffic is routed through the running
    proxy.
 
@@ -160,7 +163,7 @@ When capture is active, two independent minters attach the tag, each holding a
 ### The tag
 
 `X-Redamon-Ctx` is a compact, URL-safe, HMAC-SHA256 signed token
-([`redamon_ctx.py:60`](../../scanners/capture_proxy/redamon_ctx.py#L60)). Format:
+([`redamon_ctx.py`](../../scanners/capture_proxy/redamon_ctx.py), `sign_tag`). Format:
 `<b64url(canonical-json)>.<b64url(hmac)>`. The JSON is canonical (sorted keys,
 compact separators) so signer and verifier agree byte-for-byte, and only a
 whitelist of fields is carried so a caller cannot smuggle extra fields past the
@@ -177,7 +180,7 @@ Valid `source` values are exactly `{"recon", "agent"}`.
 ```mermaid
 sequenceDiagram
     participant Recon as recon container
-    participant Agent as agent / kali-sandbox
+    participant Agent as agent / the person's Kali sandbox
     participant Proxy as capture-proxy
     participant Ingest as traffic-ingest
 
@@ -203,12 +206,12 @@ by that claimed source, an attacker who holds neither key cannot forge a tag for
 either source. The proxy holds no key at all, so it can neither read nor forge the
 tag; it only carries it.
 
-**Recon minter** ([`recon/helpers/proxy_routing.py:104`](../../recon/helpers/proxy_routing.py#L104)):
+**Recon minter** ([`recon/helpers/proxy_routing.py`](../../recon/helpers/proxy_routing.py)):
 `get_capture_routing(tool, phase)` signs with `SCANNER_API_KEY`, `source="recon"`,
 carrying project/user/run IDs, tool, phase. Initialized once per run via
 `proxy_routing.configure(settings)`.
 
-**Agent minter** ([`agentic/tools.py:1780`](../../agentic/tools.py#L1780)):
+**Agent minter** ([`agentic/tools.py`](../../agentic/tools.py)):
 `_build_redamon_ctx(tool_name)` signs with `INTERNAL_API_KEY`, `source="agent"`,
 pulling project / user / session from ContextVars (never from LLM arguments). The
 tag is injected as a stripped `_redamon_ctx` kwarg the model never sees.
@@ -225,8 +228,9 @@ on the direct (non-proxy) path, so internal identifiers cannot leak to a target.
 | nuclei | `-proxy` + `-H` | same |
 | ffuf | `-x` + `-H` | same |
 | hakrawler | `-proxy` + `-H` | same |
-| kiterunner | `--proxy` + `-H` | same |
+| kiterunner method detection (httpx) | `-proxy` + `-H` | same |
 | arjun | `HTTP_PROXY` env + `--headers` | same |
+| openapi | `requests` `proxies=` + `X-Redamon-Ctx` header, set in the same branch as the proxy | same |
 | agent curl | `-x` + `-H` | `redamon-capture-proxy:8888` (DNS) |
 | agent httpx | `-proxy` + `-H` | same |
 | agent playwright | launch `proxy={server}` + `extra_http_headers` (both wrapped and self-contained scripts) | same |
@@ -239,7 +243,7 @@ on the direct (non-proxy) path, so internal identifiers cannot leak to a target.
 Eight agent tools are routed: `execute_curl`, `execute_httpx`,
 `execute_playwright`, plus the HTTP recon/exploit tools `execute_nuclei`,
 `execute_katana`, `execute_ffuf`, `execute_arjun`, `execute_wpscan`
-(`_CAPTURE_ROUTED_TOOLS`, [`agentic/tools.py:63`](../../agentic/tools.py#L63)). These
+(`_CAPTURE_ROUTED_TOOLS`, [`agentic/tools.py`](../../agentic/tools.py)). These
 mirror the recon pipeline so the agent's own crawl/fuzz/scan traffic is captured,
 searchable, and replayable. For the `-H`-repeatable tools (nuclei/katana/ffuf) the
 flag + header are appended like curl/httpx; `wpscan`/`arjun` merge the tag into a
@@ -250,10 +254,14 @@ query_graph, and so on) goes direct with no tag, by design.
 **Inherent blind spot.** `kali_shell` (arbitrary `bash -c`), `execute_code`
 (arbitrary interpreters), and `metasploit_console` HTTP modules run
 attacker-defined commands, so no per-tool flag can force them through the proxy.
-Closing this needs container-level transparent egress on the kali-sandbox plus a
+Closing this needs container-level transparent egress on the Kali sandboxes plus a
 default-identity tag, tracked as future hardening. Recon-side Python probes
 (`security_checks`, cache-scan/WCVS, GraphQL, JS/AI-surface fetchers) and the
-`ai_attack_surface_scan` container are likewise not yet routed.
+`ai_attack_surface_scan` container are likewise not yet routed, and so is
+Kiterunner's brute force: `kr scan` (v1.0.2) has no proxy flag and ignores the
+proxy environment variables, so under capture it runs direct, untagged (the tag
+rides only with the proxy), and logs that its requests are not captured. Only
+its httpx method-detection probes are routed.
 
 ### The Phase-0 side door
 
@@ -266,22 +274,53 @@ bodies (otherwise discarded after fingerprinting) before the proxy existed. It
 mints no `X-Redamon-Ctx` tag. So there are two ingest routes into the same table:
 the proxy/spool path and this direct-POST path.
 
+### The `operator` source (authenticated-session recording)
+
+A third source, `operator`, is the operator's own browser driven through the proxy
+to record a login. While a `RecordingSession` is active, the webapp emits an
+`active_recording` block (`{tag, scope_hosts, expires_at}`) in the capture-config;
+the proxy stamps that **pre-signed** operator tag onto *untagged, in-scope*
+requests (`capture_addon.py`, guarded so it never overrides a real tag and never
+tags out-of-scope hosts). The ingest worker verifies the tag with
+`INTERNAL_API_KEY`, extracts the session (cookie / bearer / CSRF) **before**
+redaction via [`session_extract.py`](../../scanners/capture_proxy/session_extract.py),
+and POSTs it to `POST /api/internal/auth-profile/{projectId}/observe`. The corpus
+row is still stored redacted; the raw secret lands only in the project's
+`ProjectAuthProfile` (write-only, never returned to a browser). Every recon tool
+and the agent then attach that profile to in-scope requests. Full feature docs:
+the wiki page **Authenticated-Session-Recording**.
+
 ---
 
 ## 5. Stage 2: The capture proxy
 
-`mitmdump -s capture_addon.py`, on `pentest-net` only, so it structurally cannot
-reach Postgres, Neo4j, the agent, or the webapp. It runs with
-`connection_strategy=lazy` (so the upstream connection is deferred until after the
-request hook, which is what makes the IP pin below effective) and
-`stream_large_bodies=5m` (bounds memory on huge responses).
+`mitmdump -s capture_addon.py`, on `pentest-net` and on every live per-user Kali
+sandbox network, never on `redamon-network`, so it has no route to Postgres,
+Neo4j or the webapp. On a sandbox network it shares a bridge with the agent, but
+the agent's address there is inside `10.214.0.0/16`, which the proxy always
+refuses (below). The orchestrator attaches it to a sandbox network only when it
+is the proxy the orchestrator starts: `net.ipv4.ip_forward=0` in its sysctls, that
+pool in its `CAPTURE_BLOCKED_IPS`, the current id of the `CAPTURE_PROXY_IMAGE`
+image (default `redamon-capture-proxy:latest`), no entrypoint override, `mitmdump`
+as its command and exactly one `--set rawtcp=false`; a proxy that fails any of
+these is left off every sandbox network, with one warning in the orchestrator's
+log (recreate it through the capture toggle). With `ip_forward=0` it forwards no
+packet between networks, and it joins with gateway priority `-1000`, so its
+default route stays on `pentest-net` (`_guests_sync` and `_proxy_build_problem` in
+`recon_orchestrator/sandbox_manager.py`, `start_capture_proxy` in
+`container_manager.py`). A sandbox's tools reach it as
+`redamon-capture-proxy:8888` on their own network (`mcp/servers/capture_routing.py`).
+
+It runs with `connection_strategy=lazy` (no upstream dial for a request the guard
+refuses), `stream_large_bodies=5m` (bounds memory on huge responses) and
+`rawtcp=false` (a stream after a `CONNECT` that is not HTTP is never relayed raw).
 
 ```mermaid
 flowchart TD
-    START["request arrives"] --> LIFT["lift X-Redamon-Ctx onto flow metadata<br/>DELETE the header"]
-    LIFT --> GUARD{"egress guard:<br/>resolve host,<br/>any internal IP?"}
-    GUARD -->|"blocked or error"| B403["synthesize 403<br/>emit blocked=true record<br/>do NOT forward"]
-    GUARD -->|allowed| PIN["pin server_conn.address<br/>to the vetted IP"]
+    START["request head arrives"] --> LIFT["requestheaders: lift X-Redamon-Ctx onto flow metadata,<br/>DELETE the header; refuse a hard-guardrail name<br/>(Host headers, :authority, SNI)"]
+    LIFT --> GUARD{"request: egress guard on the<br/>REAL target (request.host):<br/>resolve, any refused IP?"}
+    GUARD -->|"blocked or error"| B403["403 (or kill a request whose body may stream)<br/>emit blocked=true record<br/>do NOT forward"]
+    GUARD -->|allowed| PIN["server_connect: same guard on the dial,<br/>pin it to the checked IP"]
     PIN --> FWD["forward to target<br/>(Host + SNI unchanged)"]
     FWD --> RESP["response returns"]
     RESP --> BUILD["assemble record<br/>inline vs offload bodies<br/>compute passive signals"]
@@ -293,10 +332,17 @@ flowchart TD
 
 ### Request hook
 
-1. **Strip the tag.** `headers.pop("X-Redamon-Ctx")` lifts the tag onto flow
-   metadata and deletes the header so it never reaches the target
-   ([`capture_addon.py:92`](../../scanners/capture_proxy/capture_addon.py#L92)).
-2. **Egress guard** ([`egress.py`](../../scanners/capture_proxy/egress.py)). A new proxy is a
+1. **Strip the tag and check the names.** At `requestheaders`, before a body over
+   `stream_large_bodies` can go upstream, `headers.pop("X-Redamon-Ctx")` lifts the
+   tag onto flow metadata and deletes the header so it never reaches the target
+   ([`capture_addon.py`](../../scanners/capture_proxy/capture_addon.py), `RedamonCapture.requestheaders`).
+   The names a client gives (every `Host` header, HTTP/2 `:authority`, TLS SNI)
+   are checked against the hard guardrail by name only, with no lookup; any other
+   name there (vhost probing, Host-header injection) is the tester's business, and
+   the request is recorded under its real target.
+2. **Egress guard** ([`egress.py`](../../scanners/capture_proxy/egress.py)), at the
+   `request` hook, on the request's REAL target: `request.host`, the address
+   mitmproxy dials, never the `Host` header. A new proxy is a
    new egress path, so it must not become an SSRF pivot into RedAmon's internal
    network. The guard resolves the hostname and refuses if *any* resolved A/AAAA
    address is internal: RFC1918, loopback, link-local, CGNAT `100.64.0.0/10`,
@@ -317,19 +363,47 @@ flowchart TD
    is still caught by `block_loopback`). Two safety invariants hold regardless of
    the toggles: (a) the explicit `extra_blocked` IP denylist (`CAPTURE_BLOCKED_IPS`,
    RedAmon's own service IPs) is **never** policy-gated, so unblocking private
-   targets cannot pivot into RedAmon itself; and (b) `check_egress` returns
+   targets cannot pivot into RedAmon itself, and it always holds the per-user
+   sandbox pool `10.214.0.0/16` (compose and `start_capture_proxy` both add it), so
+   the proxy never carries one person's request to another person's sandbox. A
+   lab container an operator connects to a sandbox network has an address in that
+   pool there, so capture-routed traffic to the lab must use the lab's
+   `<project>_pentest-net` address (with `block_private` relaxed); and (b) `check_egress` returns
    `allowed=True` only with a concrete pinned IP, so an empty / unresolvable host
    is never forwarded even if its toggle is off (the toggle only relabels the
    refusal). The `fail_closed_on_error` toggle governs the guard-internal-error
    path: on (default) an error blocks; off makes it fail-open (forward without
    vetting); exposed for completeness, but dangerous.
-3. **IP pin.** On allow it sets `flow.server_conn.address` to the exact vetted IP,
-   so mitmproxy does not re-resolve and land on a rebound internal address between
-   the guard check and the connection (a DNS-rebinding TOCTOU). Only the
-   connection address is pinned, not `request.host`, so the Host header and TLS
-   SNI keep the original hostname and vhosts / HTTPS still work.
-4. **Blocked requests** get a synthetic `403` and a `blocked=true` spool record.
+
+   A name's lookup runs off the event loop, in the guard's own threads, with a time
+   limit (the resolver's own give-up time from `/etc/resolv.conf` plus 5 s), a few
+   at a time per network the client came in on (at most 8 at once each; on
+   `pentest-net`, where every host-net recon run arrives from the gateway, per run
+   instead, never refused for capacity), so one client's names that never answer
+   cannot stall another's. An IP address needs no lookup. A check refused for
+   capacity, time or an unknown client network is recorded as
+   `egress:lookup-capacity`, `egress:lookup-timeout` or `egress:unknown-network`.
+3. **Every dial checked and pinned.** `server_connect`, the only place mitmproxy
+   dials from, runs the same guard on every upstream connection (HTTP, TLS,
+   WebSocket, `CONNECT` tunnels and the DNS layer a `CONNECT` to `:53`/`:5353`
+   selects, which never reach the request hook) and pins the dial to the checked
+   IP, so mitmproxy does not re-resolve and land on a rebound internal address
+   between the check and the connection (a DNS-rebinding TOCTOU). Only the dial
+   is pinned, so the Host header and TLS SNI keep the original hostname and
+   vhosts / HTTPS still work. The dial goes to the first resolved address only.
+   A guard error fails closed unless the "fail closed" toggle is off, and then
+   only that check is skipped. The `error` hook records an HTTP request whose
+   dial was refused.
+4. **Blocked requests** get a synthetic `403` and a `blocked=true` spool record;
+   a request whose body may already be streaming is killed instead (no answer).
    The attempt is still recorded, for the scope audit.
+5. **Bounded buffers.** Every HTTP/1 receive buffer is capped at 256 KiB (a
+   request head over it gets 431, a response head a 502), and a client
+   connection stops being read while the request bytes queued behind its waiting
+   streams pass 1 MiB (read again under 256 KiB), so one client or target cannot
+   grow the proxy every sandbox shares. `mitmproxy==11.1.3` is pinned exactly:
+   the head bound and the closing of refused connections that the version leaves
+   open (`client_disconnected`) depend on its internals.
 
 ### Response hook
 
@@ -337,7 +411,7 @@ Assemble the record, decide inline vs offload per body, compute passive signals,
 enqueue. Wrapped in a blanket exception handler that logs but never breaks the
 proxy path.
 
-**Body policy** ([`capture_lib.py:101`](../../scanners/capture_proxy/capture_lib.py#L101)). Each
+**Body policy** ([`capture_lib.py`](../../scanners/capture_proxy/capture_lib.py), `decide_body`). Each
 body is routed to exactly one destination: **inline** (Postgres column, agent +
 human readable), **disk** (offload to `/bodies/<sha256>`, human/UI readable only),
 or **meta** (drop bytes, keep only size + sha256). The routing is a per
@@ -366,7 +440,7 @@ kept). Offload is content-addressed, so identical bodies dedup by sha256. The
 size limit — the only knob that *drops* by size is `CAPTURE_MAX_STORE_MB`.
 
 **Passive signals**, computed for free on every response
-([`capture_lib.py:85`](../../scanners/capture_proxy/capture_lib.py#L85)): `hadAuth`,
+([`capture_lib.py`](../../scanners/capture_proxy/capture_lib.py), `passive_signals`): `hadAuth`,
 `hasSetCookie`, missing security headers, cookie-flag issues (missing
 HttpOnly / Secure / SameSite), and `reflectedParams` (any query or body param value
 of at least 4 characters appearing verbatim in the response body, a lead for XSS /
@@ -383,7 +457,7 @@ than blocking the data path. Capture is best-effort: it must never slow a scan.
 Non-root user (uid 10001), `read_only` root filesystem, `cap_drop: [ALL]`,
 `mem_limit` 384m, `pids_limit` 256. Privilege escalation is blocked by stripping
 setuid / setgid bits from every binary in the image
-([`Dockerfile:19`](../../scanners/capture_proxy/Dockerfile#L19)) rather than the
+([`Dockerfile`](../../scanners/capture_proxy/Dockerfile)) rather than the
 `no-new-privileges` flag, which breaks `execve` for non-root users on this
 project's snap-Docker / AppArmor hosts. The mitmproxy CA lives on its own volume
 via `--set confdir=/ca` and its private key never leaves that volume.
@@ -405,7 +479,7 @@ flowchart LR
     I -->|"4b. bad tag / bad row"| REJ[("/spool/.rejected/")]
 ```
 
-The write ([`capture_addon.py:226`](../../scanners/capture_proxy/capture_addon.py#L226))
+The write ([`capture_addon.py`](../../scanners/capture_proxy/capture_addon.py), `_write_spool`)
 writes to `/spool/.tmp/` then `os.replace()` into `/spool/`. The rename is atomic
 within the filesystem, so the ingest worker never sees a half-written record. The
 filename is `time_ns()`-prefixed so a plain `sorted(os.listdir())` yields roughly
@@ -437,16 +511,16 @@ flowchart TD
 
 Key properties:
 
-- **Verification** ([`redamon_ctx.py:74`](../../scanners/capture_proxy/redamon_ctx.py#L74)):
+- **Verification** ([`redamon_ctx.py`](../../scanners/capture_proxy/redamon_ctx.py), `verify_tag`):
   read `source` from the unverified body only to *select* the key, then
   `hmac.compare_digest` over the whole body (constant-time), then re-canonicalize
   and compare to reject any smuggled extra fields.
-- **Tenant stamping** ([`ingest_worker.py:83`](../../scanners/capture_proxy/ingest_worker.py#L83)):
+- **Tenant stamping** ([`ingest_worker.py`](../../scanners/capture_proxy/ingest_worker.py), `build_row`):
   `project_id`, `user_id`, `source` and attribution come from the *verified*
   payload. Everything else (method, host, bodies, signals) comes from the
   untrusted proxy record. The primary key `id` is generated here because Prisma's
   cuid default is client-side.
-- **Redaction** ([`ingest_worker.py:53`](../../scanners/capture_proxy/ingest_worker.py#L53)):
+- **Redaction** ([`ingest_worker.py`](../../scanners/capture_proxy/ingest_worker.py), `redact_headers`):
   when `CAPTURE_PROXY_REDACT_SECRETS` is on, sensitive headers (authorization,
   cookie, set-cookie, x-api-key, x-auth-token, proxy-authorization) are replaced
   with `[redacted:<salted-hash-prefix>]`, so identical secrets still correlate
@@ -486,7 +560,7 @@ need a content digest plus a short expiry in the tag (a future hardening).
 ## 8. Stage 5: Storage
 
 Table `captured_http_transactions`, Prisma-owned
-([`schema.prisma:1052`](../../webapp/prisma/schema.prisma#L1052)) so both the ingest
+([`schema.prisma`](../../webapp/prisma/schema.prisma), `model CapturedHttpTransaction`) so both the ingest
 worker and the webapp agree on the shape. The ingest worker references the
 snake_case column names directly.
 
@@ -554,15 +628,22 @@ never HTML**, because they are attacker-controlled.
 
 ### API routes
 
-All routes under [`webapp/src/app/api/traffic/`](../../webapp/src/app/api/traffic/)
-enforce `requireEffectiveUser` + `requireProjectAccess`. Tenant fields always come
-from the session / route, never the client.
+Each route under [`webapp/src/app/api/traffic/`](../../webapp/src/app/api/traffic/)
+asks its permission through `requirePermission` (`traffic:read` and `traffic:export`
+at the Raw data level `R*`, `traffic:delete` at `W`), which decides through
+`projectAccess()`: the owner, and, with project sharing in force, a collaborator
+whose share includes Raw data & files (or Root's break-glass) read the project's
+traffic; a share without it, or an admin's oversight, gets 403. Every read filters on
+`{projectId, userId: <the project's owner>}` (`trafficTenant.ts`, `trafficRows`),
+never on the caller: both ingest paths stamp the owner, so an owner sees the rows it
+saw before and a collaborator sees exactly those. Tenant fields always come from the
+session / route, never the client.
 
 - **`GET [projectId]`** : paginated filtered list. Summary columns only, bodies
   never in the list. Whitelisted `orderBy`, max page size 200. Shared predicate
   `buildTrafficWhere`.
 - **`GET [projectId]/[id]`** : one full transaction incl. headers and bodies.
-  `findFirst({id, projectId, ownerScope})`, so a cross-tenant id returns 404
+  `findFirst` on the id and `trafficRows(projectId, auth)`, so a cross-tenant id returns 404
   (anti-enumeration). Offloaded bodies resolved only through the owned row.
 - **`GET [projectId]/export`** : streams the current filtered set as CSV or JSON,
   keyset-paginated, 50k-row cap with a truncation marker, CSV formula-injection
@@ -624,7 +705,9 @@ Boundary-by-boundary:
 3. **Ingest is the trust boundary.** Tenant identity becomes authoritative only
    after HMAC verification, and even ingest can only INSERT one table.
 4. **Egress guard + IP pin** stop the proxy from being an SSRF pivot or a
-   DNS-rebinding hole into the internal network.
+   DNS-rebinding hole into the internal network: the real target of every request
+   and every dial is checked, the dial pinned, and the sandbox pool always
+   refused, so the proxy on every sandbox network never links two of them.
 5. **Attacker-controlled bodies stay inert.** The UI renders bodies as text, and
    the agent tools never build raw SQL from body content (see section 13).
 6. **Least-privilege containers.** Non-root, read-only rootfs, dropped caps,
@@ -649,7 +732,7 @@ Boundary-by-boundary:
 
 The **global** switch `UserSettings.captureProxyEnabled` drives container
 lifecycle. The trigger lives in the user-settings write
-([`webapp/src/app/api/users/[id]/settings/route.ts:221`](../../webapp/src/app/api/users/[id]/settings/route.ts#L221)),
+([`webapp/src/app/api/users/[id]/settings/route.ts`](../../webapp/src/app/api/users/[id]/settings/route.ts), through `reconcileCaptureProxy`),
 not in project save. It calls the orchestrator when the switch flips, or when a
 runtime knob changes while it is already enabled.
 
@@ -660,15 +743,15 @@ sequenceDiagram
     participant Docker as Docker API
 
     UI->>Orch: POST /capture-proxy/start {port, maxBodyKb, storeBodies, redactSecrets, scope}
-    Orch->>Docker: run redamon-capture-proxy (redamon_pentest-net, 127.0.0.1:port, no creds)
+    Orch->>Docker: run redamon-capture-proxy (<project>_pentest-net, 127.0.0.1:port, no creds)
     Orch->>Docker: run redamon-traffic-ingest (redamon-network, scoped DSN + verify keys)
     Orch-->>UI: capture_proxy_status()
     Note over UI,Orch: switch off -> POST /capture-proxy/stop -> stop + remove both
 ```
 
 The orchestrator endpoints are `/capture-proxy/{start,stop,status}`
-([`api.py:400`](../../recon_orchestrator/api.py#L400)); the spawn logic is
-[`container_manager.py:968`](../../recon_orchestrator/container_manager.py#L968). It
+([`api.py`](../../recon_orchestrator/api.py)); the spawn logic is `start_capture_proxy` in
+[`container_manager.py`](../../recon_orchestrator/container_manager.py). It
 spawns the pair idempotently. The image is taken from trusted orchestrator env
 only and is never overridable from the UI, so the operator toggle can never spawn
 an arbitrary image. The proxy is published on `127.0.0.1:<port>` so host-net recon
@@ -676,13 +759,19 @@ containers reach it; the ingest worker gets the scoped `TRAFFIC_INGEST_DATABASE_
 plus both verification keys. The settings write is best-effort (wrapped in
 try/catch) so a save never fails just because the orchestrator is down.
 
-Exact networks: the proxy joins `redamon_pentest-net` only
-(`_CAPTURE_PROXY_NETWORK`), the ingest worker joins `redamon-network` only
+Exact networks: the proxy starts on this stack's `<project>_pentest-net`
+(`_capture_proxy_network()`: compose names `pentest-net` after the stack's compose
+project, which the orchestrator reads from its own labels at start, `redamon` when it
+cannot, so `redamon_pentest-net` on a default checkout and never another stack's on a
+clone with another project name), and the sandbox manager attaches it to every live
+per-user Kali sandbox network, at start and again after the proxy is recreated
+(`attach_capture_proxy_everywhere` in `recon_orchestrator/sandbox_manager.py`);
+the ingest worker joins `redamon-network` only
 (`_CAPTURE_INGEST_NETWORK`,
-[`container_manager.py:942-943`](../../recon_orchestrator/container_manager.py#L942-L943)).
+[`container_manager.py`](../../recon_orchestrator/container_manager.py)).
 
 There is also a static `capture` compose profile
-([`docker-compose.yml:889`](../../docker-compose.yml#L889)) that defines the same two
+([`docker-compose.yml`](../../docker-compose.yml)) that defines the same two
 services for a manual `docker compose --profile capture up`.
 
 ### Settings (database fields)
@@ -695,7 +784,7 @@ ones are pushed to the orchestrator on the settings save.
 | `captureProxyEnabled` | UserSettings | false | global switch; spawns/stops containers |
 | `captureProxyEnabled` | Project | false | per-project routing gate |
 | `captureProxyScope` | UserSettings | `both` | which producers route (recon\|agent\|both) |
-| `captureProxyPort` | UserSettings | 8888 | proxy listen + publish port |
+| `captureProxyPort` | UserSettings | 8888 | proxy listen + publish port; forwarded to full and partial recon containers as `CAPTURE_PROXY_PORT` |
 | `captureProxyStoreBodies` | UserSettings | true | master switch: store bodies at all |
 | `captureProxyStoreReqBodies` | UserSettings | true | store request bodies (direction gate) |
 | `captureProxyStoreRespBodies` | UserSettings | true | store response bodies (direction gate) |
@@ -747,7 +836,8 @@ The eleven `captureEgress*` fields are pushed to the orchestrator on save (as th
 |---|---|---|---|
 | `CAPTURE_PROXY_ENABLED` | false | producers | routing gate (derived from `Project.captureProxyEnabled`) |
 | `CAPTURE_PROXY_IMAGE` | `redamon-capture-proxy:latest` | orchestrator | image (trusted env only) |
-| `CAPTURE_PROXY_MAX_BODY_KB` | 64 | proxy | inline (DB-vs-disk) text routing threshold |
+| `CAPTURE_PROXY_PORT` | 8888 | recon | the port recon dials the proxy on; the orchestrator sets it at each full or partial recon spawn to the port Docker publishes the proxy on (from `captureProxyPort`) |
+| `CAPTURE_PROXY_MAX_BODY_KB` | 64 | proxy, recon | inline (DB-vs-disk) text routing threshold; recon containers get `captureProxyMaxBodyKb` from the capture config at each spawn |
 | `CAPTURE_PROXY_STORE_BODIES` | true | proxy | master switch: store bodies at all |
 | `CAPTURE_STORE_REQ_BODIES` | true | proxy | store request bodies (direction gate) |
 | `CAPTURE_STORE_RESP_BODIES` | true | proxy | store response bodies (direction gate) |
@@ -847,15 +937,17 @@ security design.
 
 #### Which container runs the SDK, and who it talks to
 
-The SDK runs inside **`redamon-kali`** (the kali sandbox), the least-trusted box,
-because that is where attacker-facing traffic and LLM-written code execute. From
-there it talks to two other containers: the **`redamon-agent`** for every decision
-and every piece of data, and the **`redamon-capture-proxy`** whenever it actually
-sends live traffic to a target.
+The SDK runs inside the **Kali sandbox of the person whose run called it**
+(`redamon-kali-<key>-<instance>`), the least-trusted box, because that is where
+attacker-facing traffic and LLM-written code execute. From there it talks to two
+other containers on that sandbox's own network: the **`redamon-agent`** (as
+`http://agent:8080`, its alias there) for every decision and every piece of data,
+and the **`redamon-capture-proxy`** whenever it actually sends live traffic to a
+target.
 
 ```mermaid
 flowchart LR
-    subgraph kali["redamon-kali (kali-sandbox) — least trusted"]
+    subgraph kali["the person's Kali sandbox — least trusted"]
       PB["proxy_brain tool<br/>runs the agent's Python"] --> RS["redamon SDK<br/>(pre-imported)"]
     end
     subgraph agentc["redamon-agent — trusted brain"]
@@ -864,16 +956,21 @@ flowchart LR
     end
     CP["redamon-capture-proxy<br/>egress guard + re-capture"]
     TGT["target host"]
-    RS -->|"HTTP: signed ctx tag + SCANNER_API_KEY header"| EP
+    RS -->|"HTTP: signed ctx tag + run credential header"| EP
     EP -->|"data / curl recipe / allow-or-deny"| RS
     RS -->|"live curl routed via -x proxy"| CP --> TGT
     TGT -->|response| CP --> RS
 ```
 
-The kali box is given only the **scoped** `SCANNER_API_KEY` (transport auth: "I am an
-allowed caller") and the agent's URL. It is deliberately **not** given
-`INTERNAL_API_KEY` or any database URL, so a foothold there cannot forge a tenant or
-read the store directly.
+The kali box holds no key for these calls. Each `proxy_brain` call carries, beside the
+signed tag, a **run credential** the agent minted for it (`REDAMON_RUN_CREDENTIAL` in the
+child's environment, sent as `X-Redamon-Run`: audience `traffic`, the run's user and
+project, 15 minutes; `agentic/machine_credential.py`). The routes refuse it unless its
+user and project equal the tag's, and its run equals the tag's session when the tag names
+one (the tag carries the run's phase, which another run's credential must not borrow). The box is deliberately **not** given
+`INTERNAL_API_KEY`, the scanner key or any database URL, so a foothold there cannot
+forge a tenant or read the store directly. Only that person's own runs execute in
+the box, so the credentials a shell there can read in `/proc` are that person's.
 
 #### Two hops: the agent triggers, then the code calls back
 
@@ -896,7 +993,7 @@ there fetching files; the worker asks, and the clerk checks the badge first.
 ```mermaid
 sequenceDiagram
     participant A as redamon-agent (brain)
-    participant K as redamon-kali (SDK runs here)
+    participant K as person's Kali sandbox (SDK runs here)
     participant T as target
     A->>K: HOP 1 — run this Python + your REDAMON_CTX tag
     Note over K: the code executes INSIDE kali
@@ -1002,17 +1099,17 @@ flowchart LR
 
 - **Read ops** (`search`, `get`, `sitemap`, `params`, `grep`, `diff`, `to_curl`,
   `query`) POST to `/traffic/exec`
-  ([`api.py:2980`](../../agentic/api.py#L2980)), which dispatches to the same
+  ([`api.py`](../../agentic/api.py), `traffic_exec`), which dispatches to the same
   tenant-scoped `traffic_tools` logic the old read tools used and returns the
   formatted text.
 - **Active ops** (`replay`, `batch`, `fuzz`) POST to `/traffic/replay`
-  ([`api.py:3022`](../../agentic/api.py#L3022)), which is a **PREPARE**: it reads the
+  ([`api.py`](../../agentic/api.py), `traffic_replay`), which is a **PREPARE**: it reads the
   origin (tenant-scoped), builds the host-pinned curl, signs a replay lineage tag,
   and returns `curl_args` + `ctx`. The SDK's `_run` then executes the curl **from
-  inside kali, through the capture proxy** ([`redamon.py:329`](../../mcp/servers/redamon.py#L329)),
+  inside kali, through the capture proxy** ([`redamon.py`](../../mcp/servers/redamon.py)),
   so the send is egress-guarded and re-captured exactly like `execute_curl`.
 - **Browser ops** (`redamon.browser(id)` and its `.goto` / `.click` / `.eval` / … )
-  POST to `/traffic/browser` ([`api.py:3122`](../../agentic/api.py#L3122)), a **PREPARE**
+  POST to `/traffic/browser` ([`api.py`](../../agentic/api.py), `traffic_browser`), a **PREPARE**
   that verifies the tag, gates the exploitation phase, re-reads the origin
   (tenant-scoped) to pin the navigation host/port/scheme, and enforces a per-session
   **action budget** (every action, including `open`, costs one unit). A real Chromium
@@ -1022,7 +1119,7 @@ flowchart LR
 
 ### Tenant isolation (the signed tag)
 
-The kali worker presents the scoped `SCANNER_API_KEY` for transport auth but does
+The kali worker presents the call's run credential for transport auth but does
 **not** hold `INTERNAL_API_KEY`, so it cannot forge a tenant claim. Identity travels
 as an HMAC-signed tag the agent mints and the endpoint verifies:
 
@@ -1041,7 +1138,7 @@ Four properties stop a compromised sandbox or an attacker-controlled body from
 reaching another tenant's traffic:
 
 1. **Tenant comes from a signed tag, never from the code.** `_verify_traffic_ctx`
-   ([`api.py:2944`](../../agentic/api.py#L2944)) HMAC-verifies the tag against
+   ([`api.py`](../../agentic/api.py)) HMAC-verifies the tag against
    `INTERNAL_API_KEY` and **fails closed** if the key is absent or `changeme`, or if
    the tag lacks a `user_id` / `project_id`. The agent code the LLM writes cannot
    supply or override the tenant.
@@ -1054,7 +1151,7 @@ reaching another tenant's traffic:
    code-supplied condition. There is no SQL-string escape surface, so no `pg_sleep` /
    `dblink` / DDL / UNION is expressible.
 4. **Request-local ContextVars.** `_apply_traffic_tenant`
-   ([`api.py:2965`](../../agentic/api.py#L2965)) binds the verified tenant into
+   ([`api.py`](../../agentic/api.py)) binds the verified tenant into
    ContextVars per FastAPI request task, so concurrent requests never leak scope.
 
 ### The `redamon` SDK surface
@@ -1122,19 +1219,19 @@ them by editing its own script):
 1. **Host is pinned to the origin (scope safety).** `mutate` can change the method,
    path, query, params, headers, cookie and body, but the host / scheme / port always
    come from the origin transaction, and `_origin_url`
-   ([`traffic_tools.py:537`](../../agentic/traffic_tools.py#L537)) forces a rooted path
+   ([`traffic_tools.py`](../../agentic/traffic_tools.py)) forces a rooted path
    and asserts the rebuilt URL's netloc equals the origin's, raising `ValueError`
    otherwise (the F1 host-pin hardening). A replay can never be aimed at a different
    host, so it is neither a scope-bypass nor an SSRF primitive; the endpoint turns
    that `ValueError` into a `400 replay refused`.
 2. **Per-send phase gate.** `/traffic/replay` reads the phase from the verified tag
    and returns `403` unless it is `exploitation` or `post_exploitation`
-   ([`api.py:3036`](../../agentic/api.py#L3036)). Reads and decode work in any phase;
+   ([`api.py`](../../agentic/api.py), `traffic_replay`). Reads and decode work in any phase;
    only sends are gated.
 3. **Per-session send budget.** One confirmed `proxy_brain` run can fan out to many
    sends, so `_TRAFFIC_REPLAY_SENDS` counts prepared sends per session and refuses
    over `TRAFFIC_REPLAY_BUDGET` (default 1000) with a `429`
-   ([`api.py:3082`](../../agentic/api.py#L3082)). A runaway loop cannot flood a target.
+   ([`api.py`](../../agentic/api.py), `traffic_replay`). A runaway loop cannot flood a target.
 4. **Replays go back through the capture proxy.** The worker sends via the same curl
    path, so each is egress-guarded again *and* re-captured with a verified
    `is_replay` / `origin_id` lineage tag minted from `INTERNAL_API_KEY`. Replayed
@@ -1186,7 +1283,6 @@ LLM.
 
 ## See also
 
-- Full design rationale and phase plan: [`internal/mitmproxy_integration_plan.md`](../../_local/internal/mitmproxy_integration_plan.md)
-- Threat model context: [`internal/stride/README.TM.STRIDE.md`](../../_local/internal/stride/README.TM.STRIDE.md)
+- Threat model context: [README.TM.SYSTEM_OVERVIEW.md](README.TM.SYSTEM_OVERVIEW.md) and the control catalog [README.SECURITY_POSTURE.md](README.SECURITY_POSTURE.md)
 - Proxy image and addon: [`scanners/capture_proxy/`](../../scanners/capture_proxy/)
 - Agent tools: [`agentic/traffic_tools.py`](../../agentic/traffic_tools.py)

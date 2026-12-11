@@ -8,6 +8,9 @@ import styles from '../ProjectForm.module.css'
 import { NodeInfoTooltip } from '../NodeInfoTooltip'
 import { FileImportButton } from '../FileImportButton'
 import { AiToggleLabel } from '../AiToggleLabel'
+import { JevEngineControl } from '../JevEngineControl'
+import { useHasJevProvider } from '@/hooks/useHasJevProvider'
+import { readApiError, toApiError } from '@/lib/apiError'
 
 type FormData = Omit<Project, 'id' | 'userId' | 'createdAt' | 'updatedAt' | 'user'>
 
@@ -34,16 +37,20 @@ interface FfufSectionProps {
 }
 
 export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufSectionProps) {
+  const jevStatus = useHasJevProvider()
   const [isOpen, setIsOpen] = useState(true)
   const [customWordlists, setCustomWordlists] = useState<CustomWordlist[]>([])
   const [isUploading, setIsUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const canUpload = !!projectId
+  // The wordlist routes need a saved project they can check ownership of, so a
+  // create-mode form, whose id is only pre-generated, cannot upload yet.
+  const canUpload = !!projectId && mode === 'edit'
 
   const fetchCustomWordlists = useCallback(async () => {
-    if (!projectId) return
+    if (!canUpload) return
     try {
       const res = await fetch(`/api/projects/${projectId}/wordlists`)
       if (res.ok) {
@@ -53,7 +60,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
     } catch {
       // Silently fail -- custom wordlists just won't appear
     }
-  }, [projectId])
+  }, [canUpload, projectId])
 
   useEffect(() => {
     fetchCustomWordlists()
@@ -73,19 +80,18 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
         body: formData,
       })
 
-      const result = await res.json()
-
       if (!res.ok) {
-        setUploadError(result.error || 'Upload failed')
+        setUploadError((await readApiError(res, 'Upload failed')).message)
         return
       }
 
+      const result = await res.json()
       setCustomWordlists(result.wordlists || [])
       if (result.uploaded?.path) {
         updateField('ffufWordlist', result.uploaded.path)
       }
-    } catch {
-      setUploadError('Upload failed. Please try again.')
+    } catch (err) {
+      setUploadError(toApiError(err, 'Upload failed. Please try again.').message)
     } finally {
       setIsUploading(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
@@ -94,6 +100,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
 
   const handleDelete = async (name: string) => {
     if (!projectId) return
+    setDeleteError(null)
 
     try {
       const res = await fetch(
@@ -101,17 +108,19 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
         { method: 'DELETE' }
       )
 
-      if (res.ok) {
-        const result = await res.json()
-        setCustomWordlists(result.wordlists || [])
-
-        const deletedPath = `/app/recon/wordlists/${projectId}/${name}`
-        if (data.ffufWordlist === deletedPath) {
-          updateField('ffufWordlist', DEFAULT_WORDLIST)
-        }
+      if (!res.ok) {
+        setDeleteError((await readApiError(res, `Could not delete ${name}`)).message)
+        return
       }
-    } catch {
-      // Silently fail
+      const result = await res.json()
+      setCustomWordlists(result.wordlists || [])
+
+      const deletedPath = `/app/recon/wordlists/${projectId}/${name}`
+      if (data.ffufWordlist === deletedPath) {
+        updateField('ffufWordlist', DEFAULT_WORDLIST)
+      }
+    } catch (err) {
+      setDeleteError(toApiError(err, `Could not delete ${name}`).message)
     }
   }
 
@@ -122,7 +131,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
   }
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <FolderSearch size={16} />
@@ -136,13 +145,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run FFuf"
             >
               <Play size={10} /> Run partial recon
@@ -237,7 +240,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
 
               <div className={styles.fieldGroup}>
                 <label className={styles.fieldLabel}>
-                  Wordlist <span style={{ fontWeight: 400, color: 'var(--text-tertiary)' }}>(built-in or upload)</span>
+                  Wordlist <span className={styles.itemMeta} style={{ fontWeight: 400 }}>(built-in or upload)</span>
                 </label>
                 <div
                   style={{
@@ -291,7 +294,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
                   />
                   <button
                     type="button"
-                    className="primaryButton"
+                    className="secondaryButton"
                     style={{
                       whiteSpace: 'nowrap',
                       display: 'inline-flex',
@@ -313,9 +316,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
                   </button>
                 </div>
                 {uploadError && (
-                  <span className={styles.fieldHint} style={{ color: 'var(--status-error)' }}>
-                    {uploadError}
-                  </span>
+                  <span className={styles.inlineError}>{uploadError}</span>
                 )}
                 {!uploadError && !canUpload && (
                   <span className={styles.fieldHint}>
@@ -334,39 +335,22 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
               {customWordlists.length > 0 && canUpload && (
                 <div className={styles.fieldGroup}>
                   <label className={styles.fieldLabel}>Uploaded Wordlists</label>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
+                  <div className={styles.itemList}>
                     {customWordlists.map((wl) => (
                       <div
                         key={wl.name}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: 'var(--space-1) var(--space-2)',
-                          background: 'var(--bg-tertiary)',
-                          borderRadius: 'var(--radius-default)',
-                          fontSize: 'var(--text-xs)',
-                          border: data.ffufWordlist === wl.path ? '1px solid var(--accent-secondary)' : '1px solid var(--border-default)',
-                        }}
+                        className={`${styles.itemRow} ${data.ffufWordlist === wl.path ? styles.itemRowOn : ''}`}
                       >
-                        <span style={{ color: 'var(--text-primary)' }}>
+                        <span>
                           {wl.name}
-                          <span style={{ color: 'var(--text-tertiary)', marginLeft: 'var(--space-2)' }}>
+                          <span className={styles.itemMeta} style={{ marginLeft: 'var(--space-2)' }}>
                             {formatSize(wl.size)}
                           </span>
                         </span>
                         <button
                           type="button"
+                          className={styles.removeButton}
                           onClick={() => handleDelete(wl.name)}
-                          style={{
-                            background: 'none',
-                            border: 'none',
-                            cursor: 'pointer',
-                            color: 'var(--text-tertiary)',
-                            padding: '2px',
-                            display: 'flex',
-                            alignItems: 'center',
-                          }}
                           title={`Delete ${wl.name}`}
                         >
                           <X size={14} />
@@ -374,6 +358,7 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
                       </div>
                     ))}
                   </div>
+                  {deleteError && <span className={styles.inlineError}>{deleteError}</span>}
                 </div>
               )}
 
@@ -446,6 +431,17 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
                       onChange={(checked) => updateField('ffufAiExtensions', checked)}
                     />
                   </div>
+                  {data.ffufAiExtensions && (
+                    <div className={styles.toggleRow} style={{ marginBottom: 'var(--space-2)', alignItems: 'center', gap: 'var(--space-2)' }}>
+                      <span className={styles.fieldLabel}>Engine</span>
+                      <JevEngineControl
+                        value={data.ffufAiUseJev}
+                        enabled={data.aiInPipeline && data.ffufAiExtensions}
+                        jevStatus={jevStatus}
+                        onSelect={(useJev) => updateField('ffufAiUseJev', useJev)}
+                      />
+                    </div>
+                  )}
                   <div className={styles.fileImportWrap}>
                     <input
                       type="text"
@@ -491,6 +487,42 @@ export function FfufSection({ data, updateField, projectId, mode, onRun }: FfufS
                     onChange={(checked) => updateField('ffufSmartFuzz', checked)}
                   />
                 </div>
+                {data.ffufSmartFuzz && (
+                  <div className={styles.fieldGroup} style={{ marginTop: '0.5rem' }}>
+                    <label className={styles.fieldLabel}>Smart-fuzz: max base paths</label>
+                    <input
+                      type="number"
+                      className="textInput"
+                      value={data.ffufSmartFuzzMaxBasePaths ?? 20}
+                      onChange={(e) => updateField('ffufSmartFuzzMaxBasePaths', parseInt(e.target.value) || 20)}
+                      min={1}
+                      max={50}
+                    />
+                    <span className={styles.fieldHint}>
+                      The full wordlist runs under each one, per target. A random sample is taken when crawlers find more
+                    </span>
+                    <div className={styles.toggleRow} style={{ marginTop: 'var(--space-2)', alignItems: 'center', gap: 'var(--space-2)' }}>
+                      <AiToggleLabel
+                        label="Rank directories with Jev"
+                        tooltip={
+                          'When crawlers find more base directories than the cap, Jev is asked per ' +
+                          'directory whether it is likely to hold sensitive, administrative or application ' +
+                          'content, and its best ones are fuzzed. The random pick is the fallback when Jev ' +
+                          'is unavailable. Same switch as in the Target tab AI panel. ' +
+                          (!data.aiInPipeline ? 'Enable "AI in Pipeline" in the Target tab to use this.' : '')
+                        }
+                      />
+                      <JevEngineControl
+                        variant="jevOnly"
+                        value={data.ffufJevBasePaths}
+                        enabled={data.aiInPipeline}
+                        jevStatus={jevStatus}
+                        disabledHint='Enable "AI in Pipeline" in the Target tab to turn this on.'
+                        onSelect={(on) => updateField('ffufJevBasePaths', on)}
+                      />
+                    </div>
+                  </div>
+                )}
                 <div className={styles.toggleRow}>
                   <div>
                     <span className={styles.toggleLabel}>Follow Redirects</span>

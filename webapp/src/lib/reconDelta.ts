@@ -10,6 +10,9 @@
  * The key is used only here, read-only. Nothing writes it back to the graph.
  */
 import type { FormattedGraphData, FormattedNode } from '@/app/api/graph/format'
+import { TRIAGE_PROPERTIES } from '@/lib/triage/properties'
+import { type CoverageGap, gapInScope, skippedHostInScope } from '@/lib/scanCoverage'
+import { COVERAGE_STAMP_PROPERTIES } from '@/lib/coverageStamps'
 
 /**
  * Identity properties per node label, most-specific first. A node matches across
@@ -34,11 +37,13 @@ export const IDENTITY_KEYS: Record<string, string[]> = {
   CVE: ['id'],
   MitreData: ['cwe_id'],
   Capec: ['capec_id'],
-  Certificate: ['fingerprint', 'serial', 'subject'],
+  Certificate: ['cert_key', 'fingerprint_sha256', 'serial'],
   Header: ['url', 'name'],
   DNSRecord: ['name', 'type', 'value'],
   Email: ['address'],
-  Secret: ['value', 'file'],
+  // A urlscan Secret stores neither: its value's HMAC (or, without the key,
+  // where it was seen, masked) tells one secret from another.
+  Secret: ['value', 'file', 'value_hmac', 'masked_url'],
   JsReconFinding: ['url', 'type', 'value'],
 }
 
@@ -70,6 +75,65 @@ export const VOLATILE_PROPERTIES = new Set([
   'recon_run_id',
   'scan_time',
   'scanned_at',
+  // Coverage record (circuit breakers): metadata about what a run could not
+  // re-check, refreshed every run. It must not make a Domain read as "changed".
+  'recon_coverage_at',
+  'recon_coverage_gaps',
+  'recon_skipped_hosts',
+  'recon_nuclei_truncated',
+  // Which scan roots stamped the org Domain this run, and the run that did.
+  'recon_coverage_roots',
+  'recon_coverage_run',
+  // Per-tool run stamps on the org Domain: the latest run wins, so every run
+  // read as "changed" while nothing about the target did.
+  'scan_timestamp',
+  'port_scan_timestamp',
+  'http_probe_timestamp',
+  'resource_enum_timestamp',
+  'vuln_scan_timestamp',
+  'gvm_scan_timestamp',
+  // Per-source OpenAPI fetch status: carries the time of the last fetch, so it
+  // changes every run without the Domain changing.
+  'openapi_source_status',
+  // The newest full links a finding was seen in (graph_db/display_only.py):
+  // they follow the latest sighting, and a delta must not print a secret.
+  'unmasked_url',
+  'unmasked_urls',
+  'unmasked_start_url',
+  'unmasked_redirect_from_urls',
+  'raw_context',
+  // Triage and mute state: a run, a verdict or a review rewrites these on
+  // every finding without the finding itself changing (C20).
+  ...TRIAGE_PROPERTIES,
+  'muted_at',
+  // Jev's confidence in a page's label drifts between scans of an unchanged
+  // page; a change of the label itself (page_class) still counts.
+  'page_class_confidence',
+  // Jev's assessment of a serialized-object candidate is an opinion recomputed
+  // every run, and absent on a run without Jev: neither drift nor switching Jev
+  // on or off changes the target. Its own state, deser_format, still counts.
+  'deser_jev_format',
+  'deser_jev_format_confidence',
+  'deser_jev_exploitability',
+  'deser_jev_source',
+  // The route exposure scan restamps a route's anonymous status every run, and
+  // Jev's opinions of a lead are recomputed (or absent) each time. anon_status
+  // itself is NOT volatile: a route that went from 401 to 200 is the change.
+  'anon_status_at',
+  'route_jev_kind',
+  'route_jev_kind_confidence',
+  'route_jev_sensitivity',
+  'route_jev_source',
+  'route_jev_privacy',
+  'anon_page_class',
+  'anon_page_class_confidence',
+  'anon_page_class_source',
+  // Every IP-mode run re-evaluates every hostname seen on a target IP and
+  // stamps when; the name's reason (ip_hostname_reason) is what changes.
+  'ip_hostname_evaluated_at',
+  // Per-host coverage stamps on BaseURL: every run restamps every host it
+  // looked at, and a cut that moves between runs is the scan, not the target.
+  ...COVERAGE_STAMP_PROPERTIES,
 ])
 
 function stableString(value: unknown): string {
@@ -132,6 +196,21 @@ export interface DeltaNode {
   type: string
   name: string
   properties: Record<string, unknown>
+  /**
+   * The asset's Neo4j internal id in the LIVE graph, or null. Only a side read
+   * from the live graph can name one: a stored version keeps no internal ids,
+   * and its nodes may have been deleted or recreated since.
+   */
+  nodeId: string | null
+}
+
+/**
+ * Payload node id -> live Neo4j id, given for a side that was captured from
+ * the live graph (`CapturedSnapshot.liveNodeIds`). A stored side passes none.
+ */
+export interface LiveNodeIds {
+  from?: ReadonlyMap<string, string>
+  to?: ReadonlyMap<string, string>
 }
 
 export interface ChangedNode extends DeltaNode {
@@ -170,6 +249,17 @@ export interface SecurityLenses {
   newParameters: DeltaNode[]
 }
 
+/**
+ * What the newer version's run could not fully re-check (circuit breakers), read
+ * from its `Domain` coverage record. `null` when no coverage was recorded or the
+ * record could not be trusted (fail closed).
+ */
+export interface ReconCoverage {
+  sources: string[]
+  skippedHosts: number
+  nucleiTruncated: boolean
+}
+
 export interface ReconDelta {
   addedNodes: DeltaNode[]
   removedNodes: DeltaNode[]
@@ -188,10 +278,62 @@ export interface ReconDelta {
     removedLinks: number
   }
   lenses: SecurityLenses
+  coverage: ReconCoverage | null
 }
 
-function toDeltaNode(node: FormattedNode, key: string): DeltaNode {
-  return { key, type: node.type || 'Unknown', name: node.name, properties: node.properties || {} }
+/**
+ * Aggregate the coverage record across the newer graph's `Domain` nodes.
+ *
+ * Returns `null` when no `Domain` carries `recon_coverage_gaps`, or when any of
+ * them is not a JSON array of objects with a `source` string of <=64 chars -- an
+ * imported snapshot is untrusted, so anything malformed fails closed rather than
+ * being trusted.
+ */
+export function extractReconCoverage(
+  to: FormattedGraphData, roots: ReadonlySet<string> | null = null,
+): ReconCoverage | null {
+  const domains = (to.nodes || []).filter(n => n.type === 'Domain')
+  let sawRecord = false
+  const sources = new Set<string>()
+  const hosts = new Set<string>()
+  let nucleiTruncated = false
+
+  for (const d of domains) {
+    const raw = (d.properties || {})['recon_coverage_gaps']
+    if (raw === undefined || raw === null) continue
+    sawRecord = true
+    let parsed: unknown = raw
+    if (typeof parsed === 'string') {
+      try {
+        parsed = JSON.parse(parsed)
+      } catch {
+        return null
+      }
+    }
+    if (!Array.isArray(parsed)) return null
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+      const source = (entry as { source?: unknown }).source
+      if (typeof source !== 'string' || source.length === 0 || source.length > 64) return null
+      if (gapInScope(entry as CoverageGap, roots)) sources.add(source)
+    }
+    const skipped = (d.properties || {})['recon_skipped_hosts']
+    if (Array.isArray(skipped)) {
+      for (const h of skipped) if (typeof h === 'string' && skippedHostInScope(h, roots)) hosts.add(h)
+    }
+    if ((d.properties || {})['recon_nuclei_truncated'] === true) nucleiTruncated = true
+  }
+
+  if (!sawRecord) return null
+  return { sources: [...sources].sort(), skippedHosts: hosts.size, nucleiTruncated }
+}
+
+function toDeltaNode(node: FormattedNode, key: string, nodeId: string | null): DeltaNode {
+  return { key, type: node.type || 'Unknown', name: node.name, properties: node.properties || {}, nodeId }
+}
+
+function liveId(ids: ReadonlyMap<string, string> | undefined, node: FormattedNode): string | null {
+  return ids?.get(String(node.id)) ?? null
 }
 
 function diffProperties(
@@ -253,10 +395,17 @@ function collectLinks(
 
 /**
  * Diff two rendered graph payloads. `from` is the older/base side.
+ *
+ * `live` names the side(s) read from the live graph, so a row can carry the
+ * live node's id: an added node is the `to` node, a removed one the `from`
+ * node, and a changed asset exists on both, so whichever side is live names
+ * it. A row whose node is only in a stored version gets null.
  */
 export function computeReconDelta(
   from: FormattedGraphData,
-  to: FormattedGraphData
+  to: FormattedGraphData,
+  live: LiveNodeIds = {},
+  scanRoots: ReadonlySet<string> | null = null,
 ): ReconDelta {
   const fromIdx = indexByIdentity(from)
   const toIdx = indexByIdentity(to)
@@ -269,13 +418,13 @@ export function computeReconDelta(
   for (const [key, node] of toIdx.byKey) {
     const before = fromIdx.byKey.get(key)
     if (!before) {
-      addedNodes.push(toDeltaNode(node, key))
+      addedNodes.push(toDeltaNode(node, key, liveId(live.to, node)))
       continue
     }
     const changes = diffProperties(before.properties || {}, node.properties || {})
     if (changes.length > 0) {
       changedNodes.push({
-        ...toDeltaNode(node, key),
+        ...toDeltaNode(node, key, liveId(live.to, node) ?? liveId(live.from, before)),
         changes,
         previousProperties: before.properties || {},
       })
@@ -285,7 +434,7 @@ export function computeReconDelta(
   }
 
   for (const [key, node] of fromIdx.byKey) {
-    if (!toIdx.byKey.has(key)) removedNodes.push(toDeltaNode(node, key))
+    if (!toIdx.byKey.has(key)) removedNodes.push(toDeltaNode(node, key, liveId(live.from, node)))
   }
 
   const fromLinks = collectLinks(from, fromIdx.keyById, fromIdx.byKey)
@@ -354,6 +503,7 @@ export function computeReconDelta(
       removedLinks: removedLinks.length,
     },
     lenses,
+    coverage: extractReconCoverage(to, scanRoots),
   }
 }
 

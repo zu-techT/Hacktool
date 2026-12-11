@@ -19,7 +19,7 @@ export function NmapSection({ data, updateField, onRun }: NmapSectionProps) {
   const [isOpen, setIsOpen] = useState(true)
 
   return (
-    <div className={styles.section}>
+    <div className={`${styles.section} ${styles.formSkin}`}>
       <div className={styles.sectionHeader} onClick={() => setIsOpen(!isOpen)}>
         <h2 className={styles.sectionTitle}>
           <Shield size={16} />
@@ -33,13 +33,7 @@ export function NmapSection({ data, updateField, onRun }: NmapSectionProps) {
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRun() }}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '3px 8px', borderRadius: '4px',
-                border: '1px solid rgba(34, 197, 94, 0.3)',
-                backgroundColor: 'rgba(34, 197, 94, 0.1)',
-                color: '#22c55e', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}
+              className={styles.runPartialButton}
               title="Run Nmap Service Detection"
             >
               <Play size={10} /> Run partial recon
@@ -81,7 +75,7 @@ export function NmapSection({ data, updateField, onRun }: NmapSectionProps) {
               <div className={styles.toggleRow}>
                 <div>
                   <span className={styles.toggleLabel}>NSE Vulnerability Scripts (--script vuln)</span>
-                  <p className={styles.toggleDescription}>Run Nmap Scripting Engine vulnerability checks (vsftpd backdoor, Log4Shell, etc.). Disabled in stealth mode.</p>
+                  <p className={styles.toggleDescription}>Run Nmap Scripting Engine vulnerability checks (vsftpd backdoor, Log4Shell, etc.). Disabled in stealth mode. In IP mode and while RoE excluded hosts are set, nmap runs with -n and without http-cross-domain-policy, so no script follows a redirect off the target address.</p>
                 </div>
                 <Toggle
                   checked={data.nmapScriptScan}
@@ -135,8 +129,8 @@ export function NmapSection({ data, updateField, onRun }: NmapSectionProps) {
                   <input
                     type="number"
                     className="textInput"
-                    value={data.nmapParallelism ?? 2}
-                    onChange={(e) => updateField('nmapParallelism', parseInt(e.target.value) || 2)}
+                    value={data.nmapParallelism ?? 5}
+                    onChange={(e) => updateField('nmapParallelism', parseInt(e.target.value) || 5)}
                     min={1}
                     max={10}
                   />

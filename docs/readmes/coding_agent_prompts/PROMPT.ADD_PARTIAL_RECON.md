@@ -43,14 +43,17 @@ How to manage input fields from modal:
 ## Critical Rules
 
 - **NEVER duplicate recon code.** Import and call the exact same functions from the existing pipeline modules (`domain_recon.py`, `port_scan.py`, `http_probe.py`, etc.). The partial recon entry point is a thin orchestration layer.
-- **All graph writes use MERGE -- deduplication is automatic.** Every node type has a uniqueness constraint in `graph_db/schema.py` (e.g. IP is unique on `(address, user_id, project_id)`, Port on `(number, protocol, ip_address, user_id, project_id)`). All Cypher writes use `MERGE` matching on these keys -- if the node exists it gets updated, if not it gets created. Never use CREATE for nodes that might already exist. You do NOT need to implement deduplication logic -- it's handled by the schema + MERGE.
+- **All graph writes use MERGE -- deduplication is automatic.** Every node type has a uniqueness constraint declared in `graph_db/schema_keys.py` (e.g. IP is unique on `(address, user_id, project_id)`, Port on `(number, protocol, ip_address, user_id, project_id)`); `graph_db/schema.py` renders the `CREATE CONSTRAINT` statements from it. All Cypher writes use `MERGE` matching on these keys -- if the node exists it gets updated, if not it gets created. Never use CREATE for nodes that might already exist. You do NOT need to implement deduplication logic -- it's handled by the schema + MERGE.
 - **Container-based execution.** Partial recon runs inside the same `redamon-recon` Docker image as the full pipeline, with a different command (`python /app/recon/partial_recon.py`). The orchestrator manages the container lifecycle.
 - **Settings come from `get_settings()`.** The recon container fetches project settings via the webapp API (camelCase to UPPER_SNAKE_CASE conversion). Never pass raw camelCase settings.
 - **Input node types come from `nodeMapping.ts`.** This is the single source of truth for what each tool consumes and produces. The modal reads from this mapping.
 - **Each input type gets its own textarea + validation.** Never mix input types in a single textarea. Each has its own validator, error display, and graph association logic.
 - **Validate on BOTH frontend and backend.** Frontend validates inline (regex, domain ownership, CIDR range) and disables Run on errors. Backend re-validates and skips invalid entries with log messages.
+- **Typed input is scope-checked centrally -- never in your module.** The orchestrator filters `user_inputs` / `user_targets` before it spawns the container, and `_prepare_scope` runs `filter_partial_user_input(config, settings)` again inside it, against the container's own settings: a typed host or URL host must pass the partial rule of the run's scope groups (strictly under an ENUMERATE scan root, or one of an EXACT group's listed hosts; the scan root itself only with Root on), an IP or CIDR may be no wider than /24 (IPv4) or /120 (IPv6), `ip_attach_to` must be an in-scope host and `url_attach_to` is judged by its URL's host. A host, URL host, address or attach target the Rules of Engagement exclude is dropped too, and a typed CIDR holding an excluded address becomes its other hosts; under RoE IP or CIDR entries a typed name (host, URL host, `ip_attach_to`) is also dropped when any address it resolves to is excluded, and the container drops one with no address (the orchestrator image has no `recon/`, so `recon_orchestrator/batch_scope.py` keeps a copy of the `roe_scope` matcher, pinned by `roe_exclusion_vectors.json`). Refused entries are dropped with a log line, and a run that typed targets, kept none and reads no graph targets is refused. Your module reads the surviving `config["user_targets"]`; it must not add a typed URL's host to the writer's scope itself (`_scope_partial_urls` adds it only when the scope admits it).
+- **Stealth mode refuses a tool it switches off.** Your module forces its tool's switch on, so `main()` in `recon/partial_recon.py` first refuses, before the scope pass, a tool one of whose switches the registry's stealth profile sets to false (`<tool> is off in stealth mode`, exit 1, no container). Add your tool's row to `PARTIAL_TOOL_SWITCHES`: a tool with no row is refused in stealth mode, and `test_partial_stealth_refusal.py` fails a dispatched tool with no row.
+- **An old-model graph refuses the run.** Before `_run_tool`, `_legacy_graph_refusal` asks the graph whether a Domain from an older scope model still holds data (`legacy_domain_nodes`) and refuses the run, failing closed when Neo4j is unreachable; the webapp refuses the same start with a 409 first. A full recon clears it. New tools inherit this; do not bypass it.
 - **User input graph strategy -- choose by type:**
-  - **Subdomain** -> always attaches to the project's Domain (only one domain per project). Create real Subdomain + IP + RESOLVES_TO nodes directly. No UserInput.
+  - **Subdomain** -> attaches to the **org** Domain of the scan root it sits under (`root_for_host(sub, roots)` gives the scan root, `attach_org(root)` its registrable domain; the graph has one Domain per org). Create real Subdomain + IP + RESOLVES_TO nodes directly. No UserInput. The typed subdomain already passed the scope check (see above); `typed_host_ok(host, roots, groups)` is the module-side backstop if you re-check.
   - **Any other node type** (IP, URL, etc.) -> user must choose which existing node to attach to via a dropdown, OR select "Generic (UserInput)" for orphan provenance.
   - If attachment target doesn't exist at scan time, fall back to UserInput automatically.
 - **Mutual exclusion.** Only one partial recon OR full recon can run at a time per project. The orchestrator enforces this (409 Conflict).
@@ -100,8 +103,10 @@ User clicks Play on tool node (ProjectForm)
 
 **Each input type the tool accepts gets its own section in the modal.** This is the core UI pattern:
 
-### Rule: Subdomains always auto-attach to Domain
-Since there is only one Domain per project, subdomains always belong to it. No dropdown needed -- just validate that the subdomain ends with `.{projectDomain}`.
+### Rule: Subdomains auto-attach to their root's Domain
+A subdomain belongs to the scan root it sits under, so no dropdown is needed. A Domain-batch project has several scan roots: the container has already dropped any typed subdomain the scope groups do not admit (`filter_partial_user_input`), so attach each survivor to `attach_org(root_for_host(entry, roots))`, the org Domain. Read the roots with `roots = scope_roots(config)`, never `config["domain"]` -- `recon/tests/test_partial_scope_guard.py` fails the gate on a direct read. A UserInput node takes `root_orgs=root_orgs(roots)` so it lands on the org of its first host's scan root.
+
+**Scope versus attach, in the writers.** `graph_db/mixins/recon/scope.py` splits the two decisions: `scan_root_for_host(host, recon_data)` is the scope (the longest scan root the host is under; a scan root itself only when its group has Root on, and the match stops there), `org_for_scan_root(root, recon_data)` is the attach key, and `attach_for_host` returns both for a writer (`IN_SCOPE` with the org, `SKIPPED` for a scan root that is no target, `OUT_OF_SCOPE` for an ExternalDomain). The groups come from `recon_data["scope_groups"]`; a partial run's dicts usually carry none, so `_prepare_scope` calls `set_project_scope(groups)`, which sets the run's default through `set_run_scope_groups`. A recon dict's own `scope_groups` always wins.
 
 ### Rule: All other input types need a "Associate to" dropdown
 IPs, URLs, or any other user values need explicit association. The dropdown offers:
@@ -152,6 +157,8 @@ const nmapNoPorts = isNmap && !includeGraphTargets && !customPorts.trim()
 
 The project's "Include Root Domain" setting (TargetSection UI) maps to whether `"."` is in `subdomainList`. Partial recon must honor this scope rule **exactly the same way the full pipeline does** (`recon/main.py:parse_target`). Without this, partial-recon writes apex BaseURL/Endpoint nodes that violate the user's stated scope.
 
+**Scope groups decide it per root.** `_prepare_scope` writes `config["domain_groups"]`, built by `partial_domain_groups(settings, roots)` from the container's `SCOPE_GROUPS` (`settings_scope_groups(settings)`), never from anything in the config payload. With `domain_groups` passed to a graph builder, each root follows its own group: `include_root_for(root, groups)` is that group's `includeRoot`, and `allowed_hosts_for(root, groups)` narrows an EXACT group -- a single-domain project with a subdomain prefix list included -- to its listed hosts (None for an ENUMERATE group: any host under the scan root). `org_for_root(root, groups)` gives the root's registrable domain. The graph builders read hosts with `toLower(d.name) IN <orgs>` and keep a host only when its longest project scan root is one of the run's and the §4.6 rule admits it (`_GraphScope`, `graph_scope_subdomains`), so a removed scan root's hosts are never offered. `_should_include_root_domain(settings)` below is only the fallback for a call that passes no groups.
+
 **The contract (single source of truth: `metadata.include_root_domain`):**
 - `_should_include_root_domain(settings)` returns True iff `SUBDOMAIN_LIST` contains `"."` (or any prefix that strips to empty). Mirrors `parse_target`.
 - The result flows into `_build_*_data_from_graph(..., include_root_domain=...)`.
@@ -161,24 +168,30 @@ The project's "Include Root Domain" setting (TargetSection UI) maps to whether `
 **Pattern to copy (graph-on branch):**
 ```python
 recon_data = _build_http_probe_data_from_graph(
-    domain, user_id, project_id,
+    roots, user_id, project_id,
     include_root_domain=_should_include_root_domain(settings),
+    domain_groups=config.get("domain_groups"),   # each root keeps its group's scope
 )
 ```
 
-**Pattern for the graph-off `else` branch** (when `include_graph_targets=False`):
+**Pattern for the graph-off `else` branch** (when `include_graph_targets=False`), for a module whose targets come from `dns` through the D2 gate (`extract_targets_from_recon`, the security checks' host list), as `run_nuclei` and `run_security_checks_partial` in `recon/partial_recon_modules/vulnerability_scanning.py` do:
 ```python
-recon_data = {
-    "domain": domain,
+recon_data = ip_mode_recon({
+    "domain": roots[0],
+    "domains": roots,
+    "subdomains": [],
     "dns": {
         "domain": {"ips": {"ipv4": [], "ipv6": []}, "has_records": False},
         "subdomains": {},
     },
     "http_probe": {"by_url": {}},
-    "metadata": {"include_root_domain": _should_include_root_domain(settings)},
-}
+}, settings)
+# ... inject the typed URLs into http_probe.by_url, then, after the if/else:
+_typed_url_hosts_in_dns(recon_data, user_urls, settings, include_graph, typed_ips=unattached_ips)
 ```
-Always stamp the metadata flag, even when not querying the graph -- downstream consumers of `recon_data` rely on it.
+With graph targets off the run scans what was typed. `_typed_url_hosts_in_dns` stamps `metadata.include_root_domain` False, so the root is no target unless typed, gives each typed URL's host a `dns.subdomains` entry (`has_records` alone; the tool resolves it), and gives a typed address, and each of `typed_ips`, its own entry, where `dns.domain` would make it the root's. Under RoE IP or CIDR entries, graph targets on or off, it resolves once a typed host the dict holds no address for, so the gate judges the host on that answer: an excluded address or no answer refuses it. Do not stamp `_should_include_root_domain(settings)` here: an unstamped or True flag offers the root nobody typed, and under RoE IP entries that address-less root is refused and, with no other `dns` name, nothing is scanned. IP mode is left alone.
+
+A module that takes no targets from `dns` stamps the root's scope flag on this branch instead (`_should_include_root_domain(settings)`, or `include_root_for(root, groups)` with groups). Always stamp the metadata flag, even when not querying the graph -- downstream consumers of `recon_data` rely on it.
 
 **Why the default is `False`:** the safer failure mode. Forgetting to pass `include_root_domain=` means the apex is excluded -- better to under-scan than to silently scan something the user toggled off. This also makes future graph-builder callers fail-safe.
 
@@ -208,14 +221,14 @@ For other tool types, add a `run_<tool_name>(config)` function that:
 1. Calls `get_settings()` for project settings
 2. Reads `config["user_targets"]` for structured user input (keys depend on what the tool accepts)
 3. Builds `recon_data` from the graph via `_build_*_data_from_graph(..., include_root_domain=_should_include_root_domain(settings))` -- **always pass the apex flag** (see Critical Rules and "Include Root Domain scope")
-4. If you have an `else` branch for `include_graph_targets=False`, stamp `recon_data["metadata"]["include_root_domain"]` there too
+4. If you have an `else` branch for `include_graph_targets=False`, stamp `recon_data["metadata"]["include_root_domain"]` there too: False when your targets come from `dns`, through `_typed_url_hosts_in_dns`, which also gives the typed hosts their `dns` entries (see "Pattern for the graph-off `else` branch")
 5. Injects user-provided targets into `recon_data`
 6. Calls the tool's scan function (same one used by the full pipeline)
 7. Normalizes results if needed (e.g. `masscan_scan` -> `port_scan`)
 8. Updates the graph via the appropriate `update_graph_from_*()` method
 9. Links user-provided inputs to graph nodes (RESOLVES_TO or UserInput PRODUCED)
 
-**Register in `main()`:**
+**Register in `_dispatch()`** (called by `main()`, which sweeps node filters in a `finally` around it):
 ```python
 elif tool_id == "<ToolName>":
     run_<tool_name>(config)
@@ -225,16 +238,16 @@ elif tool_id == "<ToolName>":
 
 ### 2. Backend: Graph Mixin
 
-File: `graph_db/mixins/recon_mixin.py`
+Reuse the existing `update_graph_from_<stage>()` methods; a writer attaches every host through `attach_for_host` (scope then org, above), never `MATCH (d:Domain {name: <scan root>})`.
 
-Reuse existing `update_graph_from_<stage>()` methods. Add a case to `get_graph_inputs_for_tool()` that returns counts AND node name lists (for the dropdown).
+Never hand a full-pipeline writer the dict a builder rebuilt from the graph: every node in it would be rewritten from the graph's own lossy copy. Pass only what your tool measured (`measured_port_data` in `recon/partial_recon_modules/port_scanning.py` cuts port data to it), or write a dedicated Cypher for your tool's own fields. A shared writer never takes `IP.is_cdn` from true to false, sets `Port.passive_only` false only for a port its caller saw (`update_graph_from_port_scan` in `graph_db/mixins/recon/port_mixin.py`), and writes enrichment fields (category, sample values, provenance) with `coalesce` or `ON CREATE SET`.
 
-The Cypher query should return counts of the tool's input node types, plus name lists for dropdown options. See existing cases in `get_graph_inputs_for_tool()` for Naabu/Masscan (port scanners) and Nmap patterns.
+The graph-input counts and dropdown name lists live in the webapp only: add the tool's case to `webapp/src/app/api/recon/[projectId]/graph-inputs/[toolId]/route.ts`, using its positive scope test (`graphHostInScopeCypher`). The old orchestrator endpoint and `get_graph_inputs_for_tool()` are gone.
 
 ### 3. Frontend: Types (`recon-types.ts`)
 
 - Add `'<ToolName>'` to `PARTIAL_RECON_SUPPORTED_TOOLS`
-- Add `<ToolName>: ['<Phase Name>']` to `PARTIAL_RECON_PHASE_MAP`
+- No phase entry: a partial run is always phase 1 of 1 (`PARTIAL_RECON_TOTAL_PHASES`). The orchestrator pins every partial-run log event to phase 1 (`stream_partial_logs` in `recon_orchestrator/container_manager.py`) and takes the phase name from the full pipeline's log patterns
 - Extend `GraphInputs` if the tool needs new count/list fields for the dropdown (e.g. `existing_baseurls`)
 - Extend `UserTargets` if the tool introduces new user input types (e.g. `urls: string[]`, `url_attach_to: string | null`)
 
@@ -266,6 +279,8 @@ For each new tool:
 File: `webapp/src/app/api/recon/[projectId]/partial/route.ts`
 
 Already passes `user_targets: body.user_targets || null`. No changes needed for new tools.
+
+The route asks `recon:partial` on the project (`requirePermission(request, 'recon:partial', { projectId })`) and the graph-input route `recon:read`. A NEW route for a tool (its own start, stop or input list) does the same with the permission of what it does, the `projectId` key written literally, and names that permission in the route manifest (`node scripts/gen-route-manifest.mjs` from `webapp/`; `webapp/src/lib/authz/routePermissions.test.ts` fails when the two differ). Never an inline owner check: `authzStaticGuard.test.ts` fails on one.
 
 ### 7. Backend: Orchestrator
 
@@ -352,19 +367,18 @@ Each tool's settings section has a header with a Toggle switch. Add a "Run parti
 
 | File | What to change |
 |------|----------------|
-| `recon/partial_recon.py` | Add `run_<tool>(config)` + register in `main()` |
-| `webapp/src/lib/recon-types.ts` | Add to `PARTIAL_RECON_SUPPORTED_TOOLS` + `PARTIAL_RECON_PHASE_MAP`, extend `UserTargets` if needed |
+| `recon/partial_recon.py` | Add `run_<tool>(config)` + register in `_dispatch()` |
+| `webapp/src/lib/recon-types.ts` | Add to `PARTIAL_RECON_SUPPORTED_TOOLS`, extend `UserTargets` if needed |
 | `webapp/src/components/.../PartialReconModal.tsx` | Add per-type textareas + validation + dropdown for the tool |
 
 ### Files you MAY need to modify:
 
 | File | When |
 |------|------|
-| `graph_db/mixins/recon_mixin.py` | Add `get_graph_inputs_for_tool()` case with node name lists |
 | `webapp/src/app/api/recon/[projectId]/graph-inputs/[toolId]/route.ts` | Add tool-specific Neo4j query for counts + names |
 | `webapp/src/lib/recon-types.ts` | Extend `GraphInputs` / `UserTargets` if tool has new input types |
 | `recon/tests/test_partial_recon.py` | Add test class for new tool |
-| `webapp/src/lib/partial-recon-types.test.ts` | Update supported tools, phase map, type shape tests |
+| `webapp/src/lib/partial-recon-types.test.ts` | Update supported tools and type shape tests |
 | `webapp/src/components/.../sections/<ToolName>Section.tsx` | Add `onRun` prop + "Run partial recon" button in section header |
 | `webapp/src/components/.../ProjectForm.tsx` | Pass `onRun` prop to the tool's section component |
 
@@ -372,16 +386,16 @@ Each tool's settings section has a header with a Toggle switch. Add a "Run parti
 
 | File | Why |
 |------|-----|
-| `recon/domain_recon.py`, `port_scan.py`, `http_probe.py`, etc. | Source pipeline modules. Import, don't modify. |
+| `recon/main_recon_modules/domain_recon.py`, `port_scan.py`, `http_probe.py`, etc. | Source pipeline modules. Import, don't modify. |
 | `recon/main.py` | Full pipeline. Partial recon is independent. |
 | `recon_orchestrator/api.py` | Already passes `user_targets` generically. |
 | `recon_orchestrator/models.py` | Already has `user_targets: dict \| None`. |
 | `recon_orchestrator/container_manager.py` | Generic. Writes whatever config it receives. |
 | `webapp/src/app/api/recon/[projectId]/partial/route.ts` | Already passes `user_targets`. |
-| `webapp/src/hooks/usePartialRecon*.ts` | Generic hooks. |
+| `webapp/src/hooks/useMultiPartialReconSSE.ts`, `useMultiPartialReconStatus.ts` | Generic hooks. |
 | `webapp/src/components/.../ToolNode.tsx` | Checks `PARTIAL_RECON_SUPPORTED_TOOLS`. |
 | `webapp/src/components/.../WorkflowView.tsx`, `ProjectForm.tsx` | Already generic. |
-| `webapp/src/app/graph/page.tsx` | Uses `PARTIAL_RECON_PHASE_MAP`. |
+| `webapp/src/app/graph/page.tsx` | Uses `PARTIAL_RECON_TOTAL_PHASES`, the same for every tool. |
 | `webapp/src/app/graph/components/GraphToolbar/GraphToolbar.tsx` | Uses `WORKFLOW_TOOLS.find()`. |
 | `webapp/src/app/graph/components/ReconLogsDrawer/ReconLogsDrawer.tsx` | Has `hidePhaseProgress`. |
 
@@ -391,7 +405,9 @@ Each tool's settings section has a header with a Toggle switch. Add a "Run parti
 |------|----------|
 | `webapp/src/components/projects/ProjectForm/nodeMapping.ts` | `SECTION_INPUT_MAP` and `SECTION_NODE_MAP` -- tool I/O node types |
 | `webapp/src/components/projects/ProjectForm/WorkflowView/workflowDefinition.ts` | `WORKFLOW_TOOLS` -- tool IDs, labels, groups |
-| `graph_db/schema.py` | Neo4j constraints and indexes |
+| `graph_db/schema_keys.py` | Each label's uniqueness key -- THE declaration |
+| `graph_db/schema.py` | Renders the constraints from it, plus the indexes |
+| `graph_db/schema_sections.md` | Every label, property and relationship -- THE declaration |
 | `recon/project_settings.py` | `get_settings()` + `DEFAULT_SETTINGS` |
 | `recon/main.py` | Full pipeline -- see what `recon_data` structure each tool expects |
 
@@ -452,6 +468,8 @@ User provides IP (generic):
 
 **Safety fallback**: if the selected attachment node doesn't exist at scan time (deleted between modal open and run), the backend detects this via a graph query and automatically falls back to UserInput. No orphan nodes.
 
+**Close the UserInput your module creates.** After its `PRODUCED` edges are written, set its final state with `update_user_input_status(ui_id, "completed" | "error", stats, user_id=user_id, project_id=project_id)` (`graph_db/mixins/recon/user_input_mixin.py`): the tenant arguments are required, the node is matched on `{id, user_id, project_id}`, and a miss is printed rather than raised, leaving the node `running`. The end-of-run orphan cleanup (`_cleanup_orphan_user_inputs` in `recon/partial_recon_modules/user_inputs.py`) deletes an edge-less UserInput only when this process created it or its status is `completed` or `error`: up to twelve partial runs of a project run at once, and another run's `running` node may still be waiting for its results (httpx creates its node before it scans). Once the tool has returned, the cleanup also marks the run's own nodes still `running` as `completed` (`_close_own_user_inputs`), so a node your module never closes reads `completed` with no stats after a run that ended normally, and stays `running` after a crash or a stop: set `error` yourself on a failure path you catch.
+
 ---
 
 ## Helper Functions in `partial_recon.py`
@@ -465,7 +483,10 @@ Reuse these -- do not reimplement:
 | `_is_valid_hostname(value)` | Validates hostname regex. |
 | `_resolve_hostname(hostname)` | DNS resolves via `socket.getaddrinfo()`. Returns `{"ipv4": [...], "ipv6": [...]}`. |
 | `_build_recon_data_from_graph(domain, user_id, project_id, include_root_domain=False)` | Queries Neo4j, returns `recon_data` dict for `extract_targets_from_recon()`. **Always pass `include_root_domain`** -- see Critical Rules. |
-| `_should_include_root_domain(settings)` | Returns True iff `SUBDOMAIN_LIST` contains `"."` (or empty-stripped prefix). Mirrors `recon/main.py:parse_target`. Use this to derive the flag for graph-builder calls. |
+| `_should_include_root_domain(settings)` | Returns True iff `SUBDOMAIN_LIST` contains `"."` (or empty-stripped prefix). Mirrors `recon/main.py:parse_target`. The fallback for a graph-builder call that passes no `domain_groups`. |
+| `partial_domain_groups(settings, roots)` | The run's scope groups (from `SCOPE_GROUPS`), as `config["domain_groups"]` holds them. Built by `_prepare_scope`; pass `config.get("domain_groups")` on, never rebuild. |
+| `include_root_for(root, groups)` / `allowed_hosts_for(root, groups)` | Per-group apex flag, and the exact host set of an EXACT group (None for ENUMERATE). |
+| `admits_partial_host(groups, host)` | The §4.6 partial rule for one typed host. Already applied to typed input by `filter_partial_user_input`. |
 | `load_config()` | Loads JSON config from `PARTIAL_RECON_CONFIG` env var. |
 
 ---
